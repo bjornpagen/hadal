@@ -88,15 +88,26 @@ auto swarm(t::Context& ctx, std::uint64_t first, Count runs, Count operations, h
 
 /**
  * The Qwen4 model pool holds over 1M tokens and ~100 snapshots, so reaching both token exhaustion and snapshot-cap
- * refusal without blowing the sanitizer deadline splits into large-step runs and long small-step runs.
+ * refusal without blowing the sanitizer deadline splits into a large-step shard and parallel deep small-step shards.
  */
-auto model_swarm(t::Context& ctx) -> void {
+auto model_swarm_large_batch(t::Context& ctx, std::uint64_t first, Count runs) -> void {
 	auto constexpr pool_tokens = kv::model_geometry.pool_blocks * kv::model_geometry.block_tokens;
-	auto const large =
-	    run_batch<kv::model_geometry>(ctx, 301, 3, 250, {.tokens = pool_tokens / 4, .drafts = kv::model_geometry.block_tokens});
-	auto const deep = run_batch<kv::model_geometry>(ctx, 304, 24, 2000,
-	                                                {.tokens = kv::model_geometry.block_tokens, .drafts = kv::model_geometry.block_tokens});
-	check_reached(ctx, Outcome{.held = large.held && deep.held, .reached = merge(large.reached, deep.reached)});
+	auto const outcome =
+	    run_batch<kv::model_geometry>(ctx, first, runs, 250, {.tokens = pool_tokens / 4, .drafts = kv::model_geometry.block_tokens});
+	ctx.expect(outcome.held, "large-step model swarm runs held every invariant");
+	ctx.expect_gt(outcome.reached.grown, Count{0});
+	ctx.expect_gt(outcome.reached.exhausted, Count{0});
+}
+
+auto model_swarm_deep_shard(t::Context& ctx, std::uint64_t first, Count runs) -> void {
+	auto const outcome = run_batch<kv::model_geometry>(
+	    ctx, first, runs, 2000, {.tokens = kv::model_geometry.block_tokens, .drafts = kv::model_geometry.block_tokens});
+	ctx.expect(outcome.held, "all deep model swarm runs held every invariant");
+	ctx.expect_gt(outcome.reached.grown, Count{0});
+	ctx.expect_gt(outcome.reached.copies, Count{0});
+	ctx.expect_gt(outcome.reached.snapshots, Count{0});
+	ctx.expect_gt(outcome.reached.refused, Count{0});
+	ctx.expect_gt(outcome.reached.loads, Count{0});
 }
 
 }
@@ -110,6 +121,11 @@ auto main(int argc, char** argv) -> int {
 	                          [](t::Context& ctx) { swarm<unit>(ctx, 101, 40, 1500, {.tokens = 5, .drafts = 3}); }),
 	                  t::test("wide_blocks_40_swarm_runs_seeds_201_to_240",
 	                          [](t::Context& ctx) { swarm<wide>(ctx, 201, 40, 1500, {.tokens = 40, .drafts = 8}); }),
-	                  t::test("model_pool_swarm_seeds_301_to_327", model_swarm),
+	                  t::test("model_pool_large_seeds_301_to_302", [](t::Context& ctx) { model_swarm_large_batch(ctx, 301, 2); }),
+	                  t::test("model_pool_large_seed_303", [](t::Context& ctx) { model_swarm_large_batch(ctx, 303, 1); }),
+	                  t::test("model_pool_deep_seeds_304_to_309", [](t::Context& ctx) { model_swarm_deep_shard(ctx, 304, 6); }),
+	                  t::test("model_pool_deep_seeds_310_to_315", [](t::Context& ctx) { model_swarm_deep_shard(ctx, 310, 6); }),
+	                  t::test("model_pool_deep_seeds_316_to_321", [](t::Context& ctx) { model_swarm_deep_shard(ctx, 316, 6); }),
+	                  t::test("model_pool_deep_seeds_322_to_327", [](t::Context& ctx) { model_swarm_deep_shard(ctx, 322, 6); }),
 	              });
 }

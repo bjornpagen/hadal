@@ -240,6 +240,10 @@ inline constexpr float logistic_floor = -80.0F;
 		return x + x;
 	}
 	float const magnitude = x < 0.0F ? -x : x;
+	// Beyond |x| > 104, exp(-|x|) underflows to +0.0F and log1p(+0.0F) is +0.0F, so avoid the log core.
+	if (magnitude > 104.0F) {
+		return x > 0.0F ? x : 0.0F;
+	}
 	float const tail = log1p_unit(exp(-magnitude));
 	return x > 0.0F ? x + tail : tail;
 }

@@ -203,8 +203,8 @@ auto greedy_is_argmax_match(t::Context& ctx, std::uint64_t seed) -> void {
 	auto logit = std::uniform_int_distribution<int>{-3, 3};
 	auto token = std::uniform_int_distribution<int>{0, 7};
 	auto unit = std::uniform_real_distribution<double>{0.0, 1.0};
+	auto logits = std::array<float, 8>{};
 	for (auto round = 0; round < 100'000; ++round) {
-		auto logits = std::vector<float>(8);
 		std::ranges::generate(logits, [&] { return static_cast<float>(logit(generator)); });
 		auto const target = engine::sampling::survivors(Params{Greedy{}}, logits);
 		auto const argmax = static_cast<int>(std::ranges::max_element(logits) - logits.begin());
@@ -248,27 +248,44 @@ constexpr auto toy_ids = std::array{0, 1, 2, 3, 4, 5};
 	                                   rule.filter);
 }
 
+struct ToyTables {
+	std::array<Survivors, 6> target;
+	std::array<Survivors, 6> draft;
+};
+
+[[nodiscard]] auto toy_tables(Toy const& model, Rule const& rule) -> ToyTables {
+	auto tables = ToyTables{};
+	for (auto row = 0; row < 6; ++row) {
+		tables.target[static_cast<std::size_t>(row)] = toy_target(model, rule, row);
+		tables.draft[static_cast<std::size_t>(row)] = toy_draft(model, rule, row);
+	}
+	return tables;
+}
+
 // Speculative decoding of the toy model from `context` at `position` until `length` tokens are out, three drafts per
 // cycle, every draw keyed as the device keys it.
-[[nodiscard]] auto speculate(Toy const& model, Rule const& rule, int context, std::uint32_t position, std::size_t length)
+[[nodiscard]] auto speculate(ToyTables const& tables, Rule const& rule, int context, std::uint32_t position, std::size_t length)
     -> std::vector<int> {
-	constexpr auto depth = 3U;
+	constexpr auto depth = std::size_t{3};
 	auto out = std::vector<int>{};
+	out.reserve(length + depth + 1);
+	auto targets = std::array<Survivors, depth + 1>{};
+	auto drafts = std::array<Survivors, depth>{};
+	auto chosen = std::array<int, depth>{};
+	auto drafted = std::array<int, depth>{};
 	while (out.size() < length) {
-		auto targets = std::vector{toy_target(model, rule, context)};
-		auto drafts = std::vector<Survivors>{};
-		auto chosen = std::vector<int>{};
-		auto drafted = std::vector<int>{};
+		targets[0] = tables.target[static_cast<std::size_t>(context)];
 		auto previous = context;
-		for (auto step = 0U; step < depth; ++step) {
-			drafts.push_back(toy_draft(model, rule, previous));
-			chosen.push_back(engine::sampling::propose(rule, position + step, step, drafts.back()));
-			previous = drafts.back().id[chosen.back()];
-			drafted.push_back(previous);
-			targets.push_back(toy_target(model, rule, previous));
+		for (auto step = std::size_t{0}; step < depth; ++step) {
+			drafts[step] = tables.draft[static_cast<std::size_t>(previous)];
+			chosen[step] = engine::sampling::propose(rule, position + static_cast<std::uint32_t>(step),
+			                                         static_cast<std::uint32_t>(step), drafts[step]);
+			previous = drafts[step].id[chosen[step]];
+			drafted[step] = previous;
+			targets[step + 1] = tables.target[static_cast<std::size_t>(previous)];
 		}
 		auto const settled = engine::sampling::settle(rule, position, targets, drafts, chosen);
-		out.insert(out.end(), drafted.begin(), drafted.begin() + settled.accepted);
+		out.append_range(std::span{drafted}.first(static_cast<std::size_t>(settled.accepted)));
 		out.push_back(settled.token);
 		context = settled.token;
 		position += static_cast<std::uint32_t>(settled.accepted + 1);
@@ -290,22 +307,23 @@ auto speculative_output_is_distributed_as_p(t::Context& ctx, std::uint64_t model
 	auto const params = engine::sampling::parse(Request{.temperature = 0.9, .top_p = 0.95},
 	                                            Defaults{.temperature = 1.0, .top_k = 5, .top_p = 1.0, .min_p = 0.01}, 0)
 	                        .value();
+	auto const base_rule = engine::sampling::rule(params, 0);
+	auto const tables = toy_tables(model, base_rule);
 	auto constexpr context = 2;
 	auto constexpr trials = 200'000;
-	auto observed = std::vector<double>(36, 0.0);
+	auto observed = std::array<double, 36>{};
 	for (auto trial = 0; trial < trials; ++trial) {
-		auto rule = engine::sampling::rule(params, 0);
+		auto rule = base_rule;
 		rule.seed = static_cast<std::uint64_t>(trial) * 0x9E3779B97F4A7C15ULL + model_seed;
-		auto const tokens = speculate(model, rule, context, 100, 2);
+		auto const tokens = speculate(tables, rule, context, 100, 2);
 		observed[static_cast<std::size_t>(tokens[0]) * 6 + static_cast<std::size_t>(tokens[1])] += 1.0;
 	}
-	auto const rule = engine::sampling::rule(params, 0);
-	auto const first = toy_target(model, rule, context);
+	auto const& first = tables.target[context];
 	auto statistic = 0.0;
 	auto degrees = -1;
 	for (auto pair = 0; pair < 36; ++pair) {
 		auto const expected = trials * engine::sampling::probability_of(first, pair / 6) *
-		                      engine::sampling::probability_of(toy_target(model, rule, pair / 6), pair % 6);
+		                      engine::sampling::probability_of(tables.target[static_cast<std::size_t>(pair / 6)], pair % 6);
 		auto const seen = observed[static_cast<std::size_t>(pair)];
 		if (expected == 0.0) {
 			ctx.expect_eq(seen, 0.0);
@@ -322,8 +340,9 @@ auto speculative_output_is_distributed_as_p(t::Context& ctx, std::uint64_t model
 auto greedy_speculation_is_greedy_decoding(t::Context& ctx, std::uint64_t model_seed) -> void {
 	auto const model = toy(model_seed);
 	auto const rule = engine::sampling::rule(Params{Greedy{}}, 0);
+	auto const tables = toy_tables(model, rule);
 	for (auto context = 0; context < 6; ++context) {
-		auto const speculated = speculate(model, rule, context, 0, 64);
+		auto const speculated = speculate(tables, rule, context, 0, 64);
 		auto previous = context;
 		for (auto const token : speculated) {
 			auto const& row = model.target[static_cast<std::size_t>(previous)];

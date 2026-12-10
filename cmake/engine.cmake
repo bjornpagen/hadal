@@ -204,7 +204,7 @@ function(engine_compile_fail name)
 	add_test(NAME compile_fail.${name} COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}" --target engine_cf_${name})
 	set_tests_properties(compile_fail.${name} PROPERTIES
 		PASS_REGULAR_EXPRESSION "${arg_MATCH}"
-		RUN_SERIAL TRUE
+		RESOURCE_LOCK compile_fail_build
 		TIMEOUT 300
 	)
 endfunction()

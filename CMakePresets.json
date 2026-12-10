@@ -1,5 +1,5 @@
 {
-  "version": 10,
+  "version": 11,
   "cmakeMinimumRequired": { "major": 4, "minor": 5, "patch": 0 },
   "configurePresets": [
     {
@@ -55,7 +55,7 @@
       "name": "base",
       "hidden": true,
       "output": { "outputOnFailure": true },
-      "execution": { "noTestsAction": "error" },
+      "execution": { "noTestsAction": "error", "jobs": "" },
       "filter": { "exclude": { "label": "checkpoint" } }
     },
     { "name": "dev", "inherits": "base", "configurePreset": "dev" },
@@ -67,7 +67,7 @@
       "displayName": "tests that read the real checkpoint",
       "configurePreset": "release",
       "output": { "outputOnFailure": true },
-      "execution": { "noTestsAction": "error" },
+      "execution": { "noTestsAction": "error", "jobs": "" },
       "filter": { "include": { "label": "checkpoint" } }
     }
   ]

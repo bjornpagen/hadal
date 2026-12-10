@@ -10,12 +10,12 @@ engine_test(prims.int8_tile SOURCES int8_tile.test.cc LINK engine_prims)
 engine_test(prims.sfu SOURCES sfu.test.cc LINK engine_prims)
 engine_test(prims.rope SOURCES rope.test.cc LINK engine_prims)
 
-# The transcendentals are proven over all 2^32 inputs, too many for one deadline: one executable, one ctest case per
-# function and eighth of the inputs, run in parallel.
+# The transcendentals are proven over all 2^32 inputs: one executable, 16 striped ctest shards per function so every
+# shard gets the same exponent mix and runs in parallel.
 add_executable(engine_test_prims.transcendental transcendental.test.cc)
 target_link_libraries(engine_test_prims.transcendental PRIVATE engine_testing engine_language_profile engine_prims)
 foreach(function IN ITEMS exp log rsqrt sigmoid silu softplus)
-	foreach(shard RANGE 7)
+	foreach(shard RANGE 15)
 		add_test(NAME prims.transcendental.${function}.${shard} COMMAND engine_test_prims.transcendental ${function} ${shard})
 		set_tests_properties(prims.transcendental.${function}.${shard} PROPERTIES TIMEOUT 120)
 	endforeach()

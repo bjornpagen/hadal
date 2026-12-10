@@ -55,8 +55,9 @@ auto prefixes_fail(t::Context& ctx, std::uint64_t seed, std::size_t documents) -
 		auto text = model::serialize(value, random_style(rng), rng);
 		// Whitespace after the root is not part of it: a prefix that drops only that is the whole document.
 		text.erase(text.find_last_not_of(" \t\n\r") + 1);
-		for (auto length = std::size_t{0}; length < text.size(); ++length) {
-			if (model::read_model(*reader, text.substr(0, length)).has_value()) {
+		auto const view = std::string_view{text};
+		for (auto length = std::size_t{0}; length < view.size(); ++length) {
+			if (model::read_model(*reader, view.substr(0, length)).has_value()) {
 				ctx.fail(std::format("prefix {} of {:?} must fail", length, text));
 				return;
 			}
@@ -417,7 +418,9 @@ auto main(int argc, char** argv) -> int {
 	              {
 	                  t::test("round_trips_seed_1", [](t::Context& ctx) { round_trips(ctx, 1, 4000); }),
 	                  t::test("round_trips_seed_2", [](t::Context& ctx) { round_trips(ctx, 2, 4000); }),
-	                  t::test("prefixes_fail_seed_3", [](t::Context& ctx) { prefixes_fail(ctx, 3, 300); }),
+	                  t::test("prefixes_fail_seed_3", [](t::Context& ctx) { prefixes_fail(ctx, 3, 100); }),
+	                  t::test("prefixes_fail_seed_13", [](t::Context& ctx) { prefixes_fail(ctx, 13, 100); }),
+	                  t::test("prefixes_fail_seed_14", [](t::Context& ctx) { prefixes_fail(ctx, 14, 100); }),
 	                  t::test("mutations_fail_cleanly_seed_4", [](t::Context& ctx) { mutations_fail_cleanly(ctx, 4, 20000); }),
 	                  t::test("mutations_fail_cleanly_seed_5", [](t::Context& ctx) { mutations_fail_cleanly(ctx, 5, 20000); }),
 	                  t::test("trailing_commas_refused_seed_6", [](t::Context& ctx) { trailing_commas_refused(ctx, 6, 2000); }),
