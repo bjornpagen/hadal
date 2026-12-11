@@ -10,6 +10,7 @@ import engine.openai;
 import engine.openai_engine_double;
 import engine.openai_harness;
 import engine.sched;
+import engine.sha256;
 import engine.testing;
 import engine.tokenizer;
 
@@ -19,6 +20,7 @@ namespace http = engine::http;
 namespace json = engine::json;
 namespace openai = engine::openai;
 namespace sched = engine::sched;
+namespace sha256 = engine::sha256;
 namespace tok = engine::tokenizer;
 namespace client = engine::http_test_client;
 using engine::openai_engine_double::Cancels;
@@ -486,6 +488,69 @@ enum class Departure : std::uint8_t {
 	       (openai::delta_room * 6) + max_measured <= http::max_event_bytes;
 }
 
+/**
+ * Opt-in `X-Hadal-Derivation: 1` attaches `X-Hadal-Derivation-Tape` on completed custom-tool Lark responses without
+ * altering the OpenAI Responses API JSON body; omitting the header leaves the response header absent.
+ */
+[[nodiscard]] auto opt_in_derivation_tape_header_leaves_json_unchanged() -> bool {
+	auto h_with = serving<small>(quick, Cancels::Answered);
+	auto h_without = serving<small>(quick, Cancels::Answered);
+	if (!h_with || !h_without) {
+		return false;
+	}
+	auto peer_with = client::connect(h_with->server.port());
+	auto peer_without = client::connect(h_without->server.port());
+	if (!peer_with || !peer_without) {
+		return false;
+	}
+	constexpr auto lark_def = std::string_view{"start: NUM \"+\" NUM\nNUM: /[0-9]+/\n"};
+	constexpr auto body = std::string_view{
+	    R"({"input":"add","tools":[{"type":"custom","name":"calc","format":{"type":"grammar","syntax":"lark","definition":"start: NUM \"+\" NUM\nNUM: /[0-9]+/\n"}}],"tool_choice":{"type":"custom","name":"calc"}})"};
+	auto const script = Script{{
+	    openai::Accepted{},
+	    openai::CallBegin{.index = 0, .name = "calc", .callee = openai::Callee::Custom},
+	    openai::CallEnd{.index = 0, .text = "12+34", .closing = openai::Closing::Closed},
+	    finished(),
+	}};
+	h_with->service.engine().queue(script);
+	h_without->service.engine().queue(script);
+
+	auto const req_with = std::format(
+	    "POST /v1/responses HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nContent-Length: {}\r\n"
+	    "X-Request-Id: deriv-1\r\nX-Hadal-Derivation: 1\r\n\r\n{}",
+	    body.size(), body);
+	auto const req_without = create(body, "deriv-1");
+
+	auto const ans_with = h_with->ask(*peer_with, req_with);
+	auto const ans_without = h_without->ask(*peer_without, req_without);
+	if (!ans_with || !ans_without || ans_with->status != 200 || ans_without->status != 200) {
+		return false;
+	}
+	// OpenAI JSON response body must be 100% identical with or without X-Hadal-Derivation.
+	if (ans_with->body != ans_without->body) {
+		return false;
+	}
+	if (ans_without->fields.contains("x-hadal-derivation-tape")) {
+		return false;
+	}
+	auto const header_it = ans_with->fields.find("x-hadal-derivation-tape");
+	if (header_it == ans_with->fields.end()) {
+		return false;
+	}
+	auto const compiled = engine::grammar::compile_lark(lark_def);
+	if (!compiled) {
+		return false;
+	}
+	auto const digest = sha256::digest(lark_def);
+	auto sha_bytes = std::array<std::uint8_t, 32>{};
+	std::ranges::transform(digest.bytes, sha_bytes.begin(), [](std::byte b) { return std::to_integer<std::uint8_t>(b); });
+	auto const expected_tape = engine::grammar::extract_derivation_tape(*compiled, "12+34", sha_bytes);
+	if (!expected_tape) {
+		return false;
+	}
+	return header_it->second == engine::grammar::base64_encode(*expected_tape);
+}
+
 }
 
 auto main(int argc, char** argv) -> int {
@@ -526,6 +591,10 @@ auto main(int argc, char** argv) -> int {
 	                  }),
 	                  t::test("delta_envelope_bound_is_exact", [](t::Context& ctx) {
 		                  ctx.expect(delta_envelope_bound_is_exact(), "max_delta_envelope_bytes matches exact serialized envelope");
+	                  }),
+	                  t::test("opt_in_derivation_tape_header", [](t::Context& ctx) {
+		                  ctx.expect(opt_in_derivation_tape_header_leaves_json_unchanged(),
+		                             "X-Hadal-Derivation attaches base64 HDT1 header with unchanged JSON body");
 	                  }),
 	              });
 }

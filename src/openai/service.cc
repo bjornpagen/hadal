@@ -8,6 +8,7 @@ import engine.http;
 import engine.json;
 import engine.model;
 import engine.net;
+import engine.sha256;
 import engine.store;
 import :boundary;
 import :error;
@@ -126,6 +127,7 @@ struct ResponseLive {
 	Assembly assembly;
 	std::vector<json::StoredInput> input;
 	Phase phase;
+	http::Derivation derivation;
 };
 
 /** A request the service owes an answer, keyed by its exchange. */
@@ -158,6 +160,40 @@ struct Live {
 
 [[nodiscard]] auto ok(std::string body) -> http::Response {
 	return http::Response{.status = http::StatusCode::Ok, .content_type = http::ContentType::Json, .body = std::move(body)};
+}
+
+/** Extracts a base64 HDT1 derivation tape for the first completed custom Lark tool call in `response`, if any. */
+[[nodiscard]] auto derivation_tape_header(json::Response const& response) -> std::optional<std::string> {
+	if (response.status != json::ResponseStatus::Completed) {
+		return std::nullopt;
+	}
+	for (auto const& item : response.output) {
+		auto const call = core::alternative<json::CustomCallOutput>(item);
+		if (!call) {
+			continue;
+		}
+		auto const tool = std::ranges::find(response.tools, call->name, &json::Tool::name);
+		if (tool == response.tools.end()) {
+			continue;
+		}
+		auto const custom = core::alternative<json::CustomTool>(tool->input);
+		if (!custom || !custom->grammar || custom->grammar->syntax != json::GrammarSyntax::Lark) {
+			continue;
+		}
+		auto const compiled = grammar::compile_lark(custom->grammar->definition);
+		if (!compiled) {
+			return std::nullopt;
+		}
+		auto const digest = sha256::digest(custom->grammar->definition);
+		auto sha_bytes = std::array<std::uint8_t, 32>{};
+		std::ranges::transform(digest.bytes, sha_bytes.begin(), [](std::byte b) { return std::to_integer<std::uint8_t>(b); });
+		auto const tape = grammar::extract_derivation_tape(*compiled, call->input, sha_bytes);
+		if (!tape) {
+			return std::nullopt;
+		}
+		return grammar::base64_encode(*tape);
+	}
+	return std::nullopt;
 }
 
 [[nodiscard]] auto too_long(PromptTooLong refused, std::optional<std::int64_t> budget, std::string_view param) -> ApiError {
@@ -202,7 +238,7 @@ public:
 		}
 		return std::visit(
 		    [&](auto& route) {
-			    return answer(exchange, request.id, route);
+			    return answer(exchange, request.id, request.derivation, route);
 		    },
 		    request.route);
 	}
@@ -275,8 +311,8 @@ private:
 		});
 	}
 
-	[[nodiscard]] auto answer(http::Exchange exchange, http::RequestId const& id, http::CreateResponse<body_bounds>& route)
-	    -> http::Answer {
+	[[nodiscard]] auto answer(http::Exchange exchange, http::RequestId const& id, http::Derivation derivation,
+	                          http::CreateResponse<body_bounds>& route) -> http::Answer {
 		if (outstanding_ >= L.requests) {
 			return busy_response();
 		}
@@ -295,6 +331,7 @@ private:
 		            .assembly = Assembly{std::move(admitted->response)},
 		            .input = std::move(admitted->input),
 		            .phase = Waiting{.delivery = admitted->delivery},
+		            .derivation = derivation,
 		        },
 		});
 		outstanding_ += 1;
@@ -302,8 +339,8 @@ private:
 		return http::Deferred{};
 	}
 
-	[[nodiscard]] auto answer(http::Exchange exchange, http::RequestId const& id, http::CreateChatCompletion<body_bounds>& route)
-	    -> http::Answer {
+	[[nodiscard]] auto answer(http::Exchange exchange, http::RequestId const& id, http::Derivation /*derivation*/,
+	                          http::CreateChatCompletion<body_bounds>& route) -> http::Answer {
 		if (outstanding_ >= L.requests) {
 			return busy_response();
 		}
@@ -324,8 +361,8 @@ private:
 		return http::Deferred{};
 	}
 
-	[[nodiscard]] auto answer(http::Exchange /*exchange*/, http::RequestId const& /*id*/, http::RetrieveResponse const& route)
-	    -> http::Answer {
+	[[nodiscard]] auto answer(http::Exchange /*exchange*/, http::RequestId const& /*id*/, http::Derivation /*derivation*/,
+	                          http::RetrieveResponse const& route) -> http::Answer {
 		if (auto const checked = check_retrieve(route.query); !checked) {
 			return error_response(checked.error());
 		}
@@ -336,8 +373,8 @@ private:
 		return ok(json::encode(stored->response));
 	}
 
-	[[nodiscard]] auto answer(http::Exchange /*exchange*/, http::RequestId const& /*id*/, http::DeleteResponse const& route)
-	    -> http::Answer {
+	[[nodiscard]] auto answer(http::Exchange /*exchange*/, http::RequestId const& /*id*/, http::Derivation /*derivation*/,
+	                          http::DeleteResponse const& route) -> http::Answer {
 		auto const id = store::ResponseId::parse(route.id.text);
 		if (!id || store_.remove(*id) == store::Removal::Absent) {
 			return error_response(not_found(route.id.text));
@@ -345,8 +382,8 @@ private:
 		return ok(json::encode_deleted(route.id.text));
 	}
 
-	[[nodiscard]] auto answer(http::Exchange /*exchange*/, http::RequestId const& /*id*/, http::ListInputItems const& route)
-	    -> http::Answer {
+	[[nodiscard]] auto answer(http::Exchange /*exchange*/, http::RequestId const& /*id*/, http::Derivation /*derivation*/,
+	                          http::ListInputItems const& route) -> http::Answer {
 		auto const paging = paging_of(route.query);
 		if (!paging) {
 			return error_response(paging.error());
@@ -362,8 +399,8 @@ private:
 		return ok(*std::move(page));
 	}
 
-	[[nodiscard]] auto answer(http::Exchange /*exchange*/, http::RequestId const& /*id*/, http::CancelResponse const& /*route*/) const
-	    -> http::Answer {
+	[[nodiscard]] auto answer(http::Exchange /*exchange*/, http::RequestId const& /*id*/, http::Derivation /*derivation*/,
+	                          http::CancelResponse const& /*route*/) const -> http::Answer {
 		return error_response(ApiError{
 		    .code = Code::UnsupportedParameter,
 		    .message = "only background responses can be cancelled, and background responses are not supported",
@@ -371,18 +408,18 @@ private:
 		});
 	}
 
-	[[nodiscard]] auto answer(http::Exchange /*exchange*/, http::RequestId const& /*id*/, http::ListModels const& /*route*/) const
-	    -> http::Answer {
+	[[nodiscard]] auto answer(http::Exchange /*exchange*/, http::RequestId const& /*id*/, http::Derivation /*derivation*/,
+	                          http::ListModels const& /*route*/) const -> http::Answer {
 		return ok(models_body(started_));
 	}
 
-	[[nodiscard]] auto answer(http::Exchange /*exchange*/, http::RequestId const& /*id*/, http::Health const& /*route*/) const
-	    -> http::Answer {
+	[[nodiscard]] auto answer(http::Exchange /*exchange*/, http::RequestId const& /*id*/, http::Derivation /*derivation*/,
+	                          http::Health const& /*route*/) const -> http::Answer {
 		return health_response(readiness_);
 	}
 
-	[[nodiscard]] auto answer(http::Exchange /*exchange*/, http::RequestId const& /*id*/, http::ServerStatus const& /*route*/) const
-	    -> http::Answer {
+	[[nodiscard]] auto answer(http::Exchange /*exchange*/, http::RequestId const& /*id*/, http::Derivation /*derivation*/,
+	                          http::ServerStatus const& /*route*/) const -> http::Answer {
 		return ok(status_body(snapshot_));
 	}
 
@@ -565,7 +602,11 @@ private:
 				std::ignore = port.respond(live.exchange, error_response(outgrown()));
 				forget(index);
 			} else if (live.producer == Producer::Done) {
-				std::ignore = port.respond(live.exchange, ok(json::encode(response.assembly.response())));
+				auto answered = ok(json::encode(response.assembly.response()));
+				if (response.derivation == http::Derivation::Requested) {
+					answered.derivation_tape = derivation_tape_header(response.assembly.response());
+				}
+				std::ignore = port.respond(live.exchange, answered);
 				forget(index);
 			}
 			return;

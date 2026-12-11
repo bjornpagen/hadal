@@ -40,6 +40,7 @@ struct Assembled {
 	Route<B> route;
 	std::optional<RequestId> client_id;
 	Persistence persistence;
+	Derivation derivation = Derivation::Absent;
 
 	[[nodiscard]] auto operator==(Assembled const&) const -> bool = default;
 };
@@ -130,6 +131,7 @@ public:
 			    .route = body_route<B>(reading->target, std::move(reading->body)),
 			    .client_id = std::move(reading->client_id),
 			    .persistence = reading->persistence,
+			    .derivation = reading->derivation,
 			};
 			stage_ = Heading{};
 			return assembled;
@@ -163,6 +165,7 @@ private:
 		BodyTarget target;
 		std::optional<RequestId> client_id;
 		Persistence persistence;
+		Derivation derivation;
 		Body<B> body;
 		std::size_t filled;
 	};
@@ -173,6 +176,7 @@ private:
 		    .route = whole_route<B>(std::move(route)),
 		    .client_id = std::move(head.client_id),
 		    .persistence = head.persistence,
+		    .derivation = head.derivation,
 		};
 	}
 
@@ -187,11 +191,13 @@ private:
 			    .route = body_route<B>(creating.target, std::move(body)),
 			    .client_id = std::move(head.client_id),
 			    .persistence = head.persistence,
+			    .derivation = head.derivation,
 			};
 		}
 		stage_ = Reading{.target = creating.target,
 		                 .client_id = std::move(head.client_id),
 		                 .persistence = head.persistence,
+		                 .derivation = head.derivation,
 		                 .body = std::move(body),
 		                 .filled = ready};
 		if (creating.expectation == Expectation::Continue) {

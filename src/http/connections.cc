@@ -593,7 +593,9 @@ private:
 					enqueue(handle);
 					return Arrived<B>{
 					    .exchange = Exchange{.connection = handle, .sequence = connection.sequence},
-					    .request = Request<B>{.id = std::move(id), .route = std::move(assembled->route)},
+					    .request = Request<B>{.id = std::move(id),
+					                          .route = std::move(assembled->route),
+					                          .derivation = assembled->derivation},
 					};
 				}
 				if (std::holds_alternative<Continue>(assembly)) {

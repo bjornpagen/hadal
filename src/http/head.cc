@@ -28,6 +28,7 @@ struct Head {
 	Routed routed;
 	std::optional<RequestId> client_id;
 	Persistence persistence;
+	Derivation derivation;
 };
 
 constexpr std::string_view crlf = "\r\n";
@@ -123,6 +124,7 @@ struct Fields {
 	std::optional<std::string_view> expect;
 	std::size_t ids = 0;
 	std::string_view id;
+	Derivation derivation = Derivation::Absent;
 };
 
 /**
@@ -178,6 +180,8 @@ template<std::size_t MaxBody>
 		} else if (equal_fold(name, "X-Request-Id")) {
 			++fields.ids;
 			fields.id = value;
+		} else if (equal_fold(name, "X-Hadal-Derivation") && value == "1") {
+			fields.derivation = Derivation::Requested;
 		}
 	}
 
@@ -208,6 +212,7 @@ template<std::size_t MaxBody>
 	    .routed = std::move(*routed),
 	    .client_id = fields.ids == 1 ? RequestId::parse(fields.id) : std::nullopt,
 	    .persistence = fields.persistence,
+	    .derivation = fields.derivation,
 	};
 }
 

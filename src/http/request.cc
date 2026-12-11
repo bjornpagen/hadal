@@ -230,11 +230,18 @@ export template<BodyBounds B>
 using Route = std::variant<CreateResponse<B>, CreateChatCompletion<B>, RetrieveResponse, DeleteResponse, ListInputItems, CancelResponse,
                            ListModels, Health, ServerStatus>;
 
+/** Whether the client opted in to an out-of-band HDT1 derivation tape header (`X-Hadal-Derivation: 1`). */
+export enum class Derivation : std::uint8_t {
+	Absent,
+	Requested,
+};
+
 /** A request the service handles. It owns every byte it carries. */
 export template<BodyBounds B>
 struct Request {
 	RequestId id;
 	Route<B> route;
+	Derivation derivation = Derivation::Absent;
 
 	[[nodiscard]] auto operator==(Request const&) const -> bool = default;
 };

@@ -15,4 +15,4 @@ target_sources(engine_openai PUBLIC FILE_SET CXX_MODULES FILES
 )
 target_link_libraries(engine_openai
 	PUBLIC engine_language_profile engine_chat engine_core engine_grammar engine_http engine_json engine_model engine_net
-	engine_regex engine_sampling engine_sched engine_store engine_tokenizer)
+	engine_regex engine_sampling engine_sched engine_sha256 engine_store engine_tokenizer)

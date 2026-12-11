@@ -58,6 +58,8 @@ export struct Response {
 	StatusCode status;
 	ContentType content_type;
 	std::string body;
+	/** Optional base64-encoded HDT1 derivation tape attached as `X-Hadal-Derivation-Tape` when opted in. */
+	std::optional<std::string> derivation_tape = std::nullopt;
 };
 
 /** One server-sent event. Its data may hold line breaks; each line becomes one `data:` field. */
@@ -78,10 +80,19 @@ constexpr std::string_view stream_end = "0\r\n\r\n";
 	return "close";
 }
 
+[[nodiscard]] constexpr auto is_base64_char(char c) -> bool {
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=';
+}
+
 [[nodiscard]] auto encode_whole(StatusCode status, std::string_view type, std::string_view body, std::optional<Methods> allow,
-                                Persistence persistence, RequestId const& id) -> std::string {
+                                std::optional<std::string_view> derivation_tape, Persistence persistence, RequestId const& id)
+    -> std::string {
 	auto text = std::format("HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: {}\r\nX-Request-Id: {}\r\n",
 	                        std::to_underlying(status), reason(status), type, body.size(), connection_value(persistence), id.text());
+	if (derivation_tape) {
+		core::invariant(std::ranges::all_of(*derivation_tape, is_base64_char));
+		text += std::format("X-Hadal-Derivation-Tape: {}\r\n", *derivation_tape);
+	}
 	if (allow) {
 		text += std::format("Allow: {}\r\n", allow_value(*allow));
 	}
@@ -93,7 +104,8 @@ constexpr std::string_view stream_end = "0\r\n\r\n";
 /** The bytes of a whole response; the caller has checked the body against max_response_body_bytes. */
 [[nodiscard]] auto encode_response(Response const& response, Persistence persistence, RequestId const& id) -> std::string {
 	core::invariant(response.body.size() <= max_response_body_bytes);
-	return encode_whole(response.status, media_type(response.content_type), response.body, std::nullopt, persistence, id);
+	auto const tape = response.derivation_tape ? std::optional<std::string_view>{*response.derivation_tape} : std::nullopt;
+	return encode_whole(response.status, media_type(response.content_type), response.body, std::nullopt, tape, persistence, id);
 }
 
 /**
@@ -107,14 +119,15 @@ constexpr std::string_view stream_end = "0\r\n\r\n";
 /** A refused request's response. Its connection always closes: the bytes after a refused head cannot be framed. */
 [[nodiscard]] auto encode_refusal(HttpError const& error, RequestId const& id) -> std::string {
 	auto const body = error_document(explanation(error), JsonText{"invalid_request_error"}, code_text(error));
-	return encode_whole(status_of(error), media_type(ContentType::Json), body, allowed_methods(error), Persistence::Close, id);
+	return encode_whole(status_of(error), media_type(ContentType::Json), body, allowed_methods(error), std::nullopt, Persistence::Close,
+	                    id);
 }
 
 /** The 500 that replaces a whole response longer than max_response_body_bytes. */
 [[nodiscard]] auto encode_oversized(Persistence persistence, RequestId const& id) -> std::string {
 	auto const body =
 	    error_document(JsonText{"the response is too large to send whole"}, JsonText{"server_error"}, JsonText{"response_too_large"});
-	return encode_whole(StatusCode::InternalServerError, media_type(ContentType::Json), body, std::nullopt, persistence, id);
+	return encode_whole(StatusCode::InternalServerError, media_type(ContentType::Json), body, std::nullopt, std::nullopt, persistence, id);
 }
 
 [[nodiscard]] auto encode_stream_head(Persistence persistence, RequestId const& id) -> std::string {

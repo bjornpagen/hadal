@@ -611,5 +611,23 @@ auto main(int argc, char** argv) -> int {
 			ctx.expect(draft_masking_matches_mask_view(*schema, get_other(), 20), "draft masking matches MaskView");
 		}
 	});
+	suite.add("masks_match_advance_lexer_rollback_seed_21", [&](t::Context& ctx) {
+		auto const rollback_grammar = lark("start: (FLOAT | NUM | DOT | IDENT)+\n"
+		                                   "NUM: /[0-9]+/\n"
+		                                   "FLOAT: /[0-9]+\\.[0-9]+/\n"
+		                                   "DOT: /\\./\n"
+		                                   "IDENT: /[a-z]+/\n");
+		auto const rollback_prefixes = std::vector<std::string_view>{"", "12", "12.", "12.a", "12.3", "12.abc."};
+		ctx.expect(masks_match_advance(rollback_grammar, get_other(), 21, 12, 40, rollback_prefixes),
+		           "bounded lexer rollback masks match advance");
+		ctx.expect(rollback_restores(rollback_grammar, get_small(), 22), "rollback restores lexer-rollback masks");
+	});
+	suite.add("masks_match_advance_leo_right_recursion_seed_23", [&](t::Context& ctx) {
+		auto const leo_grammar = lark("start: \"a\" start | \"a\"\n");
+		auto const leo_prefixes = std::vector<std::string_view>{"", "a", "aaaa", "aaaaaaaaaa"};
+		ctx.expect(masks_match_advance(leo_grammar, get_small(), 23, 8, 40, leo_prefixes),
+		           "Leo right-recursion masks match advance");
+		ctx.expect(rollback_restores(leo_grammar, get_small(), 24), "rollback restores Leo masks");
+	});
 	return suite.run(argc, argv);
 }

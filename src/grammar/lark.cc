@@ -562,6 +562,28 @@ public:
 				return refuse(Refusal::LarkUndefined, std::format("line {}: {}", rule.line, rule.name));
 			}
 		}
+		auto meta = LarkMeta{};
+		meta.rules.reserve(ast_.rules.size());
+		for (auto const& def : ast_.rules) {
+			auto const branches = def.options ? std::uint32_t{1}
+			                                  : core::narrow<std::uint32_t>(ast_.expansions[def.body.index].alternatives.size());
+			meta.rules.push_back(LarkRuleMeta{.name = def.name, .branches = branches});
+		}
+		for (auto const& def : ast_.terminals) {
+			if (!terminal_ids_.contains(def.name)) {
+				auto const id = core::narrow<std::uint32_t>(meta.terminals.size());
+				terminal_ids_.emplace(def.name, id);
+				meta.terminals.push_back(def.name);
+			}
+		}
+		for (auto const& [alias, common_name] : ast_.imports) {
+			std::ignore = common_name;
+			if (!terminal_ids_.contains(alias)) {
+				auto const id = core::narrow<std::uint32_t>(meta.terminals.size());
+				terminal_ids_.emplace(alias, id);
+				meta.terminals.push_back(alias);
+			}
+		}
 		if (!ast_.ignores.empty()) {
 			auto patterns = std::vector<regex::Expr>{};
 			for (auto const ignore : ast_.ignores) {
@@ -571,7 +593,9 @@ public:
 				}
 				patterns.push_back(*pattern);
 			}
-			ignore_ = builder_.star(builder_.lexeme(store_.any_of(patterns), Mode::Greedy, setting_.region));
+			auto const ignore_nt = builder_.star(builder_.lexeme(store_.any_of(patterns), Mode::Greedy, setting_.region));
+			builder_.set_ignore_nonterminal(ignore_nt);
+			ignore_ = ignore_nt;
 		}
 		auto const found = std::ranges::find(ast_.rules, std::string_view{"start"}, &Definition::name);
 		if (found == ast_.rules.end()) {
@@ -581,11 +605,13 @@ public:
 		if (!body) {
 			return body;
 		}
+		builder_.set_lark_meta(std::move(meta));
 		if (!ignore_) {
 			return *body;
 		}
 		auto const out = builder_.nonterminal();
-		builder_.rule(out, {*ignore_, *body, *ignore_});
+		// Leading ignore only; every non-empty lexeme carries its own trailing ignore so adjacent ignores cannot arise.
+		builder_.rule(out, {*ignore_, *body});
 		return out;
 	}
 
@@ -751,6 +777,52 @@ private:
 		return char32_t{value};
 	}
 
+	/** Attaches trailing `%ignore` to a non-empty symbol so ignored runs never duplicate across nullable rules. */
+	[[nodiscard]] auto with_ignore(Symbol symbol) -> Symbol {
+		if (!ignore_) {
+			return symbol;
+		}
+		if (auto const lexeme = core::alternative<Lexeme>(symbol)) {
+			if (auto const found = ignored_lexemes_.find(lexeme->index); found != ignored_lexemes_.end()) {
+				return found->second;
+			}
+			auto const out = builder_.nonterminal();
+			builder_.rule(out, {symbol, *ignore_});
+			ignored_lexemes_.emplace(lexeme->index, out);
+			return out;
+		}
+		auto const out = builder_.nonterminal();
+		builder_.rule(out, {symbol, *ignore_});
+		return out;
+	}
+
+	/** Builds a lexeme (optionally tagged as a named Lark terminal) with post-lexeme `%ignore` only on non-empty matches. */
+	[[nodiscard]] auto lexeme_symbol(regex::Expr expr, Mode mode, std::optional<std::uint32_t> terminal_id) -> Symbol {
+		if (expr == regex::nothing) {
+			return builder_.nonterminal();
+		}
+		if (!store_.nullable(expr)) {
+			auto const lex = terminal_id ? builder_.tagged_lexeme(expr, mode, setting_.region, *terminal_id)
+			                             : builder_.lexeme(expr, mode, setting_.region);
+			return with_ignore(lex);
+		}
+		auto const nonempty = store_.both(expr, store_.concat(store_.bytes(regex::ByteSet::range(0, 255)), regex::everything));
+		auto const out = builder_.nonterminal();
+		if (terminal_id) {
+			builder_.tag_nonterminal_terminal(out, *terminal_id);
+		}
+		builder_.rule(out, {});
+		if (nonempty != regex::nothing) {
+			auto const lex = builder_.lexeme(nonempty, mode, setting_.region);
+			if (ignore_) {
+				builder_.rule(out, {lex, *ignore_});
+			} else {
+				builder_.rule(out, {lex});
+			}
+		}
+		return out;
+	}
+
 	/** A rule by name, its nonterminal made on first use, so rules may refer to each other in any order. */
 	[[nodiscard]] auto rule(std::string const& name, std::size_t line) -> core::Result<Symbol, GrammarError> {
 		if (auto const found = rules_.find(name); found != rules_.end()) {
@@ -760,6 +832,7 @@ private:
 		if (definition == ast_.rules.end()) {
 			return refuse(Refusal::LarkUndefined, at(line, name));
 		}
+		auto const rule_id = core::narrow<std::uint32_t>(definition - ast_.rules.begin());
 		if (definition->options) {
 			// A rule with lexeme options is one lexeme: its body must be a terminal's.
 			auto body = terminal_expansions(definition->body);
@@ -774,21 +847,24 @@ private:
 				}
 				language = store_.concat(language, *suffix);
 			}
-			auto const symbol = builder_.lexeme(language, definition->options->mode, setting_.region);
-			rules_.emplace(name, symbol);
-			return symbol;
+			auto const symbol = lexeme_symbol(language, definition->options->mode, std::nullopt);
+			auto const out = builder_.nonterminal();
+			builder_.tagged_rule(out, {symbol}, LarkRuleOrigin{.rule_id = rule_id, .branch_idx = 0});
+			rules_.emplace(name, out);
+			return out;
 		}
 		auto const out = builder_.nonterminal();
 		rules_.emplace(name, out);
-		auto read = rule_body(out, definition->body);
+		auto read = rule_body(out, definition->body, rule_id);
 		if (!read) {
 			return std::unexpected(read.error());
 		}
 		return out;
 	}
 
-	[[nodiscard]] auto rule_body(Nonterminal out, ExpansionsRef ref) -> core::Result<void, GrammarError> {
-		for (auto const& alternative : ast_.expansions[ref.index].alternatives) {
+	[[nodiscard]] auto rule_body(Nonterminal out, ExpansionsRef ref, std::optional<std::uint32_t> rule_id)
+	    -> core::Result<void, GrammarError> {
+		for (auto const [branch, alternative] : std::views::enumerate(ast_.expansions[ref.index].alternatives)) {
 			if (alternative.conjuncts.size() > 1) {
 				return refuse(Refusal::LarkOperator, at(alternative.line, "&"));
 			}
@@ -798,12 +874,14 @@ private:
 				if (!symbol) {
 					return std::unexpected(symbol.error());
 				}
-				if (ignore_ && !rhs.empty()) {
-					rhs.push_back(*ignore_);
-				}
 				rhs.push_back(*symbol);
 			}
-			builder_.rule(out, std::move(rhs));
+			if (rule_id) {
+				builder_.tagged_rule(out, std::move(rhs),
+				                     LarkRuleOrigin{.rule_id = *rule_id, .branch_idx = core::narrow<std::uint32_t>(branch)});
+			} else {
+				builder_.rule(out, std::move(rhs));
+			}
 		}
 		return {};
 	}
@@ -821,8 +899,7 @@ private:
 			builder_.rule(out, {});
 			return out;
 		}
-		auto const separator = ignore_ ? std::optional<Symbol>{*ignore_} : std::nullopt;
-		return builder_.separated(*base, separator, item.min, item.max);
+		return builder_.separated(*base, std::nullopt, item.min, item.max);
 	}
 
 	[[nodiscard]] auto rule_atom(AtomRef ref, std::size_t line) -> core::Result<Symbol, GrammarError> {
@@ -830,9 +907,21 @@ private:
 		if (auto const held = core::alternative<Name>(atom); held && held->kind == Kind::Rule) {
 			return rule(held->name, held->line);
 		}
+		if (auto const held = core::alternative<Name>(atom); held && held->kind == Kind::Terminal) {
+			if (auto const found = terminal_symbols_.find(held->name); found != terminal_symbols_.end()) {
+				return found->second;
+			}
+			auto language = terminal(held->name, held->line);
+			if (!language) {
+				return std::unexpected(language.error());
+			}
+			auto const symbol = lexeme_symbol(*language, Mode::Greedy, terminal_ids_.at(held->name));
+			terminal_symbols_.emplace(held->name, symbol);
+			return symbol;
+		}
 		if (auto const held = core::alternative<Group>(atom)) {
 			auto const out = builder_.nonterminal();
-			auto read = rule_body(out, held->inner);
+			auto read = rule_body(out, held->inner, std::nullopt);
 			if (!read) {
 				return std::unexpected(read.error());
 			}
@@ -840,7 +929,7 @@ private:
 		}
 		if (auto const held = core::alternative<Maybe>(atom)) {
 			auto const out = builder_.nonterminal();
-			auto read = rule_body(out, held->inner);
+			auto read = rule_body(out, held->inner, std::nullopt);
 			if (!read) {
 				return std::unexpected(read.error());
 			}
@@ -857,14 +946,18 @@ private:
 			}
 			documents_.push_back(std::make_unique<Value>(std::move(*document)));
 			auto compiler = SchemaCompiler{builder_, *documents_.back(), "", setting_.json, usage_};
-			return compiler.value(*documents_.back(), at(held->line, "%json"), Types::all(), 0);
+			auto compiled = compiler.value(*documents_.back(), at(held->line, "%json"), Types::all(), 0);
+			if (!compiled) {
+				return compiled;
+			}
+			return with_ignore(*compiled);
 		}
 		auto language = terminal_atom(ref);
 		if (!language) {
 			return std::unexpected(language.error());
 		}
 		std::ignore = line;
-		return builder_.lexeme(*language, Mode::Greedy, setting_.region);
+		return lexeme_symbol(*language, Mode::Greedy, std::nullopt);
 	}
 
 	Builder& builder_;
@@ -872,9 +965,12 @@ private:
 	Ast const& ast_;
 	Setting setting_;
 	Usage& usage_;
-	std::optional<Symbol> ignore_;
+	std::optional<Nonterminal> ignore_;
 	/** Terminal languages by name; nothing while one is being defined, which a reference back to it finds. */
 	std::map<std::string, std::optional<regex::Expr>> terminals_;
+	std::map<std::string, std::uint32_t> terminal_ids_;
+	std::map<std::string, Symbol> terminal_symbols_;
+	std::map<std::uint32_t, Nonterminal> ignored_lexemes_;
 	std::map<std::string, Symbol> rules_;
 	/** Embedded schema documents, kept while their compile reads them. */
 	std::vector<std::unique_ptr<Value>> documents_;

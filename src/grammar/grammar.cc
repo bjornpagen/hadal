@@ -7,6 +7,7 @@ export import :counting;
 export import :compiled;
 export import :lexer;
 export import :parser;
+export import :tape;
 export import :tokens;
 export import :matcher;
 export import :document;

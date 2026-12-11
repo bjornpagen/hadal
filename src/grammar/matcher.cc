@@ -8,6 +8,7 @@ import engine.regex;
 import :compiled;
 import :lexer;
 import :parser;
+import :tape;
 import :tokens;
 
 namespace engine::grammar {
@@ -290,6 +291,19 @@ public:
 	/** The lexer states and parser rows this matcher holds: its memory, for bounds and benchmarks. */
 	[[nodiscard]] auto footprint() const -> std::pair<std::size_t, std::size_t> {
 		return {lexer_states(), parser_.rows()};
+	}
+
+	/** Peak Earley items held in any computed row so far (O(1) on deterministic right-recursive grammars with Leo). */
+	[[nodiscard]] auto peak_row_items() const -> std::size_t {
+		return parser_.peak_row_items();
+	}
+
+	/**
+	 * Extracts the post-EOS binary `"HDT1"` derivation tape from the committed parse (valid whenever the matcher is
+	 * accepting or ended), embedding `sha256` in bytes 8..39. Returns `std::nullopt` if the parse is not complete.
+	 */
+	[[nodiscard]] auto extract_derivation_tape(std::span<std::uint8_t const, 32> sha256) -> std::optional<std::vector<std::uint8_t>> {
+		return grammar::extract_derivation_tape(parser_, grammar_, committed_, sha256);
 	}
 
 private:

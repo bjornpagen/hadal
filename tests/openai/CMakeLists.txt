@@ -21,4 +21,4 @@ engine_test(openai.api SOURCES api.test.cc
 	engine_sampling engine_sched engine_tokenizer)
 engine_test(openai.flow SOURCES flow.test.cc
 	LINK engine_openai engine_openai_engine_double engine_openai_harness engine_grammar engine_http engine_http_test_client engine_json engine_net
-	engine_sched engine_tokenizer)
+	engine_sched engine_sha256 engine_tokenizer)

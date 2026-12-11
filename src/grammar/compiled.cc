@@ -25,6 +25,8 @@ struct Rule {
 	Nonterminal lhs;
 	/** The slot of its first symbol (or its end, for an empty rule). */
 	std::uint32_t first;
+	/** The named Lark rule and alternative index, when compiled from a Lark rule definition. */
+	std::optional<LarkRuleOrigin> lark;
 };
 
 /** A lexeme outside every region. */
@@ -43,6 +45,7 @@ struct Closing {
 	Region region;
 	Lexeme inner;
 	Lexeme close;
+	std::uint32_t close_bytes;
 };
 
 using Placement = std::variant<Free, Inside, Closing>;
@@ -53,6 +56,8 @@ struct CompiledLexeme {
 	Placement placement;
 	/** Its length bound, counted beside the automaton, if it has one. */
 	std::optional<Counting> counting;
+	/** Its named Lark terminal id, when compiled from a named Lark terminal reference. */
+	std::optional<std::uint32_t> terminal_id;
 };
 
 /** A region's two guards, run over all of its text: free of forbidden words; a prefix of that and the closing. */
@@ -140,6 +145,24 @@ public:
 		return nullable_.size();
 	}
 
+	/** The named Lark terminal id if this nonterminal is a nullable-terminal wrapper. */
+	[[nodiscard]] auto terminal_of(Nonterminal nonterminal) const -> std::optional<std::uint32_t> {
+		return nonterminal_terminals_[nonterminal.index];
+	}
+
+	/** The `%ignore` repetition nonterminal, if this grammar was compiled from Lark with `%ignore`. */
+	[[nodiscard]] auto ignore_nonterminal() const -> std::optional<Nonterminal> {
+		return ignore_nonterminal_;
+	}
+
+	/** Source rule/terminal metadata in Lark definition order, when compiled from Lark. */
+	[[nodiscard]] auto lark_meta() const -> std::optional<LarkMeta const&> {
+		if (!lark_meta_) {
+			return std::nullopt;
+		}
+		return *lark_meta_;
+	}
+
 private:
 	Grammar() = default;
 
@@ -153,6 +176,9 @@ private:
 	std::vector<std::uint32_t> predictions_;
 	std::vector<std::uint32_t> prediction_begin_;
 	std::vector<std::uint8_t> nullable_;
+	std::vector<std::optional<std::uint32_t>> nonterminal_terminals_;
+	std::optional<Nonterminal> ignore_nonterminal_;
+	std::optional<LarkMeta> lark_meta_;
 	Nonterminal start_{};
 };
 
@@ -263,8 +289,10 @@ auto Grammar::compile(Builder builder, Nonterminal start) -> core::Result<Gramma
 			}
 		}
 		states += automaton->states();
-		auto const live = counting ? counting->feasible(out.remainders_[counting->table], automaton->start(), out.units_.at(std::to_underlying(counting->unit))->start(), 0)
-		                           : automaton->start() != regex::dead;
+		auto const live =
+		    counting ? counting->feasible(out.remainders_[counting->table], automaton->start(),
+		                                  out.units_.at(std::to_underlying(counting->unit)).value().start(), 0)
+		             : automaton->start() != regex::dead;
 		lexeme_live.push_back(live);
 		automata.emplace_back(std::move(*automaton));
 		countings.push_back(counting);
@@ -314,7 +342,11 @@ auto Grammar::compile(Builder builder, Nonterminal start) -> core::Result<Gramma
 	for (auto const lexeme : used_lexemes) {
 		auto const& spec = builder.lexeme_specs()[lexeme.index];
 		auto const placement = spec.region ? Placement{Inside{.region = spec.region.value()}} : Placement{Free{}};
-		out.lexemes_.push_back(CompiledLexeme{.automaton = std::move(automata[lexeme.index]).value(), .mode = spec.mode, .placement = placement, .counting = countings[lexeme.index]});
+		out.lexemes_.push_back(CompiledLexeme{.automaton = std::move(automata[lexeme.index]).value(),
+		                                      .mode = spec.mode,
+		                                      .placement = placement,
+		                                      .counting = countings[lexeme.index],
+		                                      .terminal_id = spec.terminal_id});
 	}
 	out.closings_.assign(out.lexemes_.size(), std::nullopt);
 	for (auto const [number, lexeme] : std::views::enumerate(used_lexemes)) {
@@ -335,10 +367,12 @@ auto Grammar::compile(Builder builder, Nonterminal start) -> core::Result<Gramma
 		states += automaton->states();
 		auto const inner = Lexeme{.index = core::narrow<std::uint32_t>(number)};
 		out.closings_[inner.index] = Lexeme{.index = core::narrow<std::uint32_t>(out.lexemes_.size())};
-		out.lexemes_.push_back(CompiledLexeme{.automaton = std::move(*automaton),
-		                                      .mode = Mode::Lazy,
-		                                      .placement = Closing{.region = *spec.region, .inner = inner, .close = Lexeme{.index = *close}},
-		                                      .counting = std::nullopt});
+		out.lexemes_.push_back(CompiledLexeme{
+		    .automaton = std::move(*automaton),
+		    .mode = Mode::Lazy,
+		    .placement = Closing{.region = *spec.region, .inner = inner, .close = Lexeme{.index = *close}, .close_bytes = region.close_bytes},
+		    .counting = std::nullopt,
+		    .terminal_id = std::nullopt});
 	}
 	out.closings_.resize(out.lexemes_.size(), std::nullopt);
 	for (auto const& region : regions) {
@@ -361,16 +395,26 @@ auto Grammar::compile(Builder builder, Nonterminal start) -> core::Result<Gramma
 		return Lexeme{.index = *lexeme_map[std::get<Lexeme>(symbol).index]};
 	};
 	auto per_nonterminal = std::vector<std::vector<std::uint32_t>>(order.size());
+	out.nonterminal_terminals_.reserve(order.size());
+	auto const builder_nt_terminals = builder.nonterminal_terminals();
 	for (auto const [number, old] : std::views::enumerate(order)) {
+		out.nonterminal_terminals_.push_back(builder_nt_terminals[old.index]);
 		for (auto const rule_index : by_lhs[old.index]) {
 			auto const rule_number = core::narrow<std::uint32_t>(out.rules_.size());
 			auto const first = core::narrow<std::uint32_t>(out.slots_.size());
-			out.rules_.push_back(Rule{.lhs = Nonterminal{.index = core::narrow<std::uint32_t>(number)}, .first = first});
+			out.rules_.push_back(
+			    Rule{.lhs = Nonterminal{.index = core::narrow<std::uint32_t>(number)}, .first = first, .lark = all_rules[rule_index].lark});
 			std::ranges::transform(all_rules[rule_index].rhs, std::back_inserter(out.slots_), remap);
 			out.slots_.emplace_back(End{.rule = rule_number});
 			per_nonterminal[core::narrow<std::size_t>(number)].push_back(first);
 		}
 	}
+	if (auto const ignore_nt = builder.ignore_nonterminal()) {
+		if (auto const mapped = nonterminal_map[ignore_nt->index]) {
+			out.ignore_nonterminal_ = Nonterminal{.index = *mapped};
+		}
+	}
+	out.lark_meta_ = builder.take_lark_meta();
 	out.prediction_begin_.push_back(0);
 	for (auto const& firsts : per_nonterminal) {
 		std::ranges::copy(firsts, std::back_inserter(out.predictions_));
