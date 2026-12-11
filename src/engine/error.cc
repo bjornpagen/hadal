@@ -55,37 +55,48 @@ export struct [[nodiscard]] EngineError {
 
 static_assert(core::Classified<EngineError>);
 
+constexpr auto fault_names = core::EnumMap<EngineFault, 10>{{{
+    {"ImageInvalid", EngineFault::ImageInvalid},
+    {"TierMismatch", EngineFault::TierMismatch},
+    {"DriverUnavailable", EngineFault::DriverUnavailable},
+    {"WrongMachine", EngineFault::WrongMachine},
+    {"PeerAccessFailed", EngineFault::PeerAccessFailed},
+    {"KernelLoadFailed", EngineFault::KernelLoadFailed},
+    {"AllocationFailed", EngineFault::AllocationFailed},
+    {"RuntimeFailed", EngineFault::RuntimeFailed},
+    {"BindFailed", EngineFault::BindFailed},
+    {"CliInvalid", EngineFault::CliInvalid},
+}}};
+
+constexpr auto bake_failure_names = core::EnumMap<bake::Failure, 18>{{{
+    {"truncated image", bake::Failure::TruncatedImage},
+    {"bad magic (expected QW4I)", bake::Failure::BadMagic},
+    {"unsupported QW4I version", bake::Failure::UnsupportedVersion},
+    {"corrupt QW4I header", bake::Failure::CorruptHeader},
+    {"misaligned tensor entry", bake::Failure::MisalignedEntry},
+    {"tensor entry out of bounds", bake::Failure::OutOfBoundsEntry},
+    {"overlapping tensor entries", bake::Failure::OverlappingEntries},
+    {"SHA-256 content digest mismatch", bake::Failure::DigestMismatch},
+    {"duplicate tensor entry", bake::Failure::DuplicateTensor},
+    {"invalid tensor shape", bake::Failure::InvalidShape},
+    {"buffer size mismatch", bake::Failure::BufferSizeMismatch},
+    {"non-finite weight", bake::Failure::NonFiniteWeight},
+    {"non-finite scale", bake::Failure::NonFiniteScale},
+    {"index out of range", bake::Failure::IndexOutOfRange},
+    {"unknown tensor", bake::Failure::UnknownTensor},
+    {"missing tensor", bake::Failure::MissingTensor},
+    {"shape mismatch", bake::Failure::ShapeMismatch},
+    {"dtype mismatch", bake::Failure::DtypeMismatch},
+}}};
+
+static_assert(fault_names.valid_unique() && bake_failure_names.valid_unique());
+
 export [[nodiscard]] constexpr auto fault_name(EngineFault fault) -> std::string_view {
-	switch (fault) {
-	case EngineFault::ImageInvalid:
-		return "ImageInvalid";
-	case EngineFault::TierMismatch:
-		return "TierMismatch";
-	case EngineFault::DriverUnavailable:
-		return "DriverUnavailable";
-	case EngineFault::WrongMachine:
-		return "WrongMachine";
-	case EngineFault::PeerAccessFailed:
-		return "PeerAccessFailed";
-	case EngineFault::KernelLoadFailed:
-		return "KernelLoadFailed";
-	case EngineFault::AllocationFailed:
-		return "AllocationFailed";
-	case EngineFault::RuntimeFailed:
-		return "RuntimeFailed";
-	case EngineFault::BindFailed:
-		return "BindFailed";
-	case EngineFault::CliInvalid:
-		return "CliInvalid";
-	}
-	std::unreachable();
+	return fault_names.name(fault);
 }
 
 export [[nodiscard]] auto describe(EngineError const& error) -> std::string {
-	if (error.detail.empty()) {
-		return std::string{fault_name(error.fault)};
-	}
-	return std::format("{}: {}", fault_name(error.fault), error.detail);
+	return error.detail.empty() ? std::string{fault_name(error.fault)} : std::format("{}: {}", fault_name(error.fault), error.detail);
 }
 
 export [[nodiscard]] auto make_error(EngineFault fault, std::string detail) -> EngineError {
@@ -96,54 +107,13 @@ export [[nodiscard]] auto refuse(EngineFault fault, std::string detail) -> std::
 	return std::unexpected(make_error(fault, std::move(detail)));
 }
 
-[[nodiscard]] constexpr auto bake_failure_name(bake::Failure failure) -> std::string_view {
-	switch (failure) {
-	case bake::Failure::TruncatedImage:
-		return "truncated image";
-	case bake::Failure::BadMagic:
-		return "bad magic (expected QW4I)";
-	case bake::Failure::UnsupportedVersion:
-		return "unsupported QW4I version";
-	case bake::Failure::CorruptHeader:
-		return "corrupt QW4I header";
-	case bake::Failure::MisalignedEntry:
-		return "misaligned tensor entry";
-	case bake::Failure::OutOfBoundsEntry:
-		return "tensor entry out of bounds";
-	case bake::Failure::OverlappingEntries:
-		return "overlapping tensor entries";
-	case bake::Failure::DigestMismatch:
-		return "SHA-256 content digest mismatch";
-	case bake::Failure::DuplicateTensor:
-		return "duplicate tensor entry";
-	case bake::Failure::InvalidShape:
-		return "invalid tensor shape";
-	case bake::Failure::BufferSizeMismatch:
-		return "buffer size mismatch";
-	case bake::Failure::NonFiniteWeight:
-		return "non-finite weight";
-	case bake::Failure::NonFiniteScale:
-		return "non-finite scale";
-	case bake::Failure::IndexOutOfRange:
-		return "index out of range";
-	case bake::Failure::UnknownTensor:
-		return "unknown tensor";
-	case bake::Failure::MissingTensor:
-		return "missing tensor";
-	case bake::Failure::ShapeMismatch:
-		return "shape mismatch";
-	case bake::Failure::DtypeMismatch:
-		return "dtype mismatch";
-	}
-	std::unreachable();
-}
-
 export [[nodiscard]] auto from_file_error(std::string_view path, file::FileError const& error) -> EngineError {
 	return make_error(EngineFault::ImageInvalid, std::format("cannot map '{}': {}", path, file::describe(error)));
 }
 
 export [[nodiscard]] auto from_bake_error(std::string_view path, bake::BakeError const& error) -> EngineError {
-	return make_error(EngineFault::ImageInvalid, std::format("invalid QW4I image '{}': {}", path, bake_failure_name(error.failure)));
+	return make_error(EngineFault::ImageInvalid,
+	                  std::format("invalid QW4I image '{}': {}", path, bake_failure_names.name(error.failure)));
 }
 
 export [[nodiscard]] auto from_net_error(EngineFault fault, net::NetError const& error) -> EngineError {
@@ -161,71 +131,57 @@ export [[nodiscard]] auto from_spec_error(spec::ControllerError const& error) ->
 }
 
 export [[nodiscard]] auto from_device_error(driver::DeviceError const& error) -> EngineError {
-	struct Visitor {
-		[[nodiscard]] auto operator()(driver::DriverUnavailable const& e) const -> EngineError {
-			auto const lib = e.library == driver::Library::Cuda ? "CUDA" : "NVML";
-			auto const stage = e.stage == driver::LoadStage::Open ? "opening library" : "resolving symbol";
-			return make_error(EngineFault::DriverUnavailable,
-			                  std::format("{} driver unavailable while {} '{}'", lib, stage, e.name));
-		}
-
-		[[nodiscard]] auto operator()(driver::DriverTooOld const& e) const -> EngineError {
-			return make_error(EngineFault::WrongMachine,
-			                  std::format("CUDA driver version {} is older than required {}", e.found, e.required));
-		}
-
-		[[nodiscard]] auto operator()(driver::CardCount const& e) const -> EngineError {
-			return make_error(EngineFault::WrongMachine,
-			                  std::format("expected 2 RTX 3090 GPUs, found {}", e.found));
-		}
-
-		[[nodiscard]] auto operator()(driver::WrongCard const& e) const -> EngineError {
-			return make_error(EngineFault::WrongMachine,
-			                  std::format("GPU {} failed machine check (fact={}, found={})", e.ordinal, std::to_underlying(e.fact), e.found));
-		}
-
-		[[nodiscard]] auto operator()(driver::PeerUnreachable const& e) const -> EngineError {
-			return make_error(EngineFault::PeerAccessFailed,
-			                  std::format("GPU {} cannot access peer GPU {}", e.from, e.to));
-		}
-
-		[[nodiscard]] auto operator()(driver::NotNvlink const& e) const -> EngineError {
-			return make_error(EngineFault::PeerAccessFailed,
-			                  std::format("GPU {} NVLink {} fault ({})", e.ordinal, e.link, std::to_underlying(e.fault)));
-		}
-
-		[[nodiscard]] auto operator()(driver::Failure const& e) const -> EngineError {
-			auto const fault = e.status == driver::Status::OutOfMemory            ? EngineFault::AllocationFailed
-			                   : e.status == driver::Status::PeerAccessUnsupported ? EngineFault::PeerAccessFailed
-			                                                                       : EngineFault::RuntimeFailed;
-			return make_error(fault, std::format("CUDA call '{}' failed with status {}", e.symbol, std::to_underlying(e.status)));
-		}
-
-		[[nodiscard]] auto operator()(driver::ManagementFailure const& e) const -> EngineError {
-			return make_error(EngineFault::WrongMachine,
-			                  std::format("NVML call '{}' failed with status {}", e.symbol, std::to_underlying(e.status)));
-		}
-
-		[[nodiscard]] auto operator()(driver::ModuleRejected const& e) const -> EngineError {
-			return make_error(EngineFault::KernelLoadFailed,
-			                  std::format("PTX module rejected (status {}): {}", std::to_underlying(e.status), e.log));
-		}
-
-		[[nodiscard]] auto operator()(driver::KernelMissing const& e) const -> EngineError {
-			return make_error(EngineFault::KernelLoadFailed, std::format("kernel entry '{}' missing from PTX image", e.entry));
-		}
-
-		[[nodiscard]] auto operator()(driver::KernelSignature const& e) const -> EngineError {
-			return make_error(EngineFault::KernelLoadFailed,
-			                  std::format("kernel '{}' ABI signature mismatch (expected {} bytes)", e.entry, e.expected));
-		}
-
-		[[nodiscard]] auto operator()(hugepage::HugepageError const& e) const -> EngineError {
-			auto const reason = e.failure == hugepage::Failure::Exhausted ? "hugepage pool exhausted" : "hugepage allocation refused";
-			return make_error(EngineFault::AllocationFailed, std::string{reason});
-		}
-	};
-	return std::visit(Visitor{}, error.reason);
+	return core::match(
+	    error.reason,
+	    [](driver::DriverUnavailable const& e) {
+		    auto const lib = e.library == driver::Library::Cuda ? "CUDA" : "NVML";
+		    auto const stage = e.stage == driver::LoadStage::Open ? "opening library" : "resolving symbol";
+		    return make_error(EngineFault::DriverUnavailable,
+		                      std::format("{} driver unavailable while {} '{}'", lib, stage, e.name));
+	    },
+	    [](driver::DriverTooOld const& e) {
+		    return make_error(EngineFault::WrongMachine,
+		                      std::format("CUDA driver version {} is older than required {}", e.found, e.required));
+	    },
+	    [](driver::CardCount const& e) {
+		    return make_error(EngineFault::WrongMachine, std::format("expected 2 RTX 3090 GPUs, found {}", e.found));
+	    },
+	    [](driver::WrongCard const& e) {
+		    return make_error(EngineFault::WrongMachine,
+		                      std::format("GPU {} failed machine check (fact={}, found={})", e.ordinal, std::to_underlying(e.fact), e.found));
+	    },
+	    [](driver::PeerUnreachable const& e) {
+		    return make_error(EngineFault::PeerAccessFailed, std::format("GPU {} cannot access peer GPU {}", e.from, e.to));
+	    },
+	    [](driver::NotNvlink const& e) {
+		    return make_error(EngineFault::PeerAccessFailed,
+		                      std::format("GPU {} NVLink {} fault ({})", e.ordinal, e.link, std::to_underlying(e.fault)));
+	    },
+	    [](driver::Failure const& e) {
+		    auto const fault = e.status == driver::Status::OutOfMemory            ? EngineFault::AllocationFailed
+		                       : e.status == driver::Status::PeerAccessUnsupported ? EngineFault::PeerAccessFailed
+		                                                                           : EngineFault::RuntimeFailed;
+		    return make_error(fault, std::format("CUDA call '{}' failed with status {}", e.symbol, std::to_underlying(e.status)));
+	    },
+	    [](driver::ManagementFailure const& e) {
+		    return make_error(EngineFault::WrongMachine,
+		                      std::format("NVML call '{}' failed with status {}", e.symbol, std::to_underlying(e.status)));
+	    },
+	    [](driver::ModuleRejected const& e) {
+		    return make_error(EngineFault::KernelLoadFailed,
+		                      std::format("PTX module rejected (status {}): {}", std::to_underlying(e.status), e.log));
+	    },
+	    [](driver::KernelMissing const& e) {
+		    return make_error(EngineFault::KernelLoadFailed, std::format("kernel entry '{}' missing from PTX image", e.entry));
+	    },
+	    [](driver::KernelSignature const& e) {
+		    return make_error(EngineFault::KernelLoadFailed,
+		                      std::format("kernel '{}' ABI signature mismatch (expected {} bytes)", e.entry, e.expected));
+	    },
+	    [](hugepage::HugepageError const& e) {
+		    auto const reason = e.failure == hugepage::Failure::Exhausted ? "hugepage pool exhausted" : "hugepage allocation refused";
+		    return make_error(EngineFault::AllocationFailed, std::string{reason});
+	    });
 }
 
 }

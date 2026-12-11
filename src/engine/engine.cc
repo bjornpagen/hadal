@@ -3,6 +3,7 @@ export module engine.engine;
 
 export import :error;
 export import :image;
+export import :weights;
 export import :backend;
 export import :runtime;
 export import :service;

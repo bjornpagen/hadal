@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 module;
 
-// posix_spawn rather than fork: the callers are threaded, and only an exec-at-once spawn is safe there. Output reads
-// use poll(2) on the stdout pipe; exit waiting uses the platform's event-driven exit notification in `:wait`.
+// posix_spawn is thread-safe unlike fork; stdout reads use poll(2) and exit waits use `:wait`.
 #include <cerrno>
 #include <csignal>
 #include <poll.h>
@@ -15,13 +14,13 @@ export module engine.process:child;
 
 import std;
 import engine.core;
+import engine.posix;
 import :error;
 import :spawn;
 import :wait;
 
 namespace engine::process {
 
-/** The signal `terminate` sends, as a `Signalled` exit reports it. */
 export inline constexpr int termination_signal = SIGTERM;
 
 /**
@@ -39,146 +38,68 @@ export inline constexpr int termination_signal = SIGTERM;
  */
 export inline constexpr std::size_t max_line_bytes = 4096;
 
-/** The child returned from main or called exit, with this status. */
 export struct Exited {
 	int status;
-
 	[[nodiscard]] constexpr auto operator==(Exited const&) const -> bool = default;
 };
 
-/** A signal ended the child. */
 export struct Signalled {
 	int signal;
-
 	[[nodiscard]] constexpr auto operator==(Signalled const&) const -> bool = default;
 };
 
 export using Exit = std::variant<Exited, Signalled>;
 
-/** One line of the child's output, without its newline (the last line may have had none). */
 export struct Line {
 	std::string text;
-
 	[[nodiscard]] auto operator==(Line const&) const -> bool = default;
 };
 
-/** The child closed its output and every line has been read. */
 export struct Closed {
 	[[nodiscard]] constexpr auto operator==(Closed const&) const -> bool = default;
 };
 
-/** The deadline passed before a whole line arrived; what did arrive is kept for the next read. */
 export struct Quiet {
 	[[nodiscard]] constexpr auto operator==(Quiet const&) const -> bool = default;
 };
 
 export using Read = std::variant<Line, Closed, Quiet>;
 
-/** The one owner of a descriptor; the number never leaves this module. */
-class Fd {
+/** RAII wrapper for a POSIX spawn descriptor (`posix_spawn_file_actions_t` or `posix_spawnattr_t`). */
+template<class T, auto Init, auto Destroy>
+class SpawnObject {
 public:
-	explicit Fd(int value) noexcept : value_{value} {}
+	SpawnObject() = default;
+	SpawnObject(SpawnObject const&) = delete;
+	auto operator=(SpawnObject const&) -> SpawnObject& = delete;
+	SpawnObject(SpawnObject&&) = delete;
+	auto operator=(SpawnObject&&) -> SpawnObject& = delete;
 
-	Fd(Fd&& other) noexcept : value_{std::exchange(other.value_, -1)} {}
-
-	auto operator=(Fd&& other) noexcept -> Fd& {
-		if (this != &other) {
-			reset();
-			value_ = std::exchange(other.value_, -1);
-		}
-		return *this;
-	}
-
-	Fd(Fd const&) = delete;
-	auto operator=(Fd const&) -> Fd& = delete;
-
-	~Fd() {
-		reset();
-	}
-
-	[[nodiscard]] auto get() const noexcept -> int {
-		return value_;
-	}
-
-	/** False once closed or moved from. */
-	[[nodiscard]] auto open() const noexcept -> bool {
-		return value_ >= 0;
-	}
-
-	auto reset() noexcept -> void {
-		if (value_ >= 0) {
-			std::ignore = ::close(std::exchange(value_, -1));
-		}
-	}
-
-private:
-	int value_;
-};
-
-/** The file actions of one spawn, destroyed with the call. */
-class Actions {
-public:
-	Actions() = default;
-	Actions(Actions const&) = delete;
-	auto operator=(Actions const&) -> Actions& = delete;
-	Actions(Actions&&) = delete;
-	auto operator=(Actions&&) -> Actions& = delete;
-
-	~Actions() {
+	~SpawnObject() {
 		if (live_) {
-			std::ignore = ::posix_spawn_file_actions_destroy(&actions_);
+			std::ignore = Destroy(&object_);
 		}
 	}
 
 	[[nodiscard]] auto init() -> int {
-		auto const error = ::posix_spawn_file_actions_init(&actions_);
+		auto const error = Init(&object_);
 		live_ = error == 0;
 		return error;
 	}
 
-	[[nodiscard]] auto get() -> posix_spawn_file_actions_t& {
-		return actions_;
+	[[nodiscard]] auto get() -> T& {
+		return object_;
 	}
 
 private:
-	posix_spawn_file_actions_t actions_{};
+	T object_{};
 	bool live_ = false;
 };
 
-/** The attributes of one spawn, destroyed with the call. */
-class Attributes {
-public:
-	Attributes() = default;
-	Attributes(Attributes const&) = delete;
-	auto operator=(Attributes const&) -> Attributes& = delete;
-	Attributes(Attributes&&) = delete;
-	auto operator=(Attributes&&) -> Attributes& = delete;
+using Actions = SpawnObject<::posix_spawn_file_actions_t, &::posix_spawn_file_actions_init, &::posix_spawn_file_actions_destroy>;
+using Attributes = SpawnObject<::posix_spawnattr_t, &::posix_spawnattr_init, &::posix_spawnattr_destroy>;
 
-	~Attributes() {
-		if (live_) {
-			std::ignore = ::posix_spawnattr_destroy(&attributes_);
-		}
-	}
-
-	[[nodiscard]] auto init() -> int {
-		auto const error = ::posix_spawnattr_init(&attributes_);
-		live_ = error == 0;
-		return error;
-	}
-
-	[[nodiscard]] auto get() -> posix_spawnattr_t& {
-		return attributes_;
-	}
-
-private:
-	posix_spawnattr_t attributes_{};
-	bool live_ = false;
-};
-
-/**
- * The child starts with no blocked signals and the default action for the ones that stop a program, whatever the
- * spawning thread blocked or ignored (a server's reactor blocks SIGINT and SIGTERM to read them as events).
- */
+/** Resets child signal mask and stop-signal dispositions regardless of what the spawning reactor thread blocked. */
 [[nodiscard]] auto plain_signals(posix_spawnattr_t& attributes, std::uint32_t flags) -> int {
 	sigset_t none{};
 	sigset_t defaults{};
@@ -201,18 +122,13 @@ private:
 	if (WIFEXITED(status)) {
 		return Exited{.status = WEXITSTATUS(status)};
 	}
-	// waitpid without WUNTRACED reports only children that ended, by exit or by signal.
 	core::invariant(WIFSIGNALED(status));
 	return Signalled{.signal = WTERMSIG(status)};
 }
 
-/**
- * A child process and the read end of its standard output. Its standard input and error are this process's; no other
- * descriptor reaches it. Move-only; dropping a child that has not been reaped kills it with SIGKILL and reaps it.
- */
+/** Owned child process and stdout pipe; dropping an unreaped child sends SIGKILL and reaps it. */
 export class Child {
 public:
-	/** Spawns `program` (a path, not searched for) with `arguments` after its own name. */
 	[[nodiscard]] static auto spawn(std::filesystem::path const& program, std::span<std::string const> arguments)
 	    -> core::Result<Child, ProcessError> {
 		auto storage = std::vector<std::string>{program.string()};
@@ -228,8 +144,7 @@ public:
 		if (!ends) {
 			return std::unexpected(ends.error());
 		}
-		auto read_end = Fd{(*ends)[0]};
-		auto write_end = Fd{(*ends)[1]};
+		auto [read_end, write_end] = std::move(*ends);
 
 		auto actions = Actions{};
 		auto attributes = Attributes{};
@@ -243,12 +158,12 @@ public:
 			return failed(Stage::Spawn, prepared);
 		}
 		auto pid = pid_t{0};
-		/* SAFETY: argv and the environment are null-terminated arrays that outlive the call; posix_spawn copies them */
-		auto const spawned = ::posix_spawn(&pid, storage.front().c_str(), &actions.get(), &attributes.get(), argv.data(), environment());
-		if (spawned != 0) {
-			return failed(Stage::Spawn, spawned);
+		/* SAFETY: argv and environment are null-terminated arrays outliving posix_spawn. */
+		if (auto const err = ::posix_spawn(&pid, storage.front().c_str(), &actions.get(), &attributes.get(), argv.data(), environment());
+		    err != 0) {
+			return failed(Stage::Spawn, err);
 		}
-		// Only the child writes: the parent's copy of the write end would keep the pipe from ever reading closed.
+		// Close parent's copy of the write end so EOF reaches `read_end` once the child closes stdout.
 		write_end.reset();
 		return Child{pid, std::move(read_end)};
 	}
@@ -273,8 +188,8 @@ public:
 		}
 	}
 
-	/** The next line of the child's output, its end, or `Quiet` once `deadline` passes without a whole line. */
 	[[nodiscard]] auto read_line_until(std::chrono::steady_clock::time_point deadline) -> core::Result<Read, ProcessError> {
+		core::invariant(pid_ > 0);
 		for (;;) {
 			auto const end = buffer_.find('\n');
 			if (std::min(end, buffer_.size()) > max_line_bytes) {
@@ -285,11 +200,8 @@ public:
 				buffer_.erase(0, end + 1);
 				return line;
 			}
-			if (!out_.open()) {
-				if (!buffer_.empty()) {
-					return Line{.text = std::exchange(buffer_, {})};
-				}
-				return Closed{};
+			if (!out_.valid()) {
+				return buffer_.empty() ? Read{Closed{}} : Read{Line{.text = std::exchange(buffer_, {})}};
 			}
 			auto const now = std::chrono::steady_clock::now();
 			if (now >= deadline) {
@@ -320,20 +232,19 @@ public:
 		}
 	}
 
-	/** Asks the child to stop with SIGTERM; a child already reaped is left alone. */
+	/** Sends SIGTERM to the child; a child already reaped is left alone. */
 	[[nodiscard]] auto terminate() -> core::Result<void, ProcessError> {
-		if (exit_) {
-			return {};
-		}
-		// Until it is reaped the child exists, if only as a zombie, so the signal cannot reach another process.
-		if (::kill(pid_, SIGTERM) != 0) {
+		// Guard against moved-from pid_ == 0: kill(0, SIGTERM) would signal the entire process group.
+		core::invariant(pid_ > 0);
+		if (!exit_ && ::kill(pid_, SIGTERM) != 0) {
 			return failed(Stage::Signal, errno);
 		}
 		return {};
 	}
 
-	/** How the child ended, or nothing if it is still running at `deadline`. Once reaped, the same exit every call. */
+	/** Waits for exit until `deadline`; once reaped, repeats the same exit on later calls. */
 	[[nodiscard]] auto wait_until(std::chrono::steady_clock::time_point deadline) -> core::Result<std::optional<Exit>, ProcessError> {
+		core::invariant(pid_ > 0);
 		if (!exit_) {
 			auto const status = wait_status_until(pid_, deadline);
 			if (!status) {
@@ -347,11 +258,10 @@ public:
 	}
 
 private:
-	Child(pid_t pid, Fd out) : pid_{pid}, out_{std::move(out)} {}
+	Child(pid_t pid, posix::OwnedFd out) : pid_{pid}, out_{std::move(out)} {}
 
 	pid_t pid_;
-	Fd out_;
-	/** Output read and not yet returned as a line: at most one line's bound past the last newline. */
+	posix::OwnedFd out_;
 	std::string buffer_;
 	std::optional<Exit> exit_;
 };

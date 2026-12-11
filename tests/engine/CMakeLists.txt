@@ -7,6 +7,7 @@ engine_test(engine SOURCES engine.test.cc
 		engine_core
 		engine_driver
 		engine_driver_double
+		engine_file
 		engine_file_write
 		engine_grammar
 		engine_http
@@ -17,6 +18,10 @@ engine_test(engine SOURCES engine.test.cc
 		engine_model
 		engine_net
 		engine_openai
+		engine_ple
+		engine_qwen4_draft
+		engine_qwen4_mega
+		engine_qwen4_prefill
 		engine_sampling
 		engine_sampling_device
 		engine_sched

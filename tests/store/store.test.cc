@@ -161,6 +161,76 @@ auto ids_round_trip(t::Context& ctx, std::uint64_t seed) -> void {
 	}
 }
 
+/** Footprint counts every dynamic string across all input, output, metadata, and tool alternatives. */
+auto footprint_counts_all_variants(t::Context& ctx) -> void {
+	constexpr auto json_bounds = json::Bounds{.document_bytes = 256, .depth = 8, .string_bytes = 64, .members = 16, .number_chars = 16};
+	auto reader = json::Reader<json_bounds>::make();
+	if (!reader) {
+		ctx.fail("fixture json reader creates");
+		return;
+	}
+	auto args = json::JsonText::from(*reader, R"({"k":1})");
+	auto params = json::JsonText::from(*reader, R"({"type":"object"})");
+	if (!args || !params) {
+		ctx.fail("fixture json parses");
+		return;
+	}
+	auto const item = store::Stored{
+	    .response =
+	        json::Response{
+	            .id = "resp_0123456789abcdef0123456789abcdef",
+	            .created_at = 1,
+	            .completed_at = 2,
+	            .status = json::ResponseStatus::Completed,
+	            .instructions = std::string{"inst"},
+	            .metadata = {json::MetadataPair{.key = "mk", .value = "mvv"}},
+	            .model = "mod",
+	            .output =
+	                {
+	                    json::ReasoningOutput{.id = "r1", .text = "think", .status = json::ItemStatus::Completed},
+	                    json::MessageOutput{.id = "m1", .text = "hello", .status = json::ItemStatus::Completed},
+	                    json::FunctionCallOutput{
+	                        .id = "f1", .call_id = "c1", .name = "fn", .arguments = "{}", .status = json::ItemStatus::Completed},
+	                    json::CustomCallOutput{.id = "x1", .call_id = "c2", .name = "cu", .input = "raw"},
+	                },
+	            .tools =
+	                {
+	                    json::Tool{
+	                        .name = "ft", .description = std::string{"desc"}, .input = json::FunctionTool{.parameters = std::move(*params)}},
+	                    json::Tool{.name = "ct",
+	                               .description = std::nullopt,
+	                               .input = json::CustomTool{
+	                                   .grammar = json::Grammar{.syntax = json::GrammarSyntax::Regex, .definition = "[a-z]+"}}},
+	                },
+	            .tool_choice = json::ToolChoiceMode::Auto,
+	            .temperature = 1.0,
+	            .top_p = 1.0,
+	            .format = json::TextFormatMode::Text,
+	            .effort = json::Effort::XHigh,
+	            .max_output_tokens = std::nullopt,
+	            .previous_response_id = std::string{"prev"},
+	            .storage = json::Storage::Stored,
+	            .usage = json::Usage{.input_tokens = 1, .cached_tokens = 0, .output_tokens = 1, .reasoning_tokens = 0},
+	        },
+	    .input =
+	        {
+	            json::StoredInput{.id = "i1", .item = json::MessageItem{.role = json::Role::User, .text = "hi"}},
+	            json::StoredInput{.id = "i2", .item = json::FunctionCallItem{.call_id = "fc", .name = "f", .arguments = std::move(*args)}},
+	            json::StoredInput{.id = "i3", .item = json::FunctionOutputItem{.call_id = "fc", .output = "ok"}},
+	            json::StoredInput{.id = "i4", .item = json::CustomCallItem{.call_id = "cc", .name = "c", .input = "in"}},
+	            json::StoredInput{.id = "i5", .item = json::CustomOutputItem{.call_id = "cc", .output = "out"}},
+	            json::StoredInput{.id = "i6", .item = json::ReasoningItem{.text = "why"}},
+	        },
+	    .sequence = {1U, 2U, 3U},
+	};
+	auto const expected = sizeof(store::Stored) + sizeof(store::ResponseId) + (std::size_t{3} * sizeof(std::uint32_t)) +
+	                      (std::size_t{6} * sizeof(json::StoredInput)) + std::size_t{12} +
+	                      (2 + (2 + 1 + 7) + (2 + 2) + (2 + 1 + 2) + (2 + 3) + 3) + (std::size_t{4} * sizeof(json::OutputItem)) +
+	                      ((2 + 5) + (2 + 5) + (2 + 2 + 2 + 2) + (2 + 2 + 2 + 3)) + 37 + 3 + 4 + 4 + sizeof(json::MetadataPair) + 2 + 3 +
+	                      (std::size_t{2} * sizeof(json::Tool)) + (2 + 4 + 17) + (2 + 6);
+	ctx.expect_eq(store::footprint(item), expected);
+}
+
 }
 
 auto main(int argc, char** argv) -> int {
@@ -170,5 +240,6 @@ auto main(int argc, char** argv) -> int {
 	                  t::test("agrees_with_model_seed_2", [](t::Context& ctx) { agrees_with_the_model(ctx, 2); }),
 	                  t::test("parent_read_by_branches_stays", a_parent_read_by_its_branches_stays),
 	                  t::test("ids_round_trip_seed_1", [](t::Context& ctx) { ids_round_trip(ctx, 1); }),
+	                  t::test("footprint_counts_all_variants", footprint_counts_all_variants),
 	              });
 }

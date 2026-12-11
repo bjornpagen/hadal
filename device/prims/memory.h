@@ -101,6 +101,13 @@ struct WeightStream {
 	}
 };
 
+/** An 8-byte aligned pair of 32-bit words for 64-bit `v2.u32` global loads and stores. */
+struct alignas(8) Word2 {
+	unsigned word[2];
+};
+
+static_assert(sizeof(Word2) == 8 && alignof(Word2) == 8);
+
 /** 16 bytes of data that stays read-only for the kernel's lifetime, kept out of l1 (single use). */
 template<Eviction eviction>
 [[nodiscard]] __attribute__((device)) inline auto load_constant(Chunk const* source, Policy<eviction> policy) -> Chunk {
@@ -115,6 +122,27 @@ template<Eviction eviction>
 	return loaded;
 }
 
+/** One read-only 32-bit word kept out of L1 under `policy` (exceptions, row metadata, per-channel/block scales). */
+template<Eviction eviction>
+[[nodiscard]] __attribute__((device)) inline auto load_constant_u32(unsigned const* source, Policy<eviction> policy) -> unsigned {
+	unsigned loaded = 0U;
+	// Why ptx: non-coherent L1-bypass load with explicit L2 eviction policy exists only in ptx.
+	asm volatile(
+	    "{\n\t.reg .u64 gaddr;\n\tcvta.to.global.u64 gaddr, %1;\n\t"
+	    "ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [gaddr], %2;\n\t}"
+	    : "=r"(loaded)
+	    : "l"(source), "l"(policy.bits)
+	    : "memory");
+	return loaded;
+}
+
+/** One read-only FP32 scalar kept out of L1 under `policy`. */
+template<Eviction eviction>
+[[nodiscard]] __attribute__((device, always_inline)) inline auto load_constant_f32(float const* source, Policy<eviction> policy) -> float {
+	/* SAFETY: float and unsigned have identical size (4) and alignment (4). */
+	return __builtin_bit_cast(float, load_constant_u32(reinterpret_cast<unsigned const*>(source), policy));
+}
+
 /** 16 bytes another thread of the kernel may have written (ordered by an acquire), under `policy`. */
 template<Eviction eviction>
 [[nodiscard]] __attribute__((device)) inline auto load(Chunk const* source, Policy<eviction> policy) -> Chunk {
@@ -123,6 +151,20 @@ template<Eviction eviction>
 	    "{\n\t.reg .u64 gaddr;\n\tcvta.to.global.u64 gaddr, %4;\n\t"
 	    "ld.global.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [gaddr], %5;\n\t}"
 	    : "=r"(loaded.word[0]), "=r"(loaded.word[1]), "=r"(loaded.word[2]), "=r"(loaded.word[3])
+	    : "l"(source), "l"(policy.bits)
+	    : "memory");
+	return loaded;
+}
+
+/** 8 bytes (`v2.u32`) under `policy`. */
+template<Eviction eviction>
+[[nodiscard]] __attribute__((device)) inline auto load_v2(Word2 const* source, Policy<eviction> policy) -> Word2 {
+	Word2 loaded{};
+	// Why ptx: 64-bit vectorized global load with explicit L2 cache policy exists only in ptx.
+	asm volatile(
+	    "{\n\t.reg .u64 gaddr;\n\tcvta.to.global.u64 gaddr, %2;\n\t"
+	    "ld.global.L2::cache_hint.v2.u32 {%0, %1}, [gaddr], %3;\n\t}"
+	    : "=r"(loaded.word[0]), "=r"(loaded.word[1])
 	    : "l"(source), "l"(policy.bits)
 	    : "memory");
 	return loaded;
@@ -149,6 +191,18 @@ __attribute__((device)) inline void store(Chunk* destination, Chunk value, Polic
 	    "st.global.L2::cache_hint.v4.u32 [gaddr], {%1, %2, %3, %4}, %5;\n\t}"
 	    :
 	    : "l"(destination), "r"(value.word[0]), "r"(value.word[1]), "r"(value.word[2]), "r"(value.word[3]), "l"(policy.bits)
+	    : "memory");
+}
+
+/** Stores 8 bytes (`v2.u32`) under `policy`. */
+template<Eviction eviction>
+__attribute__((device)) inline void store_v2(Word2* destination, Word2 value, Policy<eviction> policy) {
+	// Why ptx: 64-bit vectorized global store with explicit L2 cache policy exists only in ptx.
+	asm volatile(
+	    "{\n\t.reg .u64 gaddr;\n\tcvta.to.global.u64 gaddr, %0;\n\t"
+	    "st.global.L2::cache_hint.v2.u32 [gaddr], {%1, %2}, %3;\n\t}"
+	    :
+	    : "l"(destination), "r"(value.word[0]), "r"(value.word[1]), "l"(policy.bits)
 	    : "memory");
 }
 

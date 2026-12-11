@@ -68,27 +68,22 @@ struct E4m3DecodedPairs {
 }
 
 /**
- * IEEE FP32 -> E4M3FN round-to-nearest ties-to-even with finite saturation to +-448.0 (0x7e/0xfe); NaN encodes to
- * canonical signed NaN (0x7f/0xff). Used for Software FP8 KV writes on sm_86.
+ * Branchless IEEE FP32 -> E4M3FN round-to-nearest ties-to-even with finite saturation to +-448.0 (0x7e/0xfe); NaN
+ * encodes to canonical signed NaN (0x7f/0xff). Compiles to predicated `selp` with zero control-flow branches.
  */
 [[nodiscard]] constexpr auto round_to_e4m3(float x) -> E4m3 {
 	unsigned const bits = __builtin_bit_cast(unsigned, x);
 	unsigned const sign = (bits >> 24U) & 0x80U;
 	unsigned const abs_bits = bits & 0x7fffffffU;
-	if (abs_bits > fp8_e4m3::fp32_inf_bits) {
-		return {.bits = static_cast<unsigned char>(sign | 0x7fU)};
-	}
-	if (abs_bits >= fp8_e4m3::max_finite_fp32_bits) {
-		return {.bits = static_cast<unsigned char>(sign | 0x7eU)};
-	}
-	if (abs_bits < fp8_e4m3::min_normal_fp32_bits) {
-		float const abs_x = __builtin_bit_cast(float, abs_bits);
-		unsigned const shifted = __builtin_bit_cast(unsigned, abs_x + fp8_e4m3::subnormal_round_shifter);
-		return {.bits = static_cast<unsigned char>(sign | (shifted - fp8_e4m3::subnormal_round_base))};
-	}
+	bool const is_sub = abs_bits < fp8_e4m3::min_normal_fp32_bits;
+	float const sub_x = __builtin_bit_cast(float, is_sub ? abs_bits : 0U);
+	unsigned const sub_mag = __builtin_bit_cast(unsigned, sub_x + fp8_e4m3::subnormal_round_shifter) - fp8_e4m3::subnormal_round_base;
 	unsigned const lsb = (abs_bits >> 20U) & 1U;
-	unsigned const rounded = (abs_bits - (120U << 23U)) + 0x7ffffU + lsb;
-	return {.bits = static_cast<unsigned char>(sign | (rounded >> 20U))};
+	unsigned const norm_mag = ((abs_bits - (120U << 23U)) + 0x7ffffU + lsb) >> 20U;
+	unsigned mag = is_sub ? sub_mag : norm_mag;
+	mag = abs_bits >= fp8_e4m3::max_finite_fp32_bits ? 0x7eU : mag;
+	mag = abs_bits > fp8_e4m3::fp32_inf_bits ? 0x7fU : mag;
+	return {.bits = static_cast<unsigned char>(sign | mag)};
 }
 
 /** BF16 -> E4M3FN saturation-round encoder (widening BF16 to FP32 is exact). */

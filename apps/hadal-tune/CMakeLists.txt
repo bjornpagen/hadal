@@ -2,7 +2,6 @@
 add_library(engine_tune_app)
 target_sources(engine_tune_app PUBLIC FILE_SET CXX_MODULES FILES
 	tune_app.cc
-	error.cc
 	cli.cc
 	bar0.cc
 	budget.cc
@@ -11,6 +10,7 @@ target_sources(engine_tune_app PUBLIC FILE_SET CXX_MODULES FILES
 target_link_libraries(engine_tune_app PUBLIC
 	engine_language_profile
 	engine_core
+	engine_cli
 	engine_model
 	engine_driver
 	engine_hugepage
@@ -21,9 +21,4 @@ target_link_libraries(engine_tune_app PUBLIC
 )
 
 add_executable(hadal-tune main.cc)
-target_link_libraries(hadal-tune PRIVATE
-	engine_tune_app
-	engine_language_profile
-	engine_core
-	engine_model
-)
+target_link_libraries(hadal-tune PRIVATE engine_tune_app engine_language_profile engine_core engine_cli)

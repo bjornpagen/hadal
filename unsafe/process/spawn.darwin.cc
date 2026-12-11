@@ -7,7 +7,6 @@ module;
 // process is reached through _NSGetEnviron.
 #include <cerrno>
 #include <crt_externs.h>
-#include <fcntl.h>
 #include <spawn.h>
 #include <unistd.h>
 
@@ -15,21 +14,20 @@ export module engine.process:spawn;
 
 import std;
 import engine.core;
+import engine.posix;
 import :error;
 
 namespace engine::process {
 
 /** A pipe whose two ends are not inherited across exec: [read, write]. */
-[[nodiscard]] auto open_pipe() -> core::Result<std::array<int, 2>, ProcessError> {
-	auto ends = std::array<int, 2>{-1, -1};
-	if (::pipe(ends.data()) != 0) {
+[[nodiscard]] auto open_pipe() -> core::Result<std::array<posix::OwnedFd, 2>, ProcessError> {
+	auto raw = std::array<int, 2>{-1, -1};
+	if (::pipe(raw.data()) != 0) {
 		return failed(Stage::Pipe, errno);
 	}
-	for (auto const end : ends) {
-		if (::fcntl(end, F_SETFD, FD_CLOEXEC) != 0) {
-			auto const error = errno;
-			std::ignore = ::close(ends[0]);
-			std::ignore = ::close(ends[1]);
+	auto ends = std::array{posix::OwnedFd{raw[0]}, posix::OwnedFd{raw[1]}};
+	for (auto const& end : ends) {
+		if (auto const error = posix::set_cloexec(end.get()); error != 0) {
 			return failed(Stage::Pipe, error);
 		}
 	}

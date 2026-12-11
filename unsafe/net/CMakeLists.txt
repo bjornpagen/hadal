@@ -12,11 +12,10 @@ endif()
 target_sources(engine_net PUBLIC FILE_SET CXX_MODULES FILES
 	net.cc
 	error.cc
-	fd.cc
 	fact.cc
 	${wait_backend}
 	socket.cc
 	poller.cc
 	mailbox.cc
 )
-target_link_libraries(engine_net PUBLIC engine_language_profile engine_core)
+target_link_libraries(engine_net PUBLIC engine_language_profile engine_core engine_posix)

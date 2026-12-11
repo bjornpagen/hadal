@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import std;
+import engine.cli;
 import engine.core;
 import engine.engine;
-import engine.exec;
-import engine.file;
 import engine.http;
 import engine.json;
 import engine.model;
@@ -11,13 +10,12 @@ import engine.net;
 import engine.openai;
 import engine.sampling;
 import engine.sha256;
-import engine.simdjson;
 
 namespace {
 
+namespace cli = engine::cli;
 namespace core = engine::core;
 namespace eng = engine::engine;
-namespace ex = engine::exec;
 namespace http = engine::http;
 namespace json = engine::json;
 namespace model = engine::model;
@@ -26,79 +24,33 @@ namespace openai = engine::openai;
 namespace sampling = engine::sampling;
 
 constexpr std::string_view app_name = "hadal";
-constexpr std::string_view app_version = "hadal 0.1.0 (Qwen4-35B-A3B CLI client and QW4I inspector)";
-constexpr std::size_t socket_chunk_bytes = http::max_stream_buffer_bytes;
+constexpr std::string_view app_version = "hadal 0.1.0 (Qwen4-35B-A3B CLI client and QW4I bundle inspector)";
+
+// @limitKind derived: one interactive stdin turn never exceeds the OpenAI per-string JSON bound.
+constexpr std::size_t max_stdin_line_bytes = json::request_bounds.string_bytes;
+// @limitKind provisional: caps operator --timeout-ms at 24h so deadline addition cannot overflow steady_clock.
+constexpr std::uint64_t max_timeout_ms = 86'400'000;
 
 constexpr json::Bounds client_json_bounds{
-    .document_bytes = http::max_event_bytes,
-    .depth = json::request_bounds.depth,
-    .string_bytes = http::max_event_bytes,
-    .members = json::request_bounds.members,
-    .number_chars = json::request_bounds.number_chars,
+    .document_bytes = http::max_event_bytes, .depth = json::request_bounds.depth, .string_bytes = http::max_event_bytes,
+    .members = json::request_bounds.members, .number_chars = json::request_bounds.number_chars,
 };
 static_assert(json::Enforceable<client_json_bounds>);
-
 using ClientReader = json::Reader<client_json_bounds>;
-using ClientObject = json::Object<client_json_bounds>;
 
-/** Explicit top-level CLI mode: live streaming chat client vs local QW4I image verification/inspection. */
-enum class CliMode : std::uint8_t {
-	Chat,
-	Inspect,
-};
+enum class ChatInvocation : std::uint8_t { Chat, Ask };
+enum class ChatRole : std::uint8_t { User, Assistant };
+enum class ThinkState : std::uint8_t { Closed, Open };
+enum class StreamDone : std::uint8_t { Open, Received };
 
-enum class ClientFault : std::uint8_t {
-	Network,
-	Disconnected,
-	Timeout,
-	HttpProtocol,
-	JsonDecode,
-	ServerError,
-	StreamError,
-};
-
-struct [[nodiscard]] ClientError {
-	ClientFault fault;
-	std::string detail;
-
-	[[nodiscard]] constexpr auto retry() const -> core::Retry {
-		switch (fault) {
-		case ClientFault::Network:
-		case ClientFault::Disconnected:
-		case ClientFault::Timeout:
-			return core::Retry::Transient;
-		case ClientFault::HttpProtocol:
-		case ClientFault::JsonDecode:
-		case ClientFault::ServerError:
-		case ClientFault::StreamError:
-			return core::Retry::Permanent;
-		}
-		std::unreachable();
-	}
-
-	[[nodiscard]] auto operator==(ClientError const&) const -> bool = default;
-};
-
-static_assert(core::Classified<ClientError>);
-
-template<class T>
-using ClientResult = core::Result<T, ClientError>;
-
-[[nodiscard]] auto fail_client(ClientFault fault, std::string detail) -> std::unexpected<ClientError> {
-	return std::unexpected(ClientError{.fault = fault, .detail = std::move(detail)});
-}
-
-struct HelpRequested {};
-struct VersionRequested {};
-
-struct CliError {
-	std::string message;
-};
+struct ChatTurn { ChatRole role; std::string content; };
+struct SingleTurn { std::string prompt; };
+struct Interactive {};
+using ChatSession = std::variant<SingleTurn, Interactive>;
 
 struct ChatOptions {
-	CliMode mode;
 	net::Endpoint server;
-	std::string prompt;
+	ChatSession session;
 	sampling::ReplyMode reply_mode;
 	json::Effort effort;
 	std::optional<std::uint32_t> max_tokens;
@@ -107,973 +59,365 @@ struct ChatOptions {
 	std::chrono::milliseconds timeout;
 };
 
-struct InspectOptions {
-	CliMode mode;
-	std::string image_path;
-};
+struct InspectOptions { std::string image_path; };
+using CliAction = std::variant<cli::HelpRequested, cli::VersionRequested, ChatOptions, InspectOptions>;
 
-using CliOutcome = std::variant<HelpRequested, VersionRequested, CliError, ChatOptions, InspectOptions>;
+constexpr auto role_map = core::EnumMap<ChatRole, 2>{{{{"user", ChatRole::User}, {"assistant", ChatRole::Assistant}}}};
+constexpr auto mode_map = core::EnumMap<sampling::ReplyMode, 2>{{{{"thinking", sampling::ReplyMode::Thinking}, {"non-thinking", sampling::ReplyMode::NonThinking}}}};
+constexpr auto effort_map = core::EnumMap<json::Effort, 4>{{{
+    {"none", json::Effort::None}, {"low", json::Effort::Low}, {"high", json::Effort::High}, {"xhigh", json::Effort::XHigh},
+}}};
+static_assert(role_map.valid_unique() && mode_map.valid_unique() && effort_map.valid_unique());
+
+[[nodiscard]] auto cli_err(std::string message) -> std::unexpected<cli::CliError> {
+	return std::unexpected(cli::CliError{.message = std::move(message)});
+}
+
+template<class T, class Parse>
+[[nodiscard]] auto parse_range(cli::ArgCursor& cur, std::string_view flag, std::optional<T>& dst, Parse parse, T lo, T hi,
+                               std::string_view desc) -> core::Result<void, cli::CliError> {
+	return cli::parse_flag_value(
+	    cur, flag, dst, cli::RepeatPolicy::Once,
+	    [parse, lo, hi](std::string_view raw) -> std::optional<T> {
+		    auto const v = parse(raw);
+		    return v && *v >= lo && *v <= hi ? v : std::nullopt;
+	    },
+	    desc);
+}
+
+template<class Handle>
+[[nodiscard]] auto scan_flags(std::span<std::string_view const> args, Handle handle) -> core::Result<std::optional<CliAction>, cli::CliError> {
+	auto cursor = cli::ArgCursor{args};
+	while (!cursor.done()) {
+		auto const token = cursor.next();
+		if (cli::is_help_flag(token)) { return std::optional<CliAction>{cli::HelpRequested{}}; }
+		if (cli::is_version_flag(token)) { return std::optional<CliAction>{cli::VersionRequested{}}; }
+		if (auto ok = handle(cursor, token); !ok) { return std::unexpected(std::move(ok.error())); }
+	}
+	return std::nullopt;
+}
 
 [[nodiscard]] auto format_help() -> std::string {
 	return std::format(
-	    "{} — Qwen4-35B-A3B CLI client and baked QW4I image inspector\n"
-	    "\n"
+	    "{0} — Qwen4-35B-A3B streaming CLI client and baked QW4I bundle inspector\n\n"
 	    "Usage:\n"
-	    "  {} chat --prompt <text> [options]\n"
-	    "  {} ask  --prompt <text> [options]\n"
-	    "  {} inspect --image <path.qw4i>\n"
-	    "\n"
+	    "  {0} [chat] [options]       Single-turn (--prompt) or interactive multi-turn REPL\n"
+	    "  {0} ask --prompt <text> [options]\n"
+	    "  {0} inspect [--image] <stem-or-path.qw4i>\n\n"
 	    "Chat / Ask Options:\n"
-	    "  --url <http://ip:port>     Server URL (default: http://127.0.0.1:8080).\n"
-	    "  --prompt <text>            User prompt (required, UTF-8).\n"
-	    "  --mode <thinking|non-thinking>\n"
-	    "                             Reply mode (default: thinking).\n"
-	    "  --effort <none|low|medium|high|xhigh>\n"
-	    "                             Reasoning effort (default: high for thinking, none for non-thinking).\n"
-	    "  --max-tokens <n>           Maximum completion tokens in [1, {}].\n"
-	    "  --temperature <f>          Sampling temperature in [0.0, {}].\n"
-	    "  --json-schema <file>       Constrain reply to a JSON Schema file.\n"
-	    "\n"
+	    "  --server <host:port|http://host:port>  Server endpoint (alias: --url; default: 127.0.0.1:8080).\n"
+	    "  --prompt <text>                        Single-turn user prompt (non-empty UTF-8).\n"
+	    "  --interactive                          Multi-turn REPL (default for `chat` without --prompt).\n"
+	    "  --mode <thinking|non-thinking>         Reply mode (default: thinking).\n"
+	    "  --effort <none|low|high|xhigh>         Reasoning effort (default: high / none).\n"
+	    "  --max-tokens <n>                       Maximum completion tokens in [1, {1}].\n"
+	    "  --temperature <f>                      Sampling temperature in [0.0, {2}].\n"
+	    "  --json-schema <file>                   Constrain reply to a JSON Schema file.\n"
+	    "  --timeout-ms <ms>                      Stream idle timeout in [1, {3}] ms (default: {4}).\n\n"
 	    "Inspect Options:\n"
-	    "  --image <path.qw4i>        Verify and inspect a baked QW4I weight image locally.\n"
-	    "\n"
-	    "General:\n"
-	    "  -h, --help                 Show this help text and exit 0.\n"
-	    "  -V, --version              Show version information and exit 0.\n",
-	    app_name, app_name, app_name, app_name, model::max_positions, sampling::temperature_maximum);
+	    "  --image <stem-or-path.qw4i>            Verify 3-file QW4I v2 bundle (or standalone .qw4i shard).\n\n"
+	    "Interactive Commands:  /clear (reset history),  /exit or /quit (leave REPL; EOF also exits).\n"
+	    "General:  -h, --help  |  -V, --version\n",
+	    app_name, model::max_positions, sampling::temperature_maximum, max_timeout_ms, openai::read_timeout.count());
 }
 
-template<std::unsigned_integral T>
-[[nodiscard]] auto parse_uint(std::string_view text) -> std::optional<T> {
-	if (text.empty()) {
-		return std::nullopt;
-	}
-	auto value = T{0};
-	auto const res = std::from_chars(text.data(), std::to_address(text.end()), value);
-	if (std::make_error_code(res.ec) || res.ptr != std::to_address(text.end())) {
-		return std::nullopt;
-	}
-	return value;
-}
-
-[[nodiscard]] auto parse_double(std::string_view text) -> std::optional<double> {
-	if (text.empty()) {
-		return std::nullopt;
-	}
-	auto value = 0.0;
-	auto const res = std::from_chars(text.data(), std::to_address(text.end()), value);
-	if (std::make_error_code(res.ec) || res.ptr != std::to_address(text.end()) || !std::isfinite(value)) {
-		return std::nullopt;
-	}
-	return value;
-}
-
-[[nodiscard]] auto parse_url(std::string_view text) -> std::optional<net::Endpoint> {
-	constexpr std::string_view scheme = "http://";
-	if (!text.starts_with(scheme)) {
-		return std::nullopt;
-	}
-	auto rest = text.substr(scheme.size());
-	while (rest.ends_with('/')) {
-		rest.remove_suffix(1);
-	}
-	auto const colon = rest.rfind(':');
-	auto const host = colon == std::string_view::npos ? rest : rest.substr(0, colon);
-	auto const port = colon == std::string_view::npos ? std::optional<std::uint16_t>{80} : parse_uint<std::uint16_t>(rest.substr(colon + 1));
-	if (!port || *port == 0 || host.empty()) {
-		return std::nullopt;
-	}
-	if (host == "localhost") {
-		return net::Endpoint{.address = net::loopback, .port = *port};
-	}
-	auto addr = net::Address{};
-	auto index = std::size_t{0};
-	for (auto const part : std::views::split(host, '.')) {
-		auto const octet = parse_uint<std::uint8_t>(std::string_view{part.begin(), part.end()});
-		if (!octet || index == addr.size()) {
-			return std::nullopt;
-		}
-		addr.at(index) = *octet;
-		++index;
-	}
-	if (index != addr.size()) {
-		return std::nullopt;
-	}
-	return net::Endpoint{.address = addr, .port = *port};
-}
-
-[[nodiscard]] auto parse_reply_mode(std::string_view text) -> std::optional<sampling::ReplyMode> {
-	if (text == "thinking") {
-		return sampling::ReplyMode::Thinking;
-	}
-	if (text == "non-thinking") {
-		return sampling::ReplyMode::NonThinking;
-	}
-	return std::nullopt;
-}
-
-[[nodiscard]] auto parse_effort(std::string_view text) -> std::optional<json::Effort> {
-	if (text == "none" || text == "off") {
-		return json::Effort::None;
-	}
-	if (text == "low") {
-		return json::Effort::Low;
-	}
-	if (text == "medium") {
-		return json::Effort::Medium;
-	}
-	if (text == "high") {
-		return json::Effort::High;
-	}
-	if (text == "xhigh") {
-		return json::Effort::XHigh;
-	}
-	return std::nullopt;
-}
-
-[[nodiscard]] constexpr auto effort_spelling(json::Effort effort) -> std::string_view {
-	switch (effort) {
-	case json::Effort::None:
-		return "none";
-	case json::Effort::Low:
-		return "low";
-	case json::Effort::Medium:
-		return "medium";
-	case json::Effort::High:
-		return "high";
-	case json::Effort::XHigh:
-		return "xhigh";
-	}
-	std::unreachable();
-}
-
-[[nodiscard]] auto load_json_schema_file(std::string_view path) -> std::expected<json::JsonText, std::string> {
-	auto mapped = engine::file::Mapping::open(std::filesystem::path{path});
-	if (!mapped) {
-		return std::unexpected(std::format("cannot open --json-schema '{}': {}", path, engine::file::describe(mapped.error())));
-	}
-	auto text = std::string{};
-	text.reserve(mapped->bytes().size());
-	for (auto const byte : mapped->bytes()) {
-		text.push_back(std::bit_cast<char>(byte));
-	}
-	auto reader = ClientReader::make();
-	if (!reader) {
-		return std::unexpected("failed initializing JSON validator");
-	}
-	auto parsed = json::JsonText::from(*reader, text);
-	if (!parsed) {
-		return std::unexpected(std::format("--json-schema '{}' is not valid JSON", path));
-	}
-	return std::move(*parsed);
-}
-
-[[nodiscard]] auto parse_chat_args(std::span<std::string_view const> args) -> CliOutcome {
-	auto server = net::Endpoint{.address = net::loopback, .port = 8080};
+[[nodiscard]] auto parse_chat_args(std::span<std::string_view const> args, ChatInvocation kind) -> core::Result<CliAction, cli::CliError> {
+	auto server = std::optional<net::Endpoint>{};
 	auto prompt = std::optional<std::string>{};
+	auto interactive = std::optional<Interactive>{};
 	auto mode = std::optional<sampling::ReplyMode>{};
 	auto effort = std::optional<json::Effort>{};
 	auto max_tokens = std::optional<std::uint32_t>{};
 	auto temperature = std::optional<double>{};
-	auto schema_path = std::optional<std::string_view>{};
+	auto schema_path = std::optional<std::filesystem::path>{};
+	auto timeout_ms = std::optional<std::uint64_t>{};
 
-	for (auto idx = std::size_t{0}; idx < args.size(); ++idx) {
-		auto const flag = args[idx];
-		if (flag == "-h" || flag == "--help") {
-			return HelpRequested{};
-		}
-		if (flag == "-V" || flag == "--version") {
-			return VersionRequested{};
-		}
-		auto const take = [&] -> std::optional<std::string_view> {
-			if (idx + 1 >= args.size()) {
-				return std::nullopt;
-			}
-			++idx;
-			return args[idx];
-		};
+	constexpr auto once = cli::RepeatPolicy::Once;
+	auto const parse_server = [](std::string_view raw) -> std::optional<net::Endpoint> {
+		auto const ep = cli::parse_endpoint(raw);
+		return ep && (ep->path.empty() || ep->path == "/") ? std::optional{ep->endpoint()} : std::nullopt;
+	};
+	auto const parse_prompt = [](std::string_view raw) -> std::optional<std::string> {
+		return !raw.empty() && core::utf8::valid(raw) ? std::optional<std::string>{std::in_place, raw} : std::nullopt;
+	};
+	auto early = scan_flags(args, [&](cli::ArgCursor& cur, std::string_view flag) -> core::Result<void, cli::CliError> {
+		if (flag == "--server" || flag == "--url") { return cli::parse_flag_value(cur, flag, server, once, parse_server, "host:port or http://host:port"); }
+		if (flag == "--prompt") { return cli::parse_flag_value(cur, flag, prompt, once, parse_prompt, "non-empty valid UTF-8"); }
+		if (flag == "--interactive") { return cli::assign_option(interactive, Interactive{}, flag, once); }
+		if (flag == "--mode") { return cli::parse_enum_flag(cur, flag, mode_map, mode, once, "'thinking' or 'non-thinking'"); }
+		if (flag == "--effort") { return cli::parse_enum_flag(cur, flag, effort_map, effort, once, "'none', 'low', 'high', or 'xhigh'"); }
+		if (flag == "--max-tokens") { return parse_range(cur, flag, max_tokens, cli::parse_uint<std::uint32_t>, 1U, core::narrow<std::uint32_t>(model::max_positions), std::format("integer in [1, {}]", model::max_positions)); }
+		if (flag == "--temperature") { return parse_range(cur, flag, temperature, cli::parse_double, 0.0, sampling::temperature_maximum, std::format("number in [0.0, {}]", sampling::temperature_maximum)); }
+		if (flag == "--json-schema") { return cli::parse_flag_value(cur, flag, schema_path, once, cli::parse_non_empty_path, "non-empty file path"); }
+		if (flag == "--timeout-ms") { return parse_range(cur, flag, timeout_ms, cli::parse_uint<std::uint64_t>, 1ULL, max_timeout_ms, std::format("integer in [1, {}]", max_timeout_ms)); }
+		return cli_err(std::format("unknown option '{}' for chat mode", flag));
+	});
+	if (!early) { return std::unexpected(std::move(early.error())); }
+	if (*early) { return std::move(**early); }
 
-		if (flag == "--url") {
-			auto const val = take();
-			auto const ep = val ? parse_url(*val) : std::nullopt;
-			if (!ep) {
-				return CliError{.message = "invalid --url (expected http://<ipv4|localhost>:<port>)"};
-			}
-			server = *ep;
-		} else if (flag == "--prompt") {
-			auto const val = take();
-			if (!val || val->empty() || !engine::simdjson::valid_utf8(*val)) {
-				return CliError{.message = "invalid or empty --prompt (must be non-empty UTF-8)"};
-			}
-			prompt = std::string{*val};
-		} else if (flag == "--mode") {
-			auto const val = take();
-			auto const parsed = val ? parse_reply_mode(*val) : std::nullopt;
-			if (!parsed) {
-				return CliError{.message = "invalid --mode (expected 'thinking' or 'non-thinking')"};
-			}
-			mode = *parsed;
-		} else if (flag == "--effort") {
-			auto const val = take();
-			auto const parsed = val ? parse_effort(*val) : std::nullopt;
-			if (!parsed) {
-				return CliError{.message = "invalid --effort (expected none, low, medium, high, or xhigh)"};
-			}
-			effort = *parsed;
-		} else if (flag == "--max-tokens") {
-			auto const val = take();
-			auto const parsed = val ? parse_uint<std::uint32_t>(*val) : std::nullopt;
-			if (!parsed || *parsed == 0 || *parsed > model::max_positions) {
-				return CliError{.message = std::format("invalid --max-tokens (expected integer in [1, {}])", model::max_positions)};
-			}
-			max_tokens = *parsed;
-		} else if (flag == "--temperature") {
-			auto const val = take();
-			auto const parsed = val ? parse_double(*val) : std::nullopt;
-			if (!parsed || *parsed < 0.0 || *parsed > sampling::temperature_maximum) {
-				return CliError{
-				    .message = std::format("invalid --temperature (expected number in [0.0, {}])", sampling::temperature_maximum)};
-			}
-			temperature = *parsed;
-		} else if (flag == "--json-schema") {
-			auto const val = take();
-			if (!val || val->empty()) {
-				return CliError{.message = "--json-schema requires a file path"};
-			}
-			schema_path = *val;
-		} else {
-			return CliError{.message = std::format("unknown argument '{}' for chat mode", flag)};
-		}
-	}
-
-	if (!prompt) {
-		return CliError{.message = "missing required --prompt <text>"};
-	}
+	if (kind == ChatInvocation::Ask && interactive) { return cli_err("'ask' does not accept --interactive (use 'chat')"); }
+	if (prompt && interactive) { return cli_err("--prompt conflicts with --interactive"); }
+	if (kind == ChatInvocation::Ask && !prompt) { return cli_err("'ask' requires --prompt <text>"); }
 
 	auto const resolved_mode = mode.value_or(effort == json::Effort::None ? sampling::ReplyMode::NonThinking : sampling::ReplyMode::Thinking);
 	auto const resolved_effort = effort.value_or(resolved_mode == sampling::ReplyMode::NonThinking ? json::Effort::None : json::Effort::High);
-	if (resolved_mode == sampling::ReplyMode::NonThinking && resolved_effort != json::Effort::None) {
-		return CliError{.message = "--mode non-thinking conflicts with non-none --effort"};
-	}
-	if (resolved_mode == sampling::ReplyMode::Thinking && resolved_effort == json::Effort::None) {
-		return CliError{.message = "--mode thinking conflicts with --effort none"};
-	}
+	if (resolved_mode == sampling::ReplyMode::NonThinking && resolved_effort != json::Effort::None) { return cli_err("--mode non-thinking conflicts with non-none --effort"); }
+	if (resolved_mode == sampling::ReplyMode::Thinking && resolved_effort == json::Effort::None) { return cli_err("--mode thinking conflicts with --effort none"); }
 
 	auto schema = std::optional<json::JsonText>{};
 	if (schema_path) {
-		auto loaded = load_json_schema_file(*schema_path);
-		if (!loaded) {
-			return CliError{.message = std::move(loaded.error())};
-		}
-		schema = std::move(*loaded);
+		auto const text = cli::read_text_file(*schema_path);
+		if (!text) { return std::unexpected(text.error()); }
+		auto reader = ClientReader::make();
+		if (!reader) { return cli_err("failed initializing JSON validator"); }
+		auto parsed = json::JsonText::from(*reader, *text);
+		if (!parsed) { return cli_err(std::format("--json-schema '{}' is not valid JSON", schema_path->string())); }
+		schema = std::move(*parsed);
 	}
-
 	return ChatOptions{
-	    .mode = CliMode::Chat,
-	    .server = server,
-	    .prompt = std::move(*prompt),
-	    .reply_mode = resolved_mode,
-	    .effort = resolved_effort,
-	    .max_tokens = max_tokens,
-	    .temperature = temperature,
-	    .json_schema = std::move(schema),
-	    .timeout = openai::read_timeout,
+	    .server = server.value_or(net::Endpoint{.address = net::loopback, .port = 8080}),
+	    .session = prompt ? ChatSession{SingleTurn{.prompt = std::move(*prompt)}} : ChatSession{Interactive{}},
+	    .reply_mode = resolved_mode, .effort = resolved_effort, .max_tokens = max_tokens, .temperature = temperature,
+	    .json_schema = std::move(schema), .timeout = timeout_ms ? std::chrono::milliseconds{*timeout_ms} : openai::read_timeout,
 	};
 }
 
-[[nodiscard]] auto parse_inspect_args(std::span<std::string_view const> args) -> CliOutcome {
+[[nodiscard]] auto parse_inspect_args(std::span<std::string_view const> args) -> core::Result<CliAction, cli::CliError> {
 	auto image_path = std::optional<std::string>{};
-	for (auto idx = std::size_t{0}; idx < args.size(); ++idx) {
-		auto const flag = args[idx];
-		if (flag == "-h" || flag == "--help") {
-			return HelpRequested{};
-		}
-		if (flag == "-V" || flag == "--version") {
-			return VersionRequested{};
-		}
-		if (flag == "--image") {
-			if (idx + 1 >= args.size() || args[idx + 1].empty()) {
-				return CliError{.message = "--image requires a path to a QW4I file"};
-			}
-			++idx;
-			image_path = std::string{args[idx]};
-		} else {
-			return CliError{.message = std::format("unknown argument '{}' for inspect mode", flag)};
-		}
-	}
-	if (!image_path) {
-		return CliError{.message = "inspect mode requires --image <path.qw4i>"};
-	}
-	return InspectOptions{.mode = CliMode::Inspect, .image_path = std::move(*image_path)};
+	auto early = scan_flags(args, [&](cli::ArgCursor& cur, std::string_view tok) -> core::Result<void, cli::CliError> {
+		if (tok == "--image") { return cli::parse_flag_value(cur, tok, image_path, cli::RepeatPolicy::Once, cli::parse_non_empty_string, "non-empty QW4I path"); }
+		if (!tok.starts_with('-') && !tok.empty()) { return cli::assign_option(image_path, std::string{tok}, "image path", cli::RepeatPolicy::Once); }
+		return cli_err(std::format("unknown argument '{}' for inspect mode", tok));
+	});
+	if (!early) { return std::unexpected(std::move(early.error())); }
+	if (*early) { return std::move(**early); }
+	if (!image_path) { return cli_err("inspect requires <stem-or-path.qw4i> (or --image <path>)"); }
+	return InspectOptions{.image_path = std::move(*image_path)};
 }
 
-[[nodiscard]] auto parse_cli(std::span<std::string_view const> args) -> CliOutcome {
-	if (args.empty()) {
-		return CliError{.message = "missing mode ('chat', 'ask', or 'inspect')"};
-	}
-	auto const command = args.front();
-	if (command == "-h" || command == "--help") {
-		return HelpRequested{};
-	}
-	if (command == "-V" || command == "--version") {
-		return VersionRequested{};
-	}
-	if (command == "chat" || command == "ask") {
-		return parse_chat_args(args.subspan(1));
-	}
-	if (command == "inspect") {
-		return parse_inspect_args(args.subspan(1));
-	}
-	return CliError{.message = std::format("unknown command '{}' (expected 'chat', 'ask', or 'inspect')", command)};
+[[nodiscard]] auto parse_cli(std::span<std::string_view const> args) -> core::Result<CliAction, cli::CliError> {
+	if (args.empty()) { return cli_err("missing command ('chat', 'ask', 'inspect') or chat options"); }
+	auto const head = args.front();
+	if (head == "chat") { return parse_chat_args(args.subspan(1), ChatInvocation::Chat); }
+	if (head == "ask") { return parse_chat_args(args.subspan(1), ChatInvocation::Ask); }
+	if (head == "inspect") { return parse_inspect_args(args.subspan(1)); }
+	if (head.starts_with('-')) { return parse_chat_args(args, ChatInvocation::Chat); }
+	return cli_err(std::format("unknown command '{}' (expected 'chat', 'ask', or 'inspect')", head));
 }
 
-[[nodiscard]] auto encode_chat_request(ChatOptions const& opts) -> std::string {
-	return json::encode([&opts](auto& out) {
-		json::write_object(out, [&opts]<class O>(json::Members<O>& body) {
+[[nodiscard]] auto encode_chat_request(ChatOptions const& opts, std::span<ChatTurn const> history) -> std::string {
+	return json::encode([&](auto& out) {
+		json::write_object(out, [&]<class O>(json::Members<O>& body) {
 			body.string("model", openai::model_id);
-			body.array("messages", [&opts](json::Elements<O>& msgs) {
-				msgs.object([&opts](json::Members<O>& msg) {
-					msg.string("role", "user");
-					msg.string("content", opts.prompt);
-				});
+			body.array("messages", [&](json::Elements<O>& msgs) {
+				for (auto const& turn : history) {
+					msgs.object([&](json::Members<O>& msg) { msg.string("role", role_map.name(turn.role)); msg.string("content", turn.content); });
+				}
 			});
 			body.boolean("stream", true);
-			body.object("stream_options", [](json::Members<O>& so) {
-				so.boolean("include_usage", true);
-			});
-			body.string("reasoning_effort", effort_spelling(opts.effort));
-			if (opts.max_tokens) {
-				body.integer("max_completion_tokens", *opts.max_tokens);
-			}
-			if (opts.temperature) {
-				body.real("temperature", *opts.temperature);
-			}
+			body.object("stream_options", [](json::Members<O>& so) { so.boolean("include_usage", true); });
+			body.string("reasoning_effort", effort_map.name(opts.effort));
+			if (opts.max_tokens) { body.integer("max_completion_tokens", *opts.max_tokens); }
+			if (opts.temperature) { body.real("temperature", *opts.temperature); }
 			if (opts.json_schema) {
 				auto const& raw = *opts.json_schema;
 				body.object("response_format", [&raw](json::Members<O>& rf) {
 					rf.string("type", "json_schema");
-					rf.object("json_schema", [&raw](json::Members<O>& js) {
-						js.string("name", "cli_response");
-						js.boolean("strict", true);
-						js.json("schema", raw);
-					});
+					rf.object("json_schema", [&raw](json::Members<O>& js) { js.string("name", "cli_response"); js.boolean("strict", true); js.json("schema", raw); });
 				});
 			}
 		});
 	});
 }
 
-[[nodiscard]] auto format_endpoint(net::Endpoint endpoint) -> std::string {
-	auto const a = endpoint.address;
-	return std::format("{}.{}.{}.{}:{}", a[0], a[1], a[2], a[3], endpoint.port);
-}
+[[nodiscard]] auto run_chat_turn(ChatOptions const& opts, ClientReader& reader, std::span<ChatTurn const> history)
+    -> core::Result<std::string, http::ClientError> {
+	auto req = http::ClientRequest::post_json("/v1/chat/completions", encode_chat_request(opts, history));
+	req.accept = "text/event-stream";
 
-enum class BodyState : std::uint8_t {
-	Open,
-	Complete,
-};
-
-[[nodiscard]] constexpr auto ascii_lower(char c) -> char {
-	return c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c;
-}
-
-[[nodiscard]] constexpr auto equal_fold(std::string_view lhs, std::string_view rhs) -> bool {
-	return std::ranges::equal(lhs, rhs, {}, ascii_lower, ascii_lower);
-}
-
-[[nodiscard]] constexpr auto trim_ws(std::string_view text) -> std::string_view {
-	auto const first = text.find_first_not_of(" \t");
-	if (first == std::string_view::npos) {
-		return {};
-	}
-	return text.substr(first, text.find_last_not_of(" \t") - first + 1);
-}
-
-[[nodiscard]] constexpr auto hex_digit(char c) -> std::optional<std::size_t> {
-	if (c >= '0' && c <= '9') {
-		return static_cast<std::size_t>(c - '0');
-	}
-	auto const low = ascii_lower(c);
-	if (low >= 'a' && low <= 'f') {
-		return static_cast<std::size_t>(low - 'a') + 10;
-	}
-	return std::nullopt;
-}
-
-class ChunkedBodyDecoder {
-public:
-	struct Fed {
-		std::string data;
-		BodyState state;
+	auto assistant = std::string{};
+	auto stream_err = std::optional<std::string>{};
+	auto think = ThinkState::Closed;
+	auto done = StreamDone::Open;
+	auto const fail_stream = [&](std::string msg) { stream_err = std::move(msg); return http::StreamControl::Stop; };
+	auto const set_think = [&](ThinkState next) {
+		if (think == next) { return; }
+		std::println("{}", next == ThinkState::Open ? "<think>" : "\n</think>");
+		think = next;
 	};
 
-	[[nodiscard]] auto feed(std::string_view bytes) -> ClientResult<Fed> {
-		auto out = Fed{.data = {}, .state = BodyState::Open};
-		auto pos = std::size_t{0};
-		while (pos < bytes.size() && phase_ != Phase::Done) {
-			if (phase_ == Phase::Data) {
-				auto const take = std::min(remaining_, bytes.size() - pos);
-				out.data.append(bytes.substr(pos, take));
-				pos += take;
-				remaining_ -= take;
-				if (remaining_ == 0) {
-					phase_ = Phase::DataCr;
-				}
-				continue;
-			}
-			auto const ch = bytes[pos++];
-			switch (phase_) {
-			case Phase::SizeHex:
-				if (auto const d = hex_digit(ch)) {
-					if (digits_ >= 16) {
-						return fail_client(ClientFault::HttpProtocol, "chunk size overflow");
-					}
-					chunk_size_ = (chunk_size_ * 16) + *d;
-					++digits_;
-				} else if (ch == '\r' && digits_ > 0) {
-					phase_ = Phase::SizeLf;
-				} else {
-					return fail_client(ClientFault::HttpProtocol, "malformed HTTP chunk header");
-				}
-				break;
-			case Phase::SizeLf:
-				if (ch != '\n') {
-					return fail_client(ClientFault::HttpProtocol, "expected LF after chunk size");
-				}
-				if (chunk_size_ == 0) {
-					phase_ = Phase::TrailerCr;
-				} else {
-					remaining_ = chunk_size_;
-					chunk_size_ = 0;
-					digits_ = 0;
-					phase_ = Phase::Data;
-				}
-				break;
-			case Phase::DataCr:
-				if (ch != '\r') {
-					return fail_client(ClientFault::HttpProtocol, "expected CR after chunk body");
-				}
-				phase_ = Phase::DataLf;
-				break;
-			case Phase::DataLf:
-				if (ch != '\n') {
-					return fail_client(ClientFault::HttpProtocol, "expected LF after chunk body");
-				}
-				phase_ = Phase::SizeHex;
-				break;
-			case Phase::TrailerCr:
-				if (ch != '\r') {
-					return fail_client(ClientFault::HttpProtocol, "expected final CRLF");
-				}
-				phase_ = Phase::TrailerLf;
-				break;
-			case Phase::TrailerLf:
-				if (ch != '\n') {
-					return fail_client(ClientFault::HttpProtocol, "expected final LF");
-				}
-				phase_ = Phase::Done;
-				break;
-			case Phase::Data:
-			case Phase::Done:
-				std::unreachable();
-			}
+	auto const streamed = http::stream_sse(opts.server, req, opts.timeout, [&](http::SseMessage const& msg) -> http::StreamControl {
+		if (msg.data == json::chat_stream_done) {
+			set_think(ThinkState::Closed);
+			std::println("");
+			std::ignore = std::fflush(nullptr);
+			done = StreamDone::Received;
+			return http::StreamControl::Stop;
 		}
-		if (phase_ == Phase::Done) {
-			out.state = BodyState::Complete;
+		auto root = reader.read_copy(msg.data);
+		if (!root) { return fail_stream("invalid JSON in chat.completion.chunk"); }
+		auto obj = root->as_object();
+		if (!obj) { return fail_stream("invalid JSON object in chat.completion.chunk"); }
+		auto err = json::object_at(*obj, {"error"});
+		if (!err) { return fail_stream("malformed error object in SSE chunk"); }
+		if (*err) {
+			auto& err_obj = **err;
+			auto detail = json::string_at(err_obj, {"message"});
+			return fail_stream(detail && *detail ? std::move(**detail) : std::string{"stream error"});
 		}
-		return out;
-	}
+		auto delta = json::object_at(*obj, {"choices", std::size_t{0}, "delta"});
+		if (!delta) { return fail_stream("malformed choices[0].delta in SSE chunk"); }
+		if (!*delta) { return http::StreamControl::Continue; }
+		auto& d = **delta;
 
-private:
-	enum class Phase : std::uint8_t {
-		SizeHex,
-		SizeLf,
-		Data,
-		DataCr,
-		DataLf,
-		TrailerCr,
-		TrailerLf,
-		Done,
-	};
-
-	Phase phase_ = Phase::SizeHex;
-	std::size_t chunk_size_ = 0;
-	std::size_t digits_ = 0;
-	std::size_t remaining_ = 0;
-};
-
-class SseEventParser {
-public:
-	[[nodiscard]] auto feed(std::string_view bytes) -> std::vector<std::string> {
-		auto events = std::vector<std::string>{};
-		while (!bytes.empty()) {
-			auto const nl = bytes.find('\n');
-			if (nl == std::string_view::npos) {
-				line_.append(bytes);
-				break;
+		auto const emit = [&](std::string_view field, ThinkState target, std::optional<std::string&> collect) -> http::StreamControl {
+			auto const text = json::string_at(d, {field});
+			if (!text) { return fail_stream(std::format("expected string for {}", field)); }
+			if (*text && !(*text)->empty()) {
+				set_think(target);
+				std::print("{}", **text);
+				std::ignore = std::fflush(nullptr);
+				if (collect) { collect->append(**text); }
 			}
-			line_.append(bytes.substr(0, nl));
-			bytes.remove_prefix(nl + 1);
-			if (!line_.empty() && line_.back() == '\r') {
-				line_.pop_back();
-			}
-			if (line_.empty()) {
-				if (!data_.empty()) {
-					data_.pop_back();
-					events.push_back(std::exchange(data_, std::string{}));
-				}
-				continue;
-			}
-			auto const view = std::string_view{line_};
-			if (view.starts_with("data:")) {
-				auto payload = view.substr(5);
-				if (payload.starts_with(' ')) {
-					payload.remove_prefix(1);
-				}
-				data_.append(payload);
-				data_.push_back('\n');
-			}
-			line_.clear();
-		}
-		return events;
-	}
+			return http::StreamControl::Continue;
+		};
+		if (emit("reasoning_content", ThinkState::Open, std::nullopt) == http::StreamControl::Stop) { return http::StreamControl::Stop; }
+		return emit("content", ThinkState::Closed, assistant);
+	});
 
-private:
-	std::string line_;
-	std::string data_;
-};
-
-[[nodiscard]] auto find_text(ClientObject& obj, std::string_view key) -> ClientResult<std::optional<std::string>> {
-	auto found = obj.find(key);
-	if (!found) {
-		return fail_client(ClientFault::JsonDecode, std::format("JSON parse error reading '{}'", key));
+	if (!streamed) { return std::unexpected(streamed.error()); }
+	if (stream_err) { return std::unexpected(http::ClientError{.fault = http::ClientFault::Protocol, .detail = std::move(*stream_err)}); }
+	if (done != StreamDone::Received) {
+		if (think == ThinkState::Open) { set_think(ThinkState::Closed); }
+		else if (!assistant.empty()) { std::println(""); }
+		std::ignore = std::fflush(nullptr);
 	}
-	if (!*found) {
-		return std::nullopt;
-	}
-	auto val = std::move(**found);
-	auto const kind = val.kind();
-	if (!kind || *kind == json::Kind::Null) {
-		return std::nullopt;
-	}
-	auto const str = val.as_string();
-	if (!str) {
-		return fail_client(ClientFault::JsonDecode, std::format("expected string for '{}'", key));
-	}
-	return std::string{*str};
+	return assistant;
 }
 
-enum class ThinkPrintState : std::uint8_t {
-	Closed,
-	Open,
-};
-
-struct StreamSummary {
-	std::uint64_t chunks = 0;
-	ThinkPrintState think_state = ThinkPrintState::Closed;
-	enum class DoneFlag : std::uint8_t { Open, Received } done = DoneFlag::Open;
-};
-
-[[nodiscard]] auto handle_sse_event(ClientReader& reader, std::string_view data, StreamSummary& summary) -> ClientResult<void> {
-	if (data == json::chat_stream_done) {
-		if (summary.think_state == ThinkPrintState::Open) {
-			std::println("\n</think>");
-			summary.think_state = ThinkPrintState::Closed;
-		}
-		std::println("");
-		summary.done = StreamSummary::DoneFlag::Received;
-		return {};
-	}
-	auto root = reader.read_copy(data);
-	if (!root) {
-		return fail_client(ClientFault::JsonDecode, "invalid JSON in chat.completion.chunk");
-	}
-	auto obj = root->as_object();
-	if (!obj) {
-		return fail_client(ClientFault::JsonDecode, "SSE chunk is not a JSON object");
-	}
-	if (auto err = obj->find("error"); err && *err) {
-		auto val = std::move(**err);
-		if (auto err_obj = val.as_object()) {
-			auto const msg = find_text(*err_obj, "message");
-			return fail_client(ClientFault::StreamError, msg && *msg ? **msg : std::string{"stream error"});
-		}
-	}
-	auto choices_field = obj->find("choices");
-	if (!choices_field || !*choices_field) {
-		return {};
-	}
-	auto choices_val = std::move(**choices_field);
-	auto choices = choices_val.as_array();
-	if (!choices) {
-		return {};
-	}
-	auto first = choices->next();
-	if (!first || !*first) {
-		return {};
-	}
-	auto c0_val = std::move(**first);
-	auto c0 = c0_val.as_object();
-	if (!c0) {
-		return {};
-	}
-	auto delta_field = c0->find("delta");
-	if (!delta_field || !*delta_field) {
-		return {};
-	}
-	auto dval = std::move(**delta_field);
-	auto delta = dval.as_object();
-	if (!delta) {
-		return {};
-	}
-
-	auto const reasoning = find_text(*delta, "reasoning_content");
-	if (!reasoning) {
-		return std::unexpected(reasoning.error());
-	}
-	if (*reasoning && !(*reasoning)->empty()) {
-		if (summary.think_state == ThinkPrintState::Closed) {
-			std::println("<think>");
-			summary.think_state = ThinkPrintState::Open;
-		}
-		std::print("{}", **reasoning);
-		summary.chunks += 1;
-	}
-
-	auto const content = find_text(*delta, "content");
-	if (!content) {
-		return std::unexpected(content.error());
-	}
-	if (*content && !(*content)->empty()) {
-		if (summary.think_state == ThinkPrintState::Open) {
-			std::println("\n</think>");
-			summary.think_state = ThinkPrintState::Closed;
-		}
-		std::print("{}", **content);
-		summary.chunks += 1;
-	}
-	return {};
-}
-
-[[nodiscard]] auto execute_chat_stream(ChatOptions const& opts) -> ClientResult<StreamSummary> {
-	auto poller = net::Poller::open();
-	if (!poller) {
-		return fail_client(ClientFault::Network, net::describe(poller.error()));
-	}
-	auto sock = net::Socket::connect(opts.server);
-	if (!sock) {
-		return fail_client(ClientFault::Network, net::describe(sock.error()));
-	}
-	auto reader = ClientReader::make();
-	if (!reader) {
-		return fail_client(ClientFault::JsonDecode, "failed allocating JSON reader");
-	}
-
-	auto const body = encode_chat_request(opts);
-	auto const request =
-	    std::format("POST /v1/chat/completions HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n"
-	                "Connection: close\r\n\r\n{}",
-	                format_endpoint(opts.server), body.size(), body);
-
-	auto sent = std::size_t{0};
-	auto head_buf = std::string{};
-	auto parsed_status = std::optional<std::uint16_t>{};
-	enum class TransferMode : std::uint8_t { FixedOrClose, Chunked };
-	auto transfer_mode = TransferMode::FixedOrClose;
-	auto content_length = std::optional<std::size_t>{};
-	auto body_seen = std::size_t{0};
-	auto chunk_decoder = ChunkedBodyDecoder{};
-	auto sse = SseEventParser{};
-	auto error_body = std::string{};
-	auto summary = StreamSummary{};
-	auto recv_buf = std::make_unique<std::array<char, socket_chunk_bytes>>();
-	auto quiet_by = net::Clock::now() + opts.timeout;
-
-	auto const absorb_body = [&](std::string_view piece) -> ClientResult<BodyState> {
-		if (!parsed_status) {
-			return BodyState::Open;
-		}
-		if (*parsed_status != std::to_underlying(http::StatusCode::Ok)) {
-			error_body.append(piece);
-			body_seen += piece.size();
-			if (content_length && body_seen >= *content_length) {
-				return BodyState::Complete;
-			}
-			return BodyState::Open;
-		}
-		auto payload = std::string{};
-		auto state = BodyState::Open;
-		if (transfer_mode == TransferMode::Chunked) {
-			auto decoded = chunk_decoder.feed(piece);
-			if (!decoded) {
-				return std::unexpected(decoded.error());
-			}
-			payload = std::move(decoded->data);
-			state = decoded->state;
-		} else {
-			payload.assign(piece);
-			body_seen += piece.size();
-			if (content_length && body_seen >= *content_length) {
-				state = BodyState::Complete;
-			}
-		}
-		if (!payload.empty()) {
-			for (auto const& ev : sse.feed(payload)) {
-				if (auto const ok = handle_sse_event(*reader, ev, summary); !ok) {
-					return std::unexpected(ok.error());
-				}
-			}
-		}
-		return state;
-	};
-
+[[nodiscard]] auto read_stdin_line() -> core::Result<std::optional<std::string>, cli::CliError> {
+	enum class LineState : std::uint8_t { Empty, Reading, Overflow };
+	auto line = std::string{};
+	auto state = LineState::Empty;
 	for (;;) {
-		while (sent < request.size()) {
-			auto const res = sock->send(std::string_view{request}.substr(sent));
-			if (auto const xfer = core::alternative<net::Transferred>(res)) {
-				sent += xfer->count;
-				quiet_by = net::Clock::now() + opts.timeout;
-				continue;
-			}
-			if (std::holds_alternative<net::WouldBlock>(res)) {
-				break;
-			}
-			return fail_client(ClientFault::Disconnected, "connection closed while sending request");
+		auto const ch = std::getchar();
+		if (ch == std::char_traits<char>::eof() || ch == '\n') {
+			if (state == LineState::Overflow) { return cli_err("input line exceeded maximum request bound"); }
+			if (ch != '\n' && state == LineState::Empty) { return std::nullopt; }
+			if (!line.empty() && line.back() == '\r') { line.pop_back(); }
+			return line;
 		}
-
-		for (;;) {
-			auto const recv = sock->receive(*recv_buf);
-			if (auto const xfer = core::alternative<net::Transferred>(recv)) {
-				quiet_by = net::Clock::now() + opts.timeout;
-				auto const slice = std::string_view{recv_buf->data(), xfer->count};
-				if (!parsed_status) {
-					head_buf.append(slice);
-					auto const sep = head_buf.find("\r\n\r\n");
-					if (sep == std::string::npos) {
-						if (head_buf.size() > http::max_head_bytes) {
-							return fail_client(ClientFault::HttpProtocol, "HTTP response head exceeded bound");
-						}
-						continue;
-					}
-					auto const head_view = std::string_view{head_buf}.substr(0, sep);
-					auto lines = std::views::split(head_view, std::string_view{"\r\n"});
-					auto line = lines.begin();
-					auto const status_line = std::string_view{*line};
-					constexpr std::string_view http11 = "HTTP/1.1 ";
-					if (!status_line.starts_with(http11) || status_line.size() < http11.size() + 3) {
-						return fail_client(ClientFault::HttpProtocol, "malformed HTTP status line");
-					}
-					auto const code = parse_uint<std::uint16_t>(status_line.substr(http11.size(), 3));
-					if (!code) {
-						return fail_client(ClientFault::HttpProtocol, "invalid HTTP status code");
-					}
-					parsed_status = *code;
-					for (++line; line != lines.end(); ++line) {
-						auto const hdr = std::string_view{*line};
-						auto const colon = hdr.find(':');
-						if (colon == std::string_view::npos) {
-							continue;
-						}
-						auto const name = hdr.substr(0, colon);
-						auto const val = trim_ws(hdr.substr(colon + 1));
-						if (equal_fold(name, "Transfer-Encoding") && equal_fold(val, "chunked")) {
-							transfer_mode = TransferMode::Chunked;
-						} else if (equal_fold(name, "Content-Length")) {
-							content_length = parse_uint<std::size_t>(val);
-						}
-					}
-					auto const tail = std::string_view{head_buf}.substr(sep + 4);
-					if (!tail.empty()) {
-						auto const state = absorb_body(tail);
-						if (!state) {
-							return std::unexpected(state.error());
-						}
-						if (*state == BodyState::Complete) {
-							if (*parsed_status != std::to_underlying(http::StatusCode::Ok)) {
-								return fail_client(ClientFault::ServerError,
-								                   std::format("HTTP {}: {}", *parsed_status, error_body));
-							}
-							return summary;
-						}
-					}
-					continue;
-				}
-				auto const state = absorb_body(slice);
-				if (!state) {
-					return std::unexpected(state.error());
-				}
-				if (*state == BodyState::Complete) {
-					if (*parsed_status != std::to_underlying(http::StatusCode::Ok)) {
-						return fail_client(ClientFault::ServerError, std::format("HTTP {}: {}", *parsed_status, error_body));
-					}
-					return summary;
-				}
-				continue;
-			}
-			if (std::holds_alternative<net::EndOfStream>(recv)) {
-				if (!parsed_status) {
-					return fail_client(ClientFault::Disconnected, "server closed connection before response head");
-				}
-				if (*parsed_status != std::to_underlying(http::StatusCode::Ok)) {
-					return fail_client(ClientFault::ServerError, std::format("HTTP {}: {}", *parsed_status, error_body));
-				}
-				if (summary.think_state == ThinkPrintState::Open) {
-					std::println("\n</think>");
-					summary.think_state = ThinkPrintState::Closed;
-				}
-				return summary;
-			}
-			if (std::holds_alternative<net::Broken>(recv)) {
-				return fail_client(ClientFault::Disconnected, "connection reset while streaming response");
-			}
-			break;
-		}
-
-		if (net::Clock::now() >= quiet_by) {
-			return fail_client(ClientFault::Timeout, "server stream timed out");
-		}
-		auto const interest = sent < request.size() ? net::Interest::ReadWrite : net::Interest::Read;
-		if (auto const watched = poller->watch(*sock, 1, interest); !watched) {
-			return fail_client(ClientFault::Network, net::describe(watched.error()));
-		}
-		auto const facts = poller->wait_until(quiet_by);
-		if (!facts) {
-			return fail_client(ClientFault::Network, net::describe(facts.error()));
+		if (line.size() >= max_stdin_line_bytes) { state = LineState::Overflow; }
+		else if (state != LineState::Overflow) {
+			state = LineState::Reading;
+			line.push_back(std::bit_cast<char>(core::narrow<std::uint8_t>(ch)));
 		}
 	}
 }
 
-template<class T, class Fn>
-    requires std::invocable<Fn> && std::same_as<std::invoke_result_t<Fn>, ClientResult<T>>
-struct ClientSender {
-	using sender_concept = ex::sender_t;
-	using completion_signatures = ex::completion_signatures<ex::set_value_t(T), ex::set_error_t(ClientError)>;
-
-	Fn work;
-
-	template<class Receiver>
-	struct Operation {
-		Receiver receiver;
-		Fn work;
-
-		auto start() & noexcept -> void {
-			auto outcome = std::invoke(std::move(work));
-			if (outcome) {
-				ex::set_value(std::move(receiver), std::move(*outcome));
-				return;
-			}
-			ex::set_error(std::move(receiver), std::move(outcome.error()));
-		}
+[[nodiscard]] auto run_chat(ChatOptions const& opts) -> int {
+	auto const show_err = [](http::ClientError const& err) {
+		if (err.fault == http::ClientFault::UnexpectedStatus) { std::println("ERROR: HTTP {}: {}", err.http_status, err.detail); return; }
+		std::println("ERROR: {}", err.detail);
 	};
-
-	template<class Receiver>
-	[[nodiscard]] auto connect(Receiver receiver) && noexcept -> Operation<Receiver> {
-		return Operation<Receiver>{.receiver = std::move(receiver), .work = std::move(work)};
+	auto reader = ClientReader::make();
+	if (!reader) { std::println("ERROR: failed allocating JSON reader"); return 1; }
+	if (auto const single = core::alternative<SingleTurn>(opts.session)) {
+		auto const turn = std::array<ChatTurn, 1>{{{.role = ChatRole::User, .content = single->prompt}}};
+		auto const reply = run_chat_turn(opts, *reader, turn);
+		if (!reply) { show_err(reply.error()); return 1; }
+		return 0;
 	}
-};
 
-[[nodiscard]] auto run_chat_pipeline(ChatOptions opts) -> int {
-	auto pipeline = ex::just(std::move(opts)) | ex::let_value([](ChatOptions chat) {
-		                auto fn = [cfg = std::move(chat)] -> ClientResult<StreamSummary> {
-			                return execute_chat_stream(cfg);
-		                };
-		                return ClientSender<StreamSummary, decltype(fn)>{.work = std::move(fn)};
-	                }) |
-	                ex::then([](StreamSummary summary) {
-		                return summary;
-	                });
-	auto waited = ex::wait<ClientError>(std::move(pipeline));
-	if (!waited) {
-		std::println("ERROR: chat request stopped unexpectedly");
-		return 1;
-	}
-	if (!*waited) {
-		std::println("ERROR: {}", waited->error().detail);
-		return 1;
+	std::println("{} interactive chat -> http://{} ({}, effort={}) — /clear resets, /exit or /quit ends", app_name,
+	             cli::format_endpoint(opts.server), mode_map.name(opts.reply_mode), effort_map.name(opts.effort));
+	auto history = std::vector<ChatTurn>{};
+	for (;;) {
+		std::print("> ");
+		std::ignore = std::fflush(nullptr);
+		auto line = read_stdin_line();
+		if (!line) { std::println("ERROR: {}", line.error().message); continue; }
+		if (!*line) { std::println(""); break; }
+		auto trimmed = std::string_view{**line};
+		while (!trimmed.empty() && core::ascii_space(trimmed.front())) { trimmed.remove_prefix(1); }
+		while (!trimmed.empty() && core::ascii_space(trimmed.back())) { trimmed.remove_suffix(1); }
+		if (trimmed.empty()) { continue; }
+		if (trimmed == "/exit" || trimmed == "/quit") { break; }
+		if (trimmed == "/clear") { history.clear(); std::println("[history cleared]"); continue; }
+		if (!core::utf8::valid(**line)) { std::println("ERROR: input must be valid UTF-8"); continue; }
+
+		history.push_back(ChatTurn{.role = ChatRole::User, .content = std::move(**line)});
+		auto reply = run_chat_turn(opts, *reader, history);
+		if (!reply) { show_err(reply.error()); history.pop_back(); continue; }
+		history.push_back(ChatTurn{.role = ChatRole::Assistant, .content = std::move(*reply)});
 	}
 	return 0;
 }
 
-auto print_vram_footprint(model::VramBudget const& b) -> void {
-	auto const mib = [](model::Count bytes) -> double {
-		return static_cast<double>(bytes) / static_cast<double>(std::size_t{1} << 20U);
+[[nodiscard]] auto run_inspect(InspectOptions const& opts) -> int {
+	auto const fmt_size = [](std::uint64_t bytes) { return bytes >= (std::uint64_t{1} << 30U) ? cli::format_gib(bytes) : cli::format_mib(bytes); };
+	auto const print_meta = [](eng::Header const& h) {
+		std::print("  Format:        QW4I v{}\n  Weight Tier:   {}\n  Dense Format:  {}\n  Default KV:    {}\n",
+		           h.version, eng::tier_name(h.tier), eng::dense_name(h.dense_format), eng::kv_format_name(h.kv_format));
 	};
-	std::println("  TP2 Footprint: {:.1f} MiB/card fixed ({:.1f} MiB/card VMM total, {} max KV tokens)", mib(b.fixed_total),
-	             mib(eng::vmm_slab_bytes(b)), b.max_kv_tokens);
-}
-
-[[nodiscard]] auto run_inspect_mode(InspectOptions const& opts) -> int {
-	auto const summary = eng::BakedImage::inspect(opts.image_path);
-	if (!summary) {
-		std::println("FAIL: {}", eng::describe(summary.error()));
-		return 1;
+	auto const exists = [](std::filesystem::path const& p) { auto ec = std::error_code{}; return std::filesystem::exists(p, ec) && !ec; };
+	auto const is_regular = [](std::filesystem::path const& p) { auto ec = std::error_code{}; return std::filesystem::is_regular_file(p, ec) && !ec; };
+	auto const paths = eng::resolve_bundle_paths(opts.image_path);
+	if (paths && std::string_view{opts.image_path}.ends_with(".qw4i") && is_regular(opts.image_path) &&
+	    (!exists(paths->card0) || !exists(paths->card1) || !exists(paths->host))) {
+		auto const f = eng::BakedBundle::inspect_file(opts.image_path);
+		if (!f) { std::println("FAIL: {}", eng::describe(f.error())); return 1; }
+		auto const card = eng::to_model_card(f->header.card);
+		std::println("QW4I Single-Shard Inspection (standalone file; sibling bundle files absent): {}", f->path.string());
+		print_meta(f->header);
+		std::print("  Domain:        {}\n  PLE Format:    {}\n  Tensor Count:  {}\n  File Bytes:    {} ({})\n"
+		           "  Payload Bytes: {}\n  SHA-256:       {} (VERIFIED)\n",
+		           card ? std::format("card{}", std::to_underlying(*card)) : std::string{"host"},
+		           eng::ple_format_name(eng::to_ple_format(f->header.ple_format)), f->tensor_count, f->file_bytes,
+		           fmt_size(f->file_bytes), f->payload_bytes, f->content_digest);
+		return 0;
 	}
 
-	auto const profile = eng::ExpectedProfile{
-	    .weight_tier = summary->weight_tier,
-	    .dense_format = summary->dense_format,
-	    .kv_format = summary->default_kv_format,
-	    .mtp = summary->mtp,
-	    .dflash2 = summary->dflash2,
+	auto const b = eng::BakedBundle::inspect(opts.image_path);
+	if (!b) { std::println("FAIL: {}", eng::describe(b.error())); return 1; }
+	auto const show_file = [&](std::string_view label, eng::FileSummary const& f) {
+		std::println("  {:<14} {} ({}, {} B, {} tensors, SHA-256 {})", label, f.path.string(), fmt_size(f.file_bytes),
+		             f.file_bytes, f.tensor_count, f.content_digest);
 	};
-	auto const budget = eng::budget_for(profile);
-
-	std::println("QW4I Image Inspection: {}", opts.image_path);
-	std::println("  Format:        QW4I v{}", summary->header.version);
-	std::println("  Weight Tier:   {}", eng::tier_name(summary->weight_tier));
-	std::println("  Dense Format:  {}", eng::dense_name(summary->dense_format));
-	std::println("  KV Format:     {}", eng::kv_format_name(summary->default_kv_format));
-	std::println("  Card Rank:     {}", std::to_underlying(summary->card));
-	std::println("  Native MTP:    {}", eng::mtp_mode_name(summary->mtp));
-	std::println("  DFlash2:       {}", eng::dflash2_mode_name(summary->dflash2));
-	std::println("  Tensor Count:  {}", summary->tensor_count);
-	std::println("  File Bytes:    {}", summary->file_bytes);
-	std::println("  Card 0 Shard:  offset={} bytes={}", summary->card_shards[0].offset, summary->card_shards[0].bytes);
-	std::println("  Card 1 Shard:  offset={} bytes={}", summary->card_shards[1].offset, summary->card_shards[1].bytes);
-	if (summary->ple_table) {
-		std::println("  PLE Table:     offset={} bytes={}", summary->ple_table->offset, summary->ple_table->bytes);
-	} else {
-		std::println("  PLE Table:     absent");
+	auto const show_range = [&](std::string_view label, eng::ByteRange r) {
+		std::println("  {:<14} offset={} bytes={} ({})", label, r.offset, r.bytes, fmt_size(r.bytes));
+	};
+	std::println("QW4I Bundle Inspection (complete 3-file bundle): {}", b->stem.string());
+	print_meta(b->host.header);
+	std::print("  PLE Format:    {} (weight_scale={:.6g})\n  Native MTP:    {}\n  DFlash2:       {}\n",
+	           eng::ple_format_name(b->ple_format), b->ple_weight_scale, eng::mtp_mode_name(b->mtp), eng::dflash2_mode_name(b->dflash2));
+	show_file("Card 0:", b->cards[0]);
+	show_file("Card 1:", b->cards[1]);
+	show_file("Host:", b->host);
+	show_range("PLE Table:", b->ple_table);
+	show_range("Embed Tokens:", b->embed_tokens);
+	if (b->df2_pred_codebook) { show_range("DF2 Codebook:", *b->df2_pred_codebook); }
+	if (auto const budget = eng::budget_for({.weight_tier = b->weight_tier, .dense_format = b->dense_format,
+	                                         .kv_format = b->default_kv_format, .mtp = b->mtp, .dflash2 = b->dflash2})) {
+		std::println("  TP2 Footprint: {}/card fixed ({}/card VMM total, {} max KV tokens)", cli::format_mib(budget->fixed_total),
+		             cli::format_mib(eng::vmm_slab_bytes(*budget)), budget->max_kv_tokens);
 	}
-	if (summary->embed_tokens) {
-		std::println("  Embed Tokens:  offset={} bytes={}", summary->embed_tokens->offset, summary->embed_tokens->bytes);
-	}
-	if (budget) {
-		print_vram_footprint(*budget);
-	}
-	std::println("  SHA-256:       {} (VERIFIED)", summary->content_digest);
 	return 0;
 }
 
 }
 
 auto main(int argc, char** argv) -> int {
-	auto const arg_count = argc > 0 ? core::narrow<std::size_t>(argc) : std::size_t{0};
-	auto const raw_args = std::span{argv, arg_count};
-	auto args = std::vector<std::string_view>{};
-	if (arg_count > 1) {
-		args.reserve(arg_count - 1);
-		std::ranges::transform(raw_args.subspan(1), std::back_inserter(args), [](auto const entry) {
-			return entry != nullptr ? std::string_view{entry} : std::string_view{};
-		});
-	}
-
+	auto const args = cli::args_from(std::span{argv, argc > 0 ? core::narrow<std::size_t>(argc) : std::size_t{0}});
 	auto const parsed = parse_cli(args);
-	if (std::holds_alternative<HelpRequested>(parsed)) {
-		std::print("{}", format_help());
-		return 0;
-	}
-	if (std::holds_alternative<VersionRequested>(parsed)) {
-		std::println("{}", app_version);
-		return 0;
-	}
-	if (auto const err = core::alternative<CliError>(parsed)) {
-		std::println("ERROR: {}", err->message);
-		std::println("Run `{} --help` for usage.", app_name);
+	if (!parsed) {
+		std::println("ERROR: {}\nRun `{} --help` for usage.", parsed.error().message, app_name);
 		return 2;
 	}
-	if (auto const inspect = core::alternative<InspectOptions>(parsed)) {
-		return run_inspect_mode(*inspect);
-	}
-	return run_chat_pipeline(std::get<ChatOptions>(parsed));
+	return core::match(
+	    *parsed,
+	    [](cli::HelpRequested) { std::print("{}", format_help()); return 0; },
+	    [](cli::VersionRequested) { std::println("{}", app_version); return 0; },
+	    [](InspectOptions const& o) { return run_inspect(o); },
+	    [](ChatOptions const& o) { return run_chat(o); });
 }

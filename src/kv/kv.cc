@@ -5,5 +5,4 @@ export import :geometry;
 export import :snapshot;
 export import :host_slab;
 export import :device;
-export import :error;
 export import :pool;

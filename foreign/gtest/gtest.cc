@@ -41,13 +41,10 @@ template<class T>
 }
 
 [[nodiscard]] auto valid_identifier(std::string_view name, bool allow_dots) -> bool {
-	if (name.empty()) {
-		return false;
-	}
-	return std::ranges::all_of(name, [allow_dots](char ch) {
-		auto const alpha = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
-		auto const digit = ch >= '0' && ch <= '9';
-		return alpha || digit || ch == '_' || ch == '/' || (allow_dots && ch == '.');
+	return !name.empty() && std::ranges::all_of(name, [allow_dots](char ch) {
+		auto const raw = std::uint32_t{std::bit_cast<std::uint8_t>(ch)};
+		auto const alpha = ((raw | 0x20U) - std::uint32_t{'a'}) < 26U;
+		return alpha || core::ascii_digit(ch) || ch == '_' || ch == '/' || (allow_dots && ch == '.');
 	});
 }
 
@@ -56,11 +53,7 @@ export auto record_failure(std::source_location where, std::string_view message)
 	detail::record_failure(where.file_name(), core::narrow<int>(where.line()), message.data(), message.size());
 }
 
-/**
- * Per-test assertion context passed into every test body. Every `expect*` records a non-fatal GoogleTest failure at
- * the caller's exact `std::source_location` and returns whether the condition held so callers may either continue
- * collecting failures or return early before dereferencing a failed precondition.
- */
+/** Per-test assertion context recording non-fatal GoogleTest failures at the caller's exact `std::source_location`. */
 export class Context {
 public:
 	auto expect(bool condition, std::string_view message,
@@ -72,10 +65,7 @@ public:
 	}
 
 	auto expect(bool condition, std::source_location where = std::source_location::current()) -> bool {
-		if (!condition) {
-			record_failure(where, "expect failed: condition was false");
-		}
-		return condition;
+		return expect(condition, "expect failed: condition was false", where);
 	}
 
 	template<class A, class B>
@@ -84,12 +74,7 @@ public:
 		}
 	auto expect_eq(A const& actual, B const& expected,
 	               std::source_location where = std::source_location::current()) -> bool {
-		auto const holds = static_cast<bool>(actual == expected);
-		if (!holds) {
-			record_failure(where, std::format("expect_eq failed: actual = {}, expected = {}", format_value(actual),
-			                                  format_value(expected)));
-		}
-		return holds;
+		return expect_binop<std::equal_to<>>(actual, expected, "expect_eq failed: actual = {}, expected = {}", where);
 	}
 
 	template<class A, class B>
@@ -110,11 +95,7 @@ public:
 			{ a < b } -> std::convertible_to<bool>;
 		}
 	auto expect_lt(A const& lhs, B const& rhs, std::source_location where = std::source_location::current()) -> bool {
-		auto const holds = static_cast<bool>(lhs < rhs);
-		if (!holds) {
-			record_failure(where, std::format("expect_lt failed: {} is not < {}", format_value(lhs), format_value(rhs)));
-		}
-		return holds;
+		return expect_binop<std::less<>>(lhs, rhs, "expect_lt failed: {} is not < {}", where);
 	}
 
 	template<class A, class B>
@@ -122,11 +103,7 @@ public:
 			{ a <= b } -> std::convertible_to<bool>;
 		}
 	auto expect_le(A const& lhs, B const& rhs, std::source_location where = std::source_location::current()) -> bool {
-		auto const holds = static_cast<bool>(lhs <= rhs);
-		if (!holds) {
-			record_failure(where, std::format("expect_le failed: {} is not <= {}", format_value(lhs), format_value(rhs)));
-		}
-		return holds;
+		return expect_binop<std::less_equal<>>(lhs, rhs, "expect_le failed: {} is not <= {}", where);
 	}
 
 	template<class A, class B>
@@ -134,11 +111,7 @@ public:
 			{ a > b } -> std::convertible_to<bool>;
 		}
 	auto expect_gt(A const& lhs, B const& rhs, std::source_location where = std::source_location::current()) -> bool {
-		auto const holds = static_cast<bool>(lhs > rhs);
-		if (!holds) {
-			record_failure(where, std::format("expect_gt failed: {} is not > {}", format_value(lhs), format_value(rhs)));
-		}
-		return holds;
+		return expect_binop<std::greater<>>(lhs, rhs, "expect_gt failed: {} is not > {}", where);
 	}
 
 	template<class A, class B>
@@ -146,11 +119,7 @@ public:
 			{ a >= b } -> std::convertible_to<bool>;
 		}
 	auto expect_ge(A const& lhs, B const& rhs, std::source_location where = std::source_location::current()) -> bool {
-		auto const holds = static_cast<bool>(lhs >= rhs);
-		if (!holds) {
-			record_failure(where, std::format("expect_ge failed: {} is not >= {}", format_value(lhs), format_value(rhs)));
-		}
-		return holds;
+		return expect_binop<std::greater_equal<>>(lhs, rhs, "expect_ge failed: {} is not >= {}", where);
 	}
 
 	auto expect_near(double actual, double expected, double abs_error,
@@ -169,6 +138,17 @@ public:
 	auto fail(std::string_view message, std::source_location where = std::source_location::current()) -> void {
 		record_failure(where, message);
 	}
+
+private:
+	template<class Op, class A, class B>
+	auto expect_binop(A const& lhs, B const& rhs, std::format_string<std::string, std::string> fmt,
+	                  std::source_location where) -> bool {
+		auto const holds = static_cast<bool>(Op{}(lhs, rhs));
+		if (!holds) {
+			record_failure(where, std::format(fmt, format_value(lhs), format_value(rhs)));
+		}
+		return holds;
+	}
 };
 
 /** One stateless test entry registered with GoogleTest. */
@@ -186,10 +166,7 @@ export [[nodiscard]] auto test(std::string_view name, void (*body)(Context&),
 	return Test{.name = name, .body = body, .location = where};
 }
 
-/**
- * Parses GoogleTest flags out of `argc`/`argv` and returns the remaining positional arguments (after `argv[0]`).
- * Needed only by test executables that also take positional arguments (checkpoint path, shard spec).
- */
+/** Parses GoogleTest flags out of `argc`/`argv` and returns the remaining positional arguments (after `argv[0]`). */
 export [[nodiscard]] auto init(int& argc, char** argv) -> std::vector<std::string_view> {
 	detail::init(argc, argv);
 	auto args = std::vector<std::string_view>{};
@@ -205,15 +182,24 @@ export [[nodiscard]] auto init(int& argc, char** argv) -> std::vector<std::strin
 	return args;
 }
 
-/** Registers every stateless test under `suite` and runs GoogleTest, returning the process exit status. */
-export [[nodiscard]] auto run(int argc, char** argv, std::string_view suite, std::span<Test const> tests) -> int {
+template<class Entries, class MakeRaw>
+[[nodiscard]] auto pack_and_run(int argc, char** argv, std::string_view suite, Entries& entries, MakeRaw make_raw)
+    -> int {
 	core::invariant(valid_identifier(suite, true));
 	auto raw = std::vector<detail::RawTest>{};
-	raw.reserve(tests.size());
-	for (auto const& entry : tests) {
+	raw.reserve(entries.size());
+	for (auto& entry : entries) {
+		raw.push_back(make_raw(entry));
+	}
+	return detail::register_and_run(argc, argv, suite.data(), suite.size(), raw.data(), raw.size());
+}
+
+/** Registers every stateless test under `suite` and runs GoogleTest, returning the process exit status. */
+export [[nodiscard]] auto run(int argc, char** argv, std::string_view suite, std::span<Test const> tests) -> int {
+	return pack_and_run(argc, argv, suite, tests, [](Test const& entry) {
 		core::invariant(valid_identifier(entry.name, false));
 		core::invariant(entry.body != nullptr);
-		raw.push_back(detail::RawTest{
+		return detail::RawTest{
 		    .name = entry.name.data(),
 		    .name_len = entry.name.size(),
 		    .file = entry.location.file_name(),
@@ -227,9 +213,8 @@ export [[nodiscard]] auto run(int argc, char** argv, std::string_view suite, std
 		        },
 		    /* SAFETY: payload is passed read-only to the trampoline above; GoogleTest never mutates it. */
 		    .context = const_cast<void*>(static_cast<void const*>(&entry)),
-		});
-	}
-	return detail::register_and_run(argc, argv, suite.data(), suite.size(), raw.data(), raw.size());
+		};
+	});
 }
 
 export [[nodiscard]] auto run(int argc, char** argv, std::string_view suite, std::initializer_list<Test> tests) -> int {
@@ -237,8 +222,8 @@ export [[nodiscard]] auto run(int argc, char** argv, std::string_view suite, std
 }
 
 /**
- * Owning test suite supporting capturing lambdas and dynamically constructed test cases without `std::function`.
- * Each added test is registered as a first-class GoogleTest test case under `suite` with its exact source location.
+ * Owning test suite supporting capturing lambdas and dynamically constructed test cases without `std::function` or
+ * virtual inheritance. Each added test is registered as a first-class GoogleTest test case with its source location.
  */
 export class Suite {
 public:
@@ -251,53 +236,37 @@ public:
 	auto add(std::string_view name, F&& body, std::source_location where = std::source_location::current()) -> void {
 		core::invariant(valid_identifier(name, false));
 		using Fn = std::decay_t<F>;
-		auto runner = std::make_unique<Holder<Fn>>(std::forward<F>(body));
-		entries_.push_back(Entry{.name = std::string{name}, .location = where, .runner = std::move(runner)});
+		/* SAFETY: quarantine type-erased RAII handle owns the single Fn allocation and deletes it via typed deleter. */
+		auto storage = Storage{new Fn(std::forward<F>(body)), [](void* ptr) { delete static_cast<Fn*>(ptr); }};
+		auto const invoke = [](void* ptr) {
+			/* SAFETY: ptr is owned by Entry::storage for the duration of register_and_run and holds an Fn. */
+			auto ctx = Context{};
+			(*static_cast<Fn*>(ptr))(ctx);
+		};
+		entries_.push_back(Entry{.name = std::string{name}, .location = where, .invoke = invoke, .storage = std::move(storage)});
 	}
 
 	[[nodiscard]] auto run(int argc, char** argv) -> int {
-		auto raw = std::vector<detail::RawTest>{};
-		raw.reserve(entries_.size());
-		for (auto& entry : entries_) {
-			raw.push_back(detail::RawTest{
+		return pack_and_run(argc, argv, name_, entries_, [](Entry& entry) {
+			return detail::RawTest{
 			    .name = entry.name.data(),
 			    .name_len = entry.name.size(),
 			    .file = entry.location.file_name(),
 			    .line = core::narrow<int>(entry.location.line()),
-			    .invoke =
-			        [](void* payload) {
-				        /* SAFETY: payload points to a live Runner owned by entries_ for the duration of register_and_run. */
-				        auto* runner = static_cast<Runner*>(payload);
-				        auto ctx = Context{};
-				        runner->invoke(ctx);
-			        },
-			    .context = entry.runner.get(),
-			});
-		}
-		return detail::register_and_run(argc, argv, name_.data(), name_.size(), raw.data(), raw.size());
+			    .invoke = entry.invoke,
+			    .context = entry.storage.get(),
+			};
+		});
 	}
 
 private:
-	struct Runner {
-		virtual ~Runner() = default;
-		virtual auto invoke(Context& ctx) -> void = 0;
-	};
-
-	template<class Fn>
-	struct Holder final : Runner {
-		explicit Holder(Fn fn) : body{std::move(fn)} {}
-
-		auto invoke(Context& ctx) -> void override {
-			body(ctx);
-		}
-
-		Fn body;
-	};
+	using Storage = std::unique_ptr<void, void (*)(void*)>;
 
 	struct Entry {
 		std::string name;
 		std::source_location location;
-		std::unique_ptr<Runner> runner;
+		void (*invoke)(void*);
+		Storage storage;
 	};
 
 	std::string name_;

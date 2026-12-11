@@ -139,9 +139,9 @@ prims_check_qwen4_nvlink_rope(Qwen4NvlinkRopeParams params) {
 		    .peer_tile = params.peer_tile,
 		    .peer_flag = params.peer_flag,
 		};
-		pusher.push(params.src_tile, params.generation);
+		[[maybe_unused]] prims::PeerDrained const drained = pusher.push(params.src_tile, params.generation);
 		prims::nvlink::staggered_l2_prefetch(params.next_hc_weights, 512U);
-		prims::nvlink::poll_local_sentinel(params.local_flag, params.generation);
+		[[maybe_unused]] prims::PeerArrived const arrived = prims::nvlink::poll_local_sentinel(params.local_flag, params.generation);
 	}
 }
 

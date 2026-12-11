@@ -8,6 +8,12 @@
 
 namespace engine::device::sampling {
 
+#if defined(__CUDA_ARCH__)
+#define HADAL_SAMPLING_INLINE [[clang::always_inline]]
+#else
+#define HADAL_SAMPLING_INLINE
+#endif
+
 static_assert(sizeof(unsigned int) == 4 && sizeof(unsigned long long) == 8, "philox works on 32-bit words");
 
 /** One 128-bit philox block: the counter going in, the random bits coming out. */
@@ -24,7 +30,7 @@ struct Philox_key {
 	unsigned int k1;
 };
 
-[[nodiscard]] constexpr auto philox_round(Block counter, Philox_key key) -> Block {
+[[nodiscard]] HADAL_SAMPLING_INLINE constexpr auto philox_round(Block counter, Philox_key key) -> Block {
 	constexpr unsigned long long multiplier0 = 0xD2511F53ULL;
 	constexpr unsigned long long multiplier1 = 0xCD9E8D57ULL;
 	unsigned long long const product0 = multiplier0 * counter.w0;
@@ -38,7 +44,7 @@ struct Philox_key {
 }
 
 /** Philox4x32 with its standard ten rounds: the key is bumped by the Weyl constants between rounds. */
-[[nodiscard]] constexpr auto philox(Block counter, Philox_key key) -> Block {
+[[nodiscard]] HADAL_SAMPLING_INLINE constexpr auto philox(Block counter, Philox_key key) -> Block {
 	constexpr unsigned int weyl0 = 0x9E3779B9U;
 	constexpr unsigned int weyl1 = 0xBB67AE85U;
 	Block block = philox_round(counter, key);
@@ -89,7 +95,7 @@ struct Key {
  * key is the seed's low and high words, and the top 53 bits of the first two output words become the fraction.
  * Every value is exact in binary64, and the largest is 1 - 2^-53.
  */
-[[nodiscard]] constexpr auto uniform(Key const& key) -> double {
+[[nodiscard]] HADAL_SAMPLING_INLINE constexpr auto uniform(Key const& key) -> double {
 	Block const bits = philox(
 	    Block{
 	        .w0 = key.position,
@@ -101,5 +107,7 @@ struct Key {
 	unsigned long long const fraction = (static_cast<unsigned long long>(bits.w0) << 21U) | (bits.w1 >> 11U);
 	return static_cast<double>(fraction) * 0x1p-53;
 }
+
+#undef HADAL_SAMPLING_INLINE
 
 }

@@ -4,7 +4,7 @@ export module engine.json:write;
 import std;
 import engine.core;
 import engine.simdjson;
-import :text;
+import :core;
 
 namespace engine::json {
 
@@ -12,70 +12,48 @@ namespace engine::json {
 export template<class O>
 concept Sink = requires(O& out, std::string_view text) { out.put(text); };
 
-/** A sink that only counts: the first pass of every bounded append, so a failed append writes nothing. */
+/** Counting sink for the measure pass of bounded appends. */
 export class Measure {
 public:
-	auto put(std::string_view text) -> void {
-		bytes_ += text.size();
-	}
-
-	[[nodiscard]] auto bytes() const -> std::size_t {
-		return bytes_;
-	}
+	auto put(std::string_view text) -> void { bytes_ += text.size(); }
+	[[nodiscard]] auto bytes() const -> std::size_t { return bytes_; }
 
 private:
 	std::size_t bytes_ = 0;
 };
 
-/** The escape for a byte that a JSON string cannot hold literally, or nothing for a byte it can. */
-[[nodiscard]] constexpr auto short_escape(char byte) -> std::optional<std::string_view> {
-	switch (byte) {
-	case '"':
-		return "\\\"";
-	case '\\':
-		return "\\\\";
-	case '\b':
-		return "\\b";
-	case '\f':
-		return "\\f";
-	case '\n':
-		return "\\n";
-	case '\r':
-		return "\\r";
-	case '\t':
-		return "\\t";
-	default:
-		return std::nullopt;
-	}
-}
+/** Adapts an owning `std::string` into a `Sink` without copying. */
+export struct StringSink {
+	std::string& bytes;
+	auto put(std::string_view text) -> void { bytes.append(text); }
+};
+
+inline constexpr auto short_escapes = std::array<std::pair<char, std::string_view>, 7>{{
+    {'"', "\\\""}, {'\\', "\\\\"}, {'\b', "\\b"}, {'\f', "\\f"}, {'\n', "\\n"}, {'\r', "\\r"}, {'\t', "\\t"},
+}};
 
 [[nodiscard]] constexpr auto needs_escape(char byte) -> bool {
-	return byte == '"' || byte == '\\' || std::bit_cast<std::uint8_t>(byte) < 0x20;
+	return byte == '"' || byte == '\\' || std::bit_cast<std::uint8_t>(byte) < 0x20U;
 }
 
-/**
- * Writes `text` as a JSON string. Only the quote, the backslash and the controls below U+0020 are escaped; every
- * other code point is copied as its UTF-8 bytes, which RFC 8259 allows and keeps output compact. The engine only
- * produces UTF-8, so text that is not is a bug upstream of the writer.
- */
-template<Sink O>
-auto put_string(O& out, std::string_view text) -> void {
+/** Writes the JSON-escaped interior bytes of `text` (without surrounding quotes), preserving valid UTF-8. */
+export template<Sink O>
+auto put_string_body(O& out, std::string_view text) -> void {
 	core::invariant(simdjson::valid_utf8(text));
-	out.put("\"");
-	auto at = std::size_t{0};
-	while (at < text.size()) {
-		auto const run_begin = at;
+	for (auto at = std::size_t{0}; at < text.size();) {
+		auto const begin = at;
 		while (at < text.size() && !needs_escape(text[at])) {
 			++at;
 		}
-		if (at > run_begin) {
-			out.put(text.substr(run_begin, at - run_begin));
+		if (at > begin) {
+			out.put(text.substr(begin, at - begin));
 		}
 		if (at == text.size()) {
 			break;
 		}
-		if (auto const escape = short_escape(text[at])) {
-			out.put(*escape);
+		if (auto const found = std::ranges::find(short_escapes, text[at], &std::pair<char, std::string_view>::first);
+		    found != short_escapes.end()) {
+			out.put(found->second);
 		} else {
 			auto constexpr hex = std::string_view{"0123456789abcdef"};
 			auto const value = std::uint32_t{std::bit_cast<std::uint8_t>(text[at])};
@@ -84,182 +62,50 @@ auto put_string(O& out, std::string_view text) -> void {
 		}
 		++at;
 	}
+}
+
+export inline auto put_string_body(std::string& out, std::string_view text) -> void {
+	auto sink = StringSink{.bytes = out};
+	put_string_body(sink, text);
+}
+
+/** Writes `text` as a quoted JSON string. */
+export template<Sink O>
+auto put_string(O& out, std::string_view text) -> void {
+	out.put("\"");
+	put_string_body(out, text);
 	out.put("\"");
 }
 
-template<Sink O, std::integral I>
-auto put_integer(O& out, I value) -> void {
-	auto digits = std::array<char, 24>{};
-	auto const written = std::to_chars(digits.data(), std::to_address(digits.end()), value);
-	core::invariant(!std::make_error_code(written.ec));
-	out.put(std::string_view{digits.data(), written.ptr});
+export inline auto put_string(std::string& out, std::string_view text) -> void {
+	auto sink = StringSink{.bytes = out};
+	put_string(sink, text);
 }
 
-/**
- * Writes a finite double as the shortest text that reads back as exactly the same double, with `.0` added when that
- * text has neither a fraction nor an exponent, so it reads back as a double and not as an integer. JSON has no
- * spelling for an infinity or a NaN, so writing one is a bug in the caller.
- */
-template<Sink O>
-auto put_real(O& out, double value) -> void {
-	core::invariant(std::isfinite(value));
+/** Integer types printed as JSON numbers; `bool` is a JSON literal, not a number. */
+export template<class I>
+concept Integer = std::integral<I> && !std::same_as<I, bool>;
+
+template<Sink O, class N>
+auto put_number(O& out, N value) -> void {
+	if constexpr (std::floating_point<N>) {
+		core::invariant(std::isfinite(value));
+	}
 	auto digits = std::array<char, 32>{};
 	auto const written = std::to_chars(digits.data(), std::to_address(digits.end()), value);
 	core::invariant(!std::make_error_code(written.ec));
 	auto const text = std::string_view{digits.data(), written.ptr};
 	out.put(text);
-	if (text.find_first_of(".e") == std::string_view::npos) {
-		out.put(".0");
+	if constexpr (std::floating_point<N>) {
+		if (text.find_first_of(".e") == std::string_view::npos) {
+			out.put(".0");
+		}
 	}
 }
 
-/** The integer types a writer prints exactly; `bool` is a JSON literal, not a number. */
-export template<class I>
-concept Integer = std::integral<I> && !std::same_as<I, bool>;
+export template<Sink O> class Members;
+export template<Sink O> class Elements;
 
-export template<Sink O>
-class Elements;
-
-/**
- * Writes the members of one JSON object, in call order. It cannot be left open: `object` and `array` hand a nested
- * writer to a callable and close the container when it returns. Member names are the caller's to keep unique.
- */
-export template<Sink O>
-class Members {
-public:
-	explicit Members(O& out) : out_{out} {}
-
-	auto string(std::string_view name, std::string_view value) -> void {
-		key(name);
-		put_string(out_, value);
-	}
-
-	template<Integer I>
-	auto integer(std::string_view name, I value) -> void {
-		key(name);
-		put_integer(out_, value);
-	}
-
-	auto real(std::string_view name, double value) -> void {
-		key(name);
-		put_real(out_, value);
-	}
-
-	auto boolean(std::string_view name, bool value) -> void {
-		key(name);
-		out_.put(value ? "true" : "false");
-	}
-
-	auto null(std::string_view name) -> void {
-		key(name);
-		out_.put("null");
-	}
-
-	auto json(std::string_view name, JsonText const& value) -> void {
-		key(name);
-		out_.put(value.text());
-	}
-
-	template<std::invocable<Members<O>&> F>
-	auto object(std::string_view name, F const& fill) -> void {
-		key(name);
-		out_.put("{");
-		auto inner = Members<O>{out_};
-		fill(inner);
-		out_.put("}");
-	}
-
-	template<std::invocable<Elements<O>&> F>
-	auto array(std::string_view name, F const& fill) -> void {
-		key(name);
-		out_.put("[");
-		auto inner = Elements<O>{out_};
-		fill(inner);
-		out_.put("]");
-	}
-
-private:
-	auto key(std::string_view name) -> void {
-		if (written_ > 0) {
-			out_.put(",");
-		}
-		++written_;
-		put_string(out_, name);
-		out_.put(":");
-	}
-
-	O& out_;
-	std::size_t written_ = 0;
-};
-
-/** Writes the elements of one JSON array, in call order; as `Members`. */
-export template<Sink O>
-class Elements {
-public:
-	explicit Elements(O& out) : out_{out} {}
-
-	auto string(std::string_view value) -> void {
-		next();
-		put_string(out_, value);
-	}
-
-	template<Integer I>
-	auto integer(I value) -> void {
-		next();
-		put_integer(out_, value);
-	}
-
-	auto real(double value) -> void {
-		next();
-		put_real(out_, value);
-	}
-
-	auto boolean(bool value) -> void {
-		next();
-		out_.put(value ? "true" : "false");
-	}
-
-	auto null() -> void {
-		next();
-		out_.put("null");
-	}
-
-	auto json(JsonText const& value) -> void {
-		next();
-		out_.put(value.text());
-	}
-
-	template<std::invocable<Members<O>&> F>
-	auto object(F const& fill) -> void {
-		next();
-		out_.put("{");
-		auto inner = Members<O>{out_};
-		fill(inner);
-		out_.put("}");
-	}
-
-	template<std::invocable<Elements<O>&> F>
-	auto array(F const& fill) -> void {
-		next();
-		out_.put("[");
-		auto inner = Elements<O>{out_};
-		fill(inner);
-		out_.put("]");
-	}
-
-private:
-	auto next() -> void {
-		if (written_ > 0) {
-			out_.put(",");
-		}
-		++written_;
-	}
-
-	O& out_;
-	std::size_t written_ = 0;
-};
-
-/** Writes one JSON object as a whole document. */
 export template<Sink O, std::invocable<Members<O>&> F>
 auto write_object(O& out, F const& fill) -> void {
 	out.put("{");
@@ -268,7 +114,6 @@ auto write_object(O& out, F const& fill) -> void {
 	out.put("}");
 }
 
-/** Writes one JSON array as a whole document. */
 export template<Sink O, std::invocable<Elements<O>&> F>
 auto write_array(O& out, F const& fill) -> void {
 	out.put("[");
@@ -277,50 +122,104 @@ auto write_array(O& out, F const& fill) -> void {
 	out.put("]");
 }
 
+/** Shared scalar value core used by `Members<O>` and `Elements<O>`. */
+template<Sink O> auto put_value(O& out, std::string_view value) -> void { put_string(out, value); }
+template<Sink O, Integer I> auto put_value(O& out, I value) -> void { put_number(out, value); }
+template<Sink O> auto put_value(O& out, double value) -> void { put_number(out, value); }
+template<Sink O, std::same_as<bool> Flag> auto put_value(O& out, Flag value) -> void { out.put(value ? "true" : "false"); }
+template<Sink O> auto put_value(O& out, std::nullptr_t) -> void { out.put("null"); }
+template<Sink O> auto put_value(O& out, JsonText const& value) -> void { out.put(value.text()); }
+
+/** Writes the members of one JSON object in call order; nested containers close automatically. */
+export template<Sink O>
+class Members {
+public:
+	explicit Members(O& out) : out_{out} {}
+
+	auto string(std::string_view name, std::string_view value) -> void { emit(name, value); }
+	template<Integer I> auto integer(std::string_view name, I value) -> void { emit(name, value); }
+	auto real(std::string_view name, double value) -> void { emit(name, value); }
+	auto boolean(std::string_view name, bool value) -> void { emit(name, value); }
+	auto null(std::string_view name) -> void { emit(name, nullptr); }
+	auto json(std::string_view name, JsonText const& value) -> void { emit(name, value); }
+
+	/** Writes `name: *value` when present, or `name: null` when absent. */
+	template<class T>
+	auto nullable(std::string_view name, std::optional<T> const& value) -> void {
+		if (!value) {
+			emit(name, nullptr);
+		} else if constexpr (std::convertible_to<T const&, std::string_view>) {
+			emit(name, std::string_view{*value});
+		} else {
+			emit(name, *value);
+		}
+	}
+
+	template<std::invocable<Members<O>&> F> auto object(std::string_view name, F const& fill) -> void { key(name); write_object(out_, fill); }
+	template<std::invocable<Elements<O>&> F> auto array(std::string_view name, F const& fill) -> void { key(name); write_array(out_, fill); }
+
+private:
+	template<class V> auto emit(std::string_view name, V const& value) -> void { key(name); put_value(out_, value); }
+	auto key(std::string_view name) -> void {
+		if (written_++ > 0) {
+			out_.put(",");
+		}
+		put_string(out_, name);
+		out_.put(":");
+	}
+
+	O& out_;
+	std::size_t written_ = 0;
+};
+
+/** Writes the elements of one JSON array in call order; nested containers close automatically. */
+export template<Sink O>
+class Elements {
+public:
+	explicit Elements(O& out) : out_{out} {}
+
+	auto string(std::string_view value) -> void { emit(value); }
+	template<Integer I> auto integer(I value) -> void { emit(value); }
+	auto real(double value) -> void { emit(value); }
+	auto boolean(bool value) -> void { emit(value); }
+	auto null() -> void { emit(nullptr); }
+	auto json(JsonText const& value) -> void { emit(value); }
+	template<std::invocable<Members<O>&> F> auto object(F const& fill) -> void { next(); write_object(out_, fill); }
+	template<std::invocable<Elements<O>&> F> auto array(F const& fill) -> void { next(); write_array(out_, fill); }
+
+private:
+	template<class V> auto emit(V const& value) -> void { next(); put_value(out_, value); }
+	auto next() -> void {
+		if (written_++ > 0) {
+			out_.put(",");
+		}
+	}
+
+	O& out_;
+	std::size_t written_ = 0;
+};
+
 /** An append did not fit: it needed `needed` bytes where `available` remained. Nothing was written. */
 export struct [[nodiscard]] Overflow {
 	std::size_t needed;
 	std::size_t available;
-
-	[[nodiscard]] constexpr auto retry() const -> core::Retry {
-		return core::Retry::Permanent;
-	}
-
+	[[nodiscard]] constexpr auto retry() const -> core::Retry { return core::Retry::Permanent; }
 	[[nodiscard]] constexpr auto operator==(Overflow const&) const -> bool = default;
 };
 
-/**
- * A byte buffer whose capacity its owner fixes at setup: appending never reallocates. A connection keeps one and
- * appends each frame's payload to it; an append that does not fit fails whole and leaves the buffer as it was.
- */
+/** Fixed-capacity byte buffer: appends fit whole or fail without mutating the buffer. */
 export class Buffer {
 public:
-	explicit Buffer(std::size_t capacity) : capacity_{capacity} {
-		bytes_.reserve(capacity);
-	}
+	explicit Buffer(std::size_t capacity) : capacity_{capacity} { bytes_.reserve(capacity); }
 
-	[[nodiscard]] auto text() const -> std::string_view {
-		return bytes_;
-	}
-
-	[[nodiscard]] auto available() const -> std::size_t {
-		return capacity_ - bytes_.size();
-	}
-
-	auto clear() -> void {
-		bytes_.clear();
-	}
-
-	/** Appends raw bytes the caller has checked fit; past the capacity is a bug in the caller. */
+	[[nodiscard]] auto text() const -> std::string_view { return bytes_; }
+	[[nodiscard]] auto available() const -> std::size_t { return capacity_ - bytes_.size(); }
+	auto clear() -> void { bytes_.clear(); }
 	auto put(std::string_view text) -> void {
 		core::invariant(text.size() <= available());
 		bytes_.append(text);
 	}
 
-	/**
-	 * Runs `write` once against a `Measure` and, when its bytes fit, once against this buffer; `write` must be a
-	 * pure function of its sink, writing the same bytes to both.
-	 */
 	template<class W>
 	    requires std::invocable<W const&, Measure&> && std::invocable<W const&, Buffer&>
 	[[nodiscard]] auto append(W const& write) -> core::Result<void, Overflow> {
@@ -335,26 +234,37 @@ public:
 		return {};
 	}
 
-	/** The written bytes, ending the buffer's life. */
-	[[nodiscard]] auto take() && -> std::string {
-		return std::move(bytes_);
-	}
+	[[nodiscard]] auto take() && -> std::string { return std::move(bytes_); }
 
 private:
 	std::string bytes_;
 	std::size_t capacity_;
 };
 
-/** Writes into a string reserved to exactly the size `write` produces. */
+/** Writes into a string reserved to the exact byte length `write` produces. */
 export template<class W>
     requires std::invocable<W const&, Measure&> && std::invocable<W const&, Buffer&>
 [[nodiscard]] auto encode(W const& write) -> std::string {
 	auto measure = Measure{};
 	write(measure);
 	auto buffer = Buffer{measure.bytes()};
-	auto const appended = buffer.append(write);
-	core::invariant(appended.has_value());
+	core::invariant(buffer.append(write).has_value());
 	return std::move(buffer).take();
+}
+
+template<class Fill>
+[[nodiscard]] auto append_object(Buffer& buffer, Fill const& fill) -> core::Result<void, Overflow> {
+	return buffer.append([&fill](auto& out) { write_object(out, fill); });
+}
+template<class Fill>
+[[nodiscard]] auto encode_object(Fill const& fill) -> std::string {
+	return encode([&fill](auto& out) { write_object(out, fill); });
+}
+template<class Fill>
+[[nodiscard]] auto measure_object(Fill const& fill) -> std::size_t {
+	auto measured = Measure{};
+	write_object(measured, fill);
+	return measured.bytes();
 }
 
 }

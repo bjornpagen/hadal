@@ -11,33 +11,14 @@ import engine.core;
 
 namespace engine::process {
 
-/** The step that failed. */
-export enum class Stage : std::uint8_t {
-	Pipe,
-	Spawn,
-	Read,
-	Signal,
-	Wait,
-};
+export enum class Stage : std::uint8_t { Pipe, Spawn, Read, Signal, Wait };
 
-/** Why it failed, as the decision it drives. */
-export enum class Cause : std::uint8_t {
-	/** No program at the path, or a path component is not a directory. */
-	NotFound,
-	/** The program may not be executed by this process. */
-	Denied,
-	/** Descriptors, processes or memory ran out: the same call can succeed once pressure eases. */
-	Exhausted,
-	/** The child wrote a line longer than `max_line_bytes`: its output is not the line protocol the caller reads. */
-	LineTooLong,
-	/** Any other refusal: misuse or an environment the boundary does not support. */
-	Invalid,
-};
+export enum class Cause : std::uint8_t { NotFound, Denied, Exhausted, LineTooLong, Invalid };
 
 export struct [[nodiscard]] ProcessError {
 	Stage stage;
 	Cause cause;
-	/** The system's error number, for rendering only; decisions read `cause`. Zero where no call failed. */
+	/** System error number for rendering only; decisions read `cause` (zero where no syscall failed). */
 	std::int32_t code;
 
 	[[nodiscard]] constexpr auto retry() const -> core::Retry {
@@ -50,7 +31,7 @@ export struct [[nodiscard]] ProcessError {
 		case Cause::Invalid:
 			return core::Retry::Permanent;
 		}
-		return core::Retry::Permanent;
+		std::unreachable();
 	}
 
 	[[nodiscard]] constexpr auto operator==(ProcessError const&) const -> bool = default;

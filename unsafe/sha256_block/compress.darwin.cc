@@ -43,12 +43,6 @@ template<std::size_t group>
 	return lanes;
 }
 
-template<std::size_t... group>
-[[nodiscard, gnu::always_inline]] inline auto sixty_four_rounds(Lanes lanes, std::index_sequence<group...> /*groups*/) -> Lanes {
-	((lanes = four_rounds<group>(lanes)), ...);
-	return lanes;
-}
-
 /**
  * Compresses whole 64-byte blocks into `state`, in order. The working state stays in vector registers across the
  * blocks, which is why the call takes many blocks at once.
@@ -64,7 +58,9 @@ export [[nodiscard]] auto compress(State state, std::span<std::byte const> block
 		lanes.words = {load_words(block.first<16>()), load_words(block.subspan<16, 16>()), load_words(block.subspan<32, 16>()),
 		               load_words(block.subspan<48, 16>())};
 		auto const start = lanes;
-		lanes = sixty_four_rounds(lanes, std::make_index_sequence<16>{});
+		[&lanes]<std::size_t... group> [[gnu::always_inline]] (std::index_sequence<group...>) {
+			((lanes = four_rounds<group>(lanes)), ...);
+		}(std::make_index_sequence<16>{});
 		lanes.abcd = vaddq_u32(lanes.abcd, start.abcd);
 		lanes.efgh = vaddq_u32(lanes.efgh, start.efgh);
 	}

@@ -1,126 +1,110 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //
-// The weight tile encoding: the byte order and bit encoding the baker writes and the consumer warps read, held once
-// for both. A tile is one contiguous 16 KiB run of the transaction stream. Inside it, 512-byte units each hold one
-// warp's operand for one m16 row block: lane l's 16 bytes are lane l's `mma.m16n8k16` a-fragment registers, so a warp
-// fetches a unit with one conflict-free `ld.shared.v4` per lane and needs no `ldmatrix`.
-//
-// An e4m3 tile is 128 rows x 128 k (one block scale). Its unit u = 4 * b + s covers rows 16b .. 16b + 15 and k
-// 32s .. 32s + 31 (two k16 steps). Lane l's four words are, in order, step 0's register pairs {0, 1} and {2, 3} and
-// step 1's, each word holding four codes re-encoded by `decode::encode` (positions as `fragment::weight` names them).
-// A warp owning m16 block b reads units 4b .. 4b + 3: 2 KiB in a row.
-//
-// A bf16 tile is 128 rows x 64 k (16 KiB). Its unit u = 4 * b + s covers rows 16b .. 16b + 15 and k 16s .. 16s + 15
-// (one k16 step); lane l's four words are its four a-fragment registers, first element in the low half.
-//
-// Words are little-endian 32-bit values at byte offset 4 * word.
+// Canonical MMA weight chunk and scale layout for Qwen4-35B-A3B on sm_86, held once for `hadal-bake`, `qwen4_mega`,
+// `qwen4_prefill`, and `qwen4_draft`:
+// - Weight chunks are ordered `[rt16][kc][lane]`, where `rt16 = row / 16`, `kc = col / Decoder::tile_k_per_chunk`,
+//   and `lane in 0..31`. Each `(rt16, kc)` unit is 32 contiguous 16-byte `Chunk`s (512 B = 4 L2 cache lines), so a
+//   warp fetches its operand with a single coalesced 512 B burst and zero `ldmatrix`.
+// - Inside a lane's 16-byte `Chunk`:
+//   * `Bf16Tile`        (K=16): `word[reg]` holds `(a(lane, reg, 0), a(lane, reg, 1))`.
+//   * `Int8PerChanTile` (K=32): `word[2*s + p]` holds 4 signed int8 bytes for step `s`, registers `2*p` and `2*p + 1`.
+//   * `Fp8E4m3Tile`     (K=32): `word[2*s + p]` holds 4 standard E4M3FN bytes for step `s`, registers `2*p` and `2*p + 1`.
+//   * `NvFp4Tile`       (K=64): `word[s]` holds 8 E2M1 nibbles in `encode_nvfp4_fragment` order for step `s`.
+// - Scales:
+//   * `Int8PerChanTile`: `float row_scales[rows]`.
+//   * `Fp8E4m3Tile`:     `float block_scales[ceil(rows/128) * ceil(cols/128)]` row-major.
+//   * `NvFp4Tile`:       `E4m3 group_scales[(rows/16) * (cols/16) * 16]` ordered `[rt16][ct16][row_in_16]`
+//                        (16 contiguous bytes per `(m16, k16)` tile, 16-byte aligned for `cp.async`), plus `float scale_2`.
 #pragma once
 
+#include "prims/chunk.h"
 #include "prims/fragment.h"
-#include "prims/numeric.h"
+#include "prims/tile_decode.h"
 
 namespace engine::device::prims::tile {
 
-inline constexpr int unit_bytes = 512;
-inline constexpr int bytes = 16 * 1024;
-inline constexpr int words = bytes / 4;
-inline constexpr int units = bytes / unit_bytes;
+inline constexpr int mma_m = 16;
+inline constexpr int mma_k = 16;
+inline constexpr int lanes = fragment::lanes;
+inline constexpr int unit_chunks = lanes;
+inline constexpr int unit_bytes = unit_chunks * static_cast<int>(sizeof(Chunk));
+inline constexpr int fp8_scale_block = 128;
+inline constexpr int nvfp4_group_k = 16;
 
-inline constexpr int e4m3_rows = 128;
-inline constexpr int e4m3_columns = 128;
-inline constexpr int bf16_rows = 128;
-inline constexpr int bf16_columns = 64;
+static_assert(unit_bytes == 512, "one (m16, k_chunk) warp unit is 512 bytes (4 L2 cache lines)");
 
-static_assert(e4m3_rows * e4m3_columns == bytes && bf16_rows * bf16_columns * 2 == bytes);
+/** Total 16-byte `Chunk`s per `m16` row tile along `cols` for `Decoder`. */
+template<WeightTileDecoder Decoder>
+[[nodiscard]] constexpr auto k_chunks_of(unsigned long long cols) -> unsigned long long {
+	return cols / static_cast<unsigned long long>(Decoder::tile_k_per_chunk);
+}
+
+/** Total 16-byte `Chunk`s in a packed `(rows, cols)` weight matrix for `Decoder`. */
+template<WeightTileDecoder Decoder>
+[[nodiscard]] constexpr auto matrix_chunks(unsigned long long rows, unsigned long long cols) -> unsigned long long {
+	return (rows / static_cast<unsigned long long>(mma_m)) * k_chunks_of<Decoder>(cols) * static_cast<unsigned long long>(lanes);
+}
+
+/** Linear `Chunk` index of `(rt16, kc, lane)` inside a packed `(_, cols)` weight matrix for `Decoder`. */
+template<WeightTileDecoder Decoder>
+[[nodiscard]] constexpr auto chunk_index(unsigned long long rt16, unsigned long long kc, unsigned long long lane,
+                                         unsigned long long cols) -> unsigned long long {
+	return (rt16 * k_chunks_of<Decoder>(cols) + kc) * static_cast<unsigned long long>(lanes) + lane;
+}
+
+/** Linear byte index of NVFP4 group-16 E4M3 scale `(rt16, ct16, row_in_16)` inside `[rt16][ct16][16]`. */
+[[nodiscard]] constexpr auto nvfp4_scale_index(unsigned long long rt16, unsigned long long ct16, unsigned long long row_in_16,
+                                               unsigned long long cols) -> unsigned long long {
+	unsigned long long const k16_tiles = cols / static_cast<unsigned long long>(nvfp4_group_k);
+	return (rt16 * k16_tiles + ct16) * static_cast<unsigned long long>(mma_m) + row_in_16;
+}
+
+/** Linear index of FP8 128x128 block scale `(row_blk, col_blk)` in row-major order. */
+[[nodiscard]] constexpr auto fp8_block_scale_index(unsigned long long row_blk, unsigned long long col_blk, unsigned long long cols)
+    -> unsigned long long {
+	unsigned long long const s_cols =
+	    (cols + static_cast<unsigned long long>(fp8_scale_block) - 1ULL) / static_cast<unsigned long long>(fp8_scale_block);
+	return row_blk * s_cols + col_blk;
+}
 
 /**
- * The encoding's identity: everything the device decode depends on. The image's description digest covers it, so an
- * image baked under another encoding is refused at the boundary rather than decoded wrongly.
+ * Exact nibble index `[0..7]` inside an `encode_nvfp4_fragment` 32-bit word for `mma.sync.m16n8k16` A-operand
+ * `(reg, half)`: even nibbles hold row `g` (`reg` even), odd nibbles hold row `g + 8` (`reg` odd).
  */
-struct Encoding {
-	unsigned version;
-	int bytes;
-	int unit_bytes;
-	int e4m3_rows;
-	int e4m3_columns;
-	int bf16_rows;
-	int bf16_columns;
-	unsigned placed_mask;
-	unsigned left_mask;
-	unsigned right_mask;
-	unsigned select_lut;
-	unsigned two_to_120;
-	unsigned negative_zero;
-};
-
-inline constexpr Encoding encoding = {
-    .version = 1,
-    .bytes = bytes,
-    .unit_bytes = unit_bytes,
-    .e4m3_rows = e4m3_rows,
-    .e4m3_columns = e4m3_columns,
-    .bf16_rows = bf16_rows,
-    .bf16_columns = bf16_columns,
-    .placed_mask = decode::placed_mask,
-    .left_mask = decode::left_mask,
-    .right_mask = decode::right_mask,
-    .select_lut = decode::select_lut,
-    .two_to_120 = decode::two_to_120.bits,
-    .negative_zero = decode::negative_zero.bits,
-};
-
-/** Where an element lives in a tile: its 32-bit word, and its place in it (an e4m3 position 0-3, a bf16 half 0-1). */
-struct Slot {
-	int word;
-	int place;
-
-	[[nodiscard]] constexpr auto operator==(Slot const&) const -> bool = default;
-};
-
-/** The e4m3 element (row, column) of a tile, row < 128, column < 128, in the encoding position `decode::encode` takes. */
-[[nodiscard]] constexpr auto e4m3_slot(int row, int column) -> Slot {
-	int const block = row / 16;
-	int const step_pair = column / 32;
-	int const in_row = row % 16;
-	int const in_column = column % 32;
-	// Within a unit: k16 step, then register pair (k 0-7 or 8-15 of the step), then the lane's quad and thread.
-	int const step = in_column / 16;
-	int const pair = (in_column % 16) / 8;
-	int const thread = (in_column % 8) / 2;
-	int const half = in_column % 2;
-	int const group = in_row % 8;
-	int const bottom = in_row / 8;
-	int const lane = 4 * group + thread;
-	int const word_in_lane = 2 * step + pair;
-	return {.word = (4 * block + step_pair) * (unit_bytes / 4) + 4 * lane + word_in_lane, .place = 2 * bottom + half};
+[[nodiscard]] constexpr auto nvfp4_nibble_index(unsigned reg, unsigned half) -> unsigned {
+	return (4U * (reg / 2U)) + (2U * half) + (reg % 2U);
 }
 
-/** The e4m3 element a word and position hold: the inverse of `e4m3_slot`. */
-[[nodiscard]] constexpr auto e4m3_element(Slot slot) -> fragment::Coordinate {
-	int const unit = slot.word / (unit_bytes / 4);
-	int const lane = (slot.word % (unit_bytes / 4)) / 4;
-	int const word_in_lane = slot.word % 4;
-	fragment::Coordinate const within = fragment::weight(lane, word_in_lane, slot.place);
-	return {.row = 16 * (unit / 4) + within.row, .column = 32 * (unit % 4) + within.column};
+static_assert(nvfp4_nibble_index(0U, 0U) == 0U && nvfp4_nibble_index(1U, 0U) == 1U && nvfp4_nibble_index(0U, 1U) == 2U &&
+                  nvfp4_nibble_index(1U, 1U) == 3U && nvfp4_nibble_index(2U, 0U) == 4U && nvfp4_nibble_index(3U, 0U) == 5U &&
+                  nvfp4_nibble_index(2U, 1U) == 6U && nvfp4_nibble_index(3U, 1U) == 7U,
+              "nvfp4_nibble_index must match encode_nvfp4_fragment(top0, top1, bot0, bot1, top2, top3, bot2, bot3)");
+
+/** Verifies `encode_nvfp4_fragment` + `decode_nvfp4_fragment_model` agree with `nvfp4_nibble_index` for all 8 slots. */
+[[nodiscard]] consteval auto nvfp4_packing_matches_decoder() -> bool {
+	E2m1 const nibs[8] = {{1}, {2}, {3}, {4}, {5}, {6}, {7}, {9}};
+	unsigned word = 0U;
+	for (unsigned reg = 0U; reg < 4U; ++reg) {
+		for (unsigned half = 0U; half < 2U; ++half) {
+			unsigned const slot = 2U * reg + half;
+			unsigned const nib_idx = nvfp4_nibble_index(reg, half);
+			word |= static_cast<unsigned>(nibs[slot].bits) << (4U * nib_idx);
+		}
+	}
+	unsigned const encoded = encode_nvfp4_fragment(nibs[0], nibs[1], nibs[2], nibs[3], nibs[4], nibs[5], nibs[6], nibs[7]);
+	if (word != encoded) {
+		return false;
+	}
+	AFragment const decoded = decode_nvfp4_fragment_model(word);
+	for (decltype(sizeof(0)) reg = 0; reg < 4; ++reg) {
+		Bf16x2 const pair = {.bits = decoded.reg[reg]};
+		if (first(pair) != to_bf16(nibs[2 * reg]) || second(pair) != to_bf16(nibs[2 * reg + 1])) {
+			return false;
+		}
+	}
+	return true;
 }
 
-/** The bf16 element (row, column) of a tile, row < 128, column < 64; the place is the register half. */
-[[nodiscard]] constexpr auto bf16_slot(int row, int column) -> Slot {
-	int const block = row / 16;
-	int const step = column / 16;
-	int const in_row = row % 16;
-	int const in_column = column % 16;
-	int const lane = 4 * (in_row % 8) + (in_column % 8) / 2;
-	int const reg = (in_row / 8) + 2 * (in_column / 8);
-	return {.word = (4 * block + step) * (unit_bytes / 4) + 4 * lane + reg, .place = in_column % 2};
-}
-
-/** The bf16 element a word and half hold: the inverse of `bf16_slot`. */
-[[nodiscard]] constexpr auto bf16_element(Slot slot) -> fragment::Coordinate {
-	int const unit = slot.word / (unit_bytes / 4);
-	int const lane = (slot.word % (unit_bytes / 4)) / 4;
-	fragment::Coordinate const within = fragment::a(lane, slot.word % 4, slot.place);
-	return {.row = 16 * (unit / 4) + within.row, .column = 16 * (unit % 4) + within.column};
-}
+static_assert(nvfp4_packing_matches_decoder(), "canonical NVFP4 nibble map must invert decode_nvfp4_fragment_model exactly");
 
 }

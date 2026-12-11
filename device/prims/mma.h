@@ -43,6 +43,91 @@ template<fragment::Transpose transpose>
 	return loaded;
 }
 
+/**
+ * Loads two 8x8 bf16 matrices; lanes 0..7 supply matrix 0's rows and lanes 8..15 supply matrix 1's rows
+ * (lanes 16..31 pass an in-bounds address ignored by hardware).
+ */
+template<fragment::Transpose transpose>
+[[nodiscard]] __attribute__((device)) inline auto ldmatrix_x2(SharedAddress row) -> BFragment {
+	BFragment loaded{};
+	// Why ptx: `ldmatrix` is gated at ptx 9.3.
+	if constexpr (transpose == fragment::Transpose::Plain) {
+		asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];"
+		             : "=r"(loaded.reg[0]), "=r"(loaded.reg[1])
+		             : "r"(row.value)
+		             : "memory");
+	} else {
+		asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0, %1}, [%2];"
+		             : "=r"(loaded.reg[0]), "=r"(loaded.reg[1])
+		             : "r"(row.value)
+		             : "memory");
+	}
+	return loaded;
+}
+
+/**
+ * Loads a 16x16 `AFragment` from a `Swizzle`-laid-out BF16 shared tile at `(row_base, col_base)` where `col_base` is
+ * in BF16 elements (multiple of 8). `Plain` maps `(row, col)` to `(m, k)`; `Transposed` maps `(row, col)` to `(k, m)`.
+ */
+template<fragment::SwizzleLayout Swizzle, fragment::Transpose transpose>
+    requires(Swizzle::rows >= 16)
+[[nodiscard]] __attribute__((device, always_inline)) inline auto
+ldmatrix_a(SharedAddress tile_base, int row_base, int col_base, unsigned lane_id) -> AFragment {
+	int const matrix = static_cast<int>(lane_id) / 8;
+	int const row_offset = transpose == fragment::Transpose::Plain ? 8 * (matrix % 2) : 8 * (matrix / 2);
+	int const col_offset = transpose == fragment::Transpose::Plain ? (matrix / 2) : (matrix % 2);
+	int const row = row_base + row_offset + (static_cast<int>(lane_id) % 8);
+	int const chunk_col = (col_base / 8) + col_offset;
+	Matrices4 const m = ldmatrix_x4<transpose>(tile_base.plus(static_cast<unsigned>(Swizzle::offset(row, chunk_col))));
+	return {.reg = {m.reg[0], m.reg[1], m.reg[2], m.reg[3]}};
+}
+
+/**
+ * Loads one 16x8 `BFragment` via `ldmatrix.m8n8.x2` from a `Swizzle` shared tile at `(row_base, col_base)`:
+ * `Plain` requires `Swizzle::rows >= 8` (structurally eliminating OOB reads on 8-row tiles); `Transposed` requires `>= 16`.
+ */
+template<fragment::SwizzleLayout Swizzle, fragment::Transpose transpose>
+    requires(transpose == fragment::Transpose::Plain ? Swizzle::rows >= 8 : Swizzle::rows >= 16)
+[[nodiscard]] __attribute__((device, always_inline)) inline auto
+ldmatrix_b1(SharedAddress tile_base, int row_base, int col_base, unsigned lane_id) -> BFragment {
+	int const matrix = static_cast<int>((lane_id >> 3U) & 1U);
+	int const row_offset = transpose == fragment::Transpose::Plain ? 0 : 8 * matrix;
+	int const col_offset = transpose == fragment::Transpose::Plain ? matrix : 0;
+	int const row = row_base + row_offset + (static_cast<int>(lane_id) % 8);
+	int const chunk_col = (col_base / 8) + col_offset;
+	return ldmatrix_x2<transpose>(tile_base.plus(static_cast<unsigned>(Swizzle::offset(row, chunk_col))));
+}
+
+/**
+ * Loads two 16x8 `BFragment`s (packed in `Matrices4`, `{reg[0], reg[1]}` and `{reg[2], reg[3]}`) from a `Swizzle`
+ * shared tile at `(row_base, col_base)` (`col_base` in BF16 elements, multiple of 8; requires `Swizzle::rows >= 16`).
+ */
+template<fragment::SwizzleLayout Swizzle, fragment::Transpose transpose>
+    requires(Swizzle::rows >= 16)
+[[nodiscard]] __attribute__((device, always_inline)) inline auto
+ldmatrix_b2(SharedAddress tile_base, int row_base, int col_base, unsigned lane_id) -> Matrices4 {
+	int const matrix = static_cast<int>(lane_id) / 8;
+	int const row_offset = transpose == fragment::Transpose::Plain ? 8 * (matrix / 2) : 8 * (matrix % 2);
+	int const col_offset = transpose == fragment::Transpose::Plain ? (matrix % 2) : (matrix / 2);
+	int const row = row_base + row_offset + (static_cast<int>(lane_id) % 8);
+	int const chunk_col = (col_base / 8) + col_offset;
+	return ldmatrix_x4<transpose>(tile_base.plus(static_cast<unsigned>(Swizzle::offset(row, chunk_col))));
+}
+
+/** Builds a column-0 `BFragment` for `M = 1` tensor-core matvec from 16B-aligned SMEM `x_smem[k_base .. k_base + 15]`. */
+[[nodiscard]] __attribute__((device, always_inline)) inline auto load_vec_b_fragment(Bf16 const* x_smem, unsigned k_base,
+                                                                                     unsigned lane_id) -> BFragment {
+	BFragment b = {.reg = {0U, 0U}};
+	if (lane_id < 4U) {
+		/* SAFETY: caller passes 16-byte-aligned BF16 SMEM vector and k_base is a multiple of 16. */
+		auto const* const words = static_cast<unsigned const*>(__builtin_assume_aligned(x_smem, 16));
+		unsigned const pair_base = (k_base >> 1U) + lane_id;
+		b.reg[0] = words[pair_base];
+		b.reg[1] = words[pair_base + 4U];
+	}
+	return b;
+}
+
 /** One lane's 16 bytes of a shared tile: a warp's 512 contiguous bytes are four conflict-free wavefronts. */
 [[nodiscard]] __attribute__((device)) inline auto load_shared(SharedAddress chunk) -> Chunk {
 	Chunk loaded{};

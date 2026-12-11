@@ -12,6 +12,12 @@
 
 namespace engine::device::sampling {
 
+#if defined(__CUDA_ARCH__)
+#define HADAL_SAMPLING_DRAW_INLINE [[clang::always_inline]]
+#else
+#define HADAL_SAMPLING_DRAW_INLINE
+#endif
+
 // @limitKind published: sm_86 hardware warp width in lanes.
 inline constexpr int warp_lanes = 32;
 
@@ -73,20 +79,15 @@ struct Survivors {
 	int count;
 };
 
-[[nodiscard]] constexpr auto logit_gap(Candidate const* sorted, int index) -> double {
+[[nodiscard]] HADAL_SAMPLING_DRAW_INLINE constexpr auto logit_gap(Candidate const* sorted, int index) -> double {
 	return static_cast<double>(sorted[index].logit) - static_cast<double>(sorted[0].logit);
 }
 
 /**
- * The distribution `filter` defines over the `available` best candidates, sorted by `ranks_before` (all of the
- * vocabulary's best `top_k_bound`, or the whole vocabulary when smaller). The survivors are a prefix of that order:
- * - top-k keeps the first top_k;
- * - top-p keeps the shortest prefix whose temperature-1 weights e^(l_i - l_0), summed in order, reach top_p times
- *   their sum over the top-k survivors (ties at the cut fall to the lower id, by the order);
- * - min-p keeps the leading candidates whose temperature-1 weight is at least min_p (p_i >= min_p * p_max);
- * - each survivor then weighs e^((l_i - l_0) / temperature), so the first weighs exactly 1.
+ * In-place builder for `Survivors` in caller-owned storage (e.g. SMEM on device, avoiding 784 B `.local` stack spill):
+ * applies llama.cpp filter order (top-k -> top-p -> min-p -> temperature) bit-identically on host and device.
  */
-[[nodiscard]] constexpr auto survivors(Candidate const* sorted, int available, Filter const& filter) -> Survivors {
+HADAL_SAMPLING_DRAW_INLINE constexpr void write_survivors(Candidate const* sorted, int available, Filter const& filter, Survivors& kept) {
 	int count = filter.top_k < available ? filter.top_k : available;
 	if (filter.nucleus == Nucleus::On) {
 		double mass = 0.0;
@@ -109,28 +110,40 @@ struct Survivors {
 			break;
 		}
 	}
-	Survivors kept{};
 	kept.count = count;
+	kept.total = 0.0;
 	for (int index = 0; index < count; ++index) {
 		kept.id[index] = sorted[index].id;
 		kept.weight[index] = exp_nonpositive(logit_gap(sorted, index) / filter.temperature);
 		kept.total += kept.weight[index];
 	}
+}
+
+/** Value-returning survivor distribution, delegating to `write_survivors`. */
+[[nodiscard]] HADAL_SAMPLING_DRAW_INLINE constexpr auto survivors(Candidate const* sorted, int available, Filter const& filter)
+    -> Survivors {
+	Survivors kept{};
+	write_survivors(sorted, available, filter, kept);
 	return kept;
 }
 
-/** The distribution that is certainly `id`: a greedy target or a greedy draft. */
-[[nodiscard]] constexpr auto point_mass(int id) -> Survivors {
-	Survivors certain{};
+/** In-place point-mass builder in caller-owned storage (0 `.local` spill on device). */
+HADAL_SAMPLING_DRAW_INLINE constexpr void write_point_mass(int id, Survivors& certain) {
 	certain.count = 1;
 	certain.id[0] = id;
 	certain.weight[0] = 1.0;
 	certain.total = 1.0;
+}
+
+/** The distribution that is certainly `id`: a greedy target or a greedy draft. */
+[[nodiscard]] HADAL_SAMPLING_DRAW_INLINE constexpr auto point_mass(int id) -> Survivors {
+	Survivors certain{};
+	write_point_mass(id, certain);
 	return certain;
 }
 
 /** The probability of `id` under `distribution`: zero for an id outside its survivors. */
-[[nodiscard]] constexpr auto probability_of(Survivors const& distribution, int id) -> double {
+[[nodiscard]] HADAL_SAMPLING_DRAW_INLINE constexpr auto probability_of(Survivors const& distribution, int id) -> double {
 	for (int index = 0; index < distribution.count; ++index) {
 		if (distribution.id[index] == id) {
 			return distribution.weight[index] / distribution.total;
@@ -145,7 +158,7 @@ struct Survivors {
  * otherwise. So token i owns the uniforms in [c_{i-1} / total, c_i / total): a survivor too light to move the running
  * sum owns none, and the last one's interval ends at 1 because u * total < total for every u <= 1 - 2^-53.
  */
-[[nodiscard]] constexpr auto pick(Survivors const& distribution, double u) -> int {
+[[nodiscard]] HADAL_SAMPLING_DRAW_INLINE constexpr auto pick(Survivors const& distribution, double u) -> int {
 	double const target = u * distribution.total;
 	int index = 0;
 	double cumulative = distribution.weight[0];
@@ -156,20 +169,27 @@ struct Survivors {
 	return index;
 }
 
-/**
- * The rejection residual norm(max(0, p - q)) over p's survivors, in p's rank order: a token outside q's survivors
- * (q is zero outside the draft vocabulary) keeps all of p, and tokens outside p's survivors have p = 0, so they
- * cannot appear.
- */
-[[nodiscard]] constexpr auto residual(Survivors const& target, Survivors const& draft) -> Survivors {
-	Survivors rest{};
+/** Draws a token id directly from `distribution` using uniform `u` in [0, 1). */
+[[nodiscard]] HADAL_SAMPLING_DRAW_INLINE constexpr auto draw_from_survivors(Survivors const& distribution, double u) -> int {
+	return distribution.id[pick(distribution, u)];
+}
+
+/** In-place rejection residual `norm(max(0, p - q))` in caller-owned storage (0 `.local` spill on device). */
+HADAL_SAMPLING_DRAW_INLINE constexpr void write_residual(Survivors const& target, Survivors const& draft, Survivors& rest) {
 	rest.count = target.count;
+	rest.total = 0.0;
 	for (int index = 0; index < target.count; ++index) {
 		double const excess = target.weight[index] / target.total - probability_of(draft, target.id[index]);
 		rest.id[index] = target.id[index];
 		rest.weight[index] = excess > 0.0 ? excess : 0.0;
 		rest.total += rest.weight[index];
 	}
+}
+
+/** Value-returning rejection residual `norm(max(0, p - q))`, delegating to `write_residual`. */
+[[nodiscard]] HADAL_SAMPLING_DRAW_INLINE constexpr auto residual(Survivors const& target, Survivors const& draft) -> Survivors {
+	Survivors rest{};
+	write_residual(target, draft, rest);
 	return rest;
 }
 
@@ -206,7 +226,8 @@ struct Judgement {
 	return Judgement{.verdict = Verdict::Reject, .token = rest.id[pick(rest, u_residual)]};
 }
 
-[[nodiscard]] constexpr auto key(Rule const& rule, unsigned int position, unsigned int step, Purpose purpose) -> Key {
+[[nodiscard]] HADAL_SAMPLING_DRAW_INLINE constexpr auto key(Rule const& rule, unsigned int position, unsigned int step, Purpose purpose)
+    -> Key {
 	return Key{.seed = rule.seed, .request = rule.request, .position = position, .step = step, .purpose = purpose};
 }
 
@@ -243,5 +264,7 @@ struct Settled {
 	Survivors const& last = targets[depth];
 	return Settled{.accepted = depth, .token = last.id[pick(last, uniform(key(rule, position + row, row, Purpose::Sample)))]};
 }
+
+#undef HADAL_SAMPLING_DRAW_INLINE
 
 }

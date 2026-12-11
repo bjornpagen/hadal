@@ -1,19 +1,23 @@
 # SPDX-License-Identifier: AGPL-3.0-only
+add_library(engine_prims_test_support)
+target_sources(engine_prims_test_support PUBLIC FILE_SET CXX_MODULES FILES support.cc)
+target_link_libraries(engine_prims_test_support PUBLIC engine_language_profile engine_prims engine_testing)
+
 engine_test(prims.budget SOURCES budget.test.cc LINK engine_prims)
-engine_test(prims.tile SOURCES tile.test.cc LINK engine_prims)
-engine_test(prims.numeric SOURCES numeric.test.cc LINK engine_prims)
-engine_test(prims.fragment SOURCES fragment.test.cc LINK engine_prims)
+engine_test(prims.tile SOURCES tile.test.cc LINK engine_prims engine_prims_test_support)
+engine_test(prims.numeric SOURCES numeric.test.cc LINK engine_prims engine_prims_test_support)
+engine_test(prims.fragment SOURCES fragment.test.cc LINK engine_prims engine_prims_test_support)
 engine_test(prims.stage_ring SOURCES stage_ring.test.cc LINK engine_prims)
-engine_test(prims.nvfp4 SOURCES nvfp4.test.cc LINK engine_prims)
-engine_test(prims.fp8_e4m3 SOURCES fp8_e4m3.test.cc LINK engine_prims)
-engine_test(prims.int8_tile SOURCES int8_tile.test.cc LINK engine_prims)
+engine_test(prims.nvfp4 SOURCES nvfp4.test.cc LINK engine_prims engine_prims_test_support)
+engine_test(prims.fp8_e4m3 SOURCES fp8_e4m3.test.cc LINK engine_prims engine_prims_test_support)
+engine_test(prims.int8_tile SOURCES int8_tile.test.cc LINK engine_prims engine_prims_test_support)
 engine_test(prims.sfu SOURCES sfu.test.cc LINK engine_prims)
 engine_test(prims.rope SOURCES rope.test.cc LINK engine_prims)
 
 # The transcendentals are proven over all 2^32 inputs: one executable, 16 striped ctest shards per function so every
 # shard gets the same exponent mix and runs in parallel.
 add_executable(engine_test_prims.transcendental transcendental.test.cc)
-target_link_libraries(engine_test_prims.transcendental PRIVATE engine_testing engine_language_profile engine_prims)
+target_link_libraries(engine_test_prims.transcendental PRIVATE engine_testing engine_language_profile engine_core engine_prims)
 foreach(function IN ITEMS exp log rsqrt sigmoid silu softplus)
 	foreach(shard RANGE 15)
 		add_test(NAME prims.transcendental.${function}.${shard} COMMAND engine_test_prims.transcendental ${function} ${shard})

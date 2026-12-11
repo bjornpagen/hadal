@@ -7,7 +7,6 @@ import engine_test_chat.fixtures;
 
 namespace {
 
-/** The lowercase hex SHA-256 of a checkpoint file, or nothing when it does not map. */
 [[nodiscard]] auto file_sha256(std::filesystem::path const& path) -> std::optional<std::string> {
 	auto const mapping = engine::file::Mapping::open(path);
 	if (!mapping) {
@@ -28,9 +27,9 @@ auto main(int argc, char** argv) -> int {
 		std::println("FAIL: usage: <checkpoint directory>");
 		return 1;
 	}
-	auto const directory = std::filesystem::path{arguments[0]};
-	auto const chat_template = file_sha256(directory / "chat_template.jinja");
-	auto const tokenizer_config = file_sha256(directory / "tokenizer_config.json");
+	auto const compat = std::filesystem::path{arguments[0]} / "tokenizer-compat";
+	auto const chat_template = file_sha256(compat / "chat_template.jinja");
+	auto const tokenizer_config = file_sha256(compat / "tokenizer_config.json");
 	auto const render = engine_test_chat::render_fixture();
 	auto const parse = engine_test_chat::parse_fixture();
 	auto const numbers = engine_test_chat::number_fixture();
@@ -39,17 +38,14 @@ auto main(int argc, char** argv) -> int {
 		return 1;
 	}
 	auto suite = t::Suite{"chat.checkpoint"};
-	suite.add("render_fixtures_match_checkpoint", [&](t::Context& ctx) {
-		ctx.expect_eq(render->template_sha256, *chat_template);
-		ctx.expect_eq(render->tokenizer_config_sha256, *tokenizer_config);
-	});
-	suite.add("parse_fixtures_match_checkpoint", [&](t::Context& ctx) {
-		ctx.expect_eq(parse->template_sha256, *chat_template);
-		ctx.expect_eq(parse->tokenizer_config_sha256, *tokenizer_config);
-	});
-	suite.add("number_fixtures_match_checkpoint", [&](t::Context& ctx) {
-		ctx.expect_eq(numbers->template_sha256, *chat_template);
-		ctx.expect_eq(numbers->tokenizer_config_sha256, *tokenizer_config);
-	});
+	auto const add = [&](std::string_view name, auto const& fixture) {
+		suite.add(name, [&](t::Context& ctx) {
+			ctx.expect_eq(fixture.template_sha256, *chat_template);
+			ctx.expect_eq(fixture.tokenizer_config_sha256, *tokenizer_config);
+		});
+	};
+	add("render_fixtures_match_checkpoint", *render);
+	add("parse_fixtures_match_checkpoint", *parse);
+	add("number_fixtures_match_checkpoint", *numbers);
 	return suite.run(argc, argv);
 }

@@ -4,6 +4,7 @@ target_sources(engine_engine PUBLIC FILE_SET CXX_MODULES FILES
 	engine.cc
 	error.cc
 	image.cc
+	weights.cc
 	backend.cc
 	runtime.cc
 	service.cc
@@ -36,5 +37,6 @@ target_link_libraries(engine_engine PUBLIC
 	engine_sched
 	engine_sha256
 	engine_spec
+	engine_thread_pool
 	engine_tokenizer
 )

@@ -13,83 +13,39 @@ namespace engine::bake {
 export inline constexpr std::uint32_t qwen4_layers = core::narrow<std::uint32_t>(model::layers);
 export inline constexpr std::uint32_t qwen4_hidden = core::narrow<std::uint32_t>(model::hidden);
 export inline constexpr std::uint32_t qwen4_vocab = core::narrow<std::uint32_t>(model::vocab);
-export inline constexpr std::uint32_t qwen4_vocab_per_card = core::narrow<std::uint32_t>(model::vocab_per_card);
-export inline constexpr std::uint32_t qwen4_hc_count = core::narrow<std::uint32_t>(model::hc_count);
-export inline constexpr std::uint32_t qwen4_hc_hidden = core::narrow<std::uint32_t>(model::hc_hidden);
-export inline constexpr std::uint32_t qwen4_hc_lowrank = core::narrow<std::uint32_t>(model::hc_lowrank);
 export inline constexpr std::uint32_t qwen4_ple_layer = core::narrow<std::uint32_t>(model::ple_layer_idx);
 export inline constexpr std::uint32_t qwen4_ple_rows = core::narrow<std::uint32_t>(model::ple_total_rows);
+export inline constexpr std::uint32_t qwen4_ple_shards = core::narrow<std::uint32_t>(model::ple_shard_count);
 export inline constexpr std::uint32_t qwen4_ple_head_dim = core::narrow<std::uint32_t>(model::ple_head_dim);
-export inline constexpr std::uint32_t qwen4_gdn_k_heads = core::narrow<std::uint32_t>(model::gdn_k_heads);
-export inline constexpr std::uint32_t qwen4_gdn_v_heads = core::narrow<std::uint32_t>(model::gdn_v_heads);
-export inline constexpr std::uint32_t qwen4_gdn_head_dim = core::narrow<std::uint32_t>(model::gdn_head_dim);
-export inline constexpr std::uint32_t qwen4_gdn_qkv = core::narrow<std::uint32_t>(model::gdn_conv_channels);
-export inline constexpr std::uint32_t qwen4_gdn_conv_k = core::narrow<std::uint32_t>(model::gdn_conv_k);
-export inline constexpr std::uint32_t qwen4_ple_conv_k = core::narrow<std::uint32_t>(model::ple_conv_k);
-export inline constexpr std::uint32_t qwen4_qsa_q_heads = core::narrow<std::uint32_t>(model::qsa_q_heads);
-export inline constexpr std::uint32_t qwen4_qsa_kv_heads = core::narrow<std::uint32_t>(model::qsa_kv_heads);
-export inline constexpr std::uint32_t qwen4_qsa_head_dim = core::narrow<std::uint32_t>(model::qsa_head_dim);
-export inline constexpr std::uint32_t qwen4_idx_heads = core::narrow<std::uint32_t>(model::idx_q_heads + model::idx_kv_heads);
-export inline constexpr std::uint32_t qwen4_idx_head_dim = core::narrow<std::uint32_t>(model::idx_head_dim);
 export inline constexpr std::uint32_t qwen4_num_experts = core::narrow<std::uint32_t>(model::num_experts);
 export inline constexpr std::uint32_t qwen4_moe_inter = core::narrow<std::uint32_t>(model::moe_inter);
-export inline constexpr std::uint32_t qwen4_shared_inter = core::narrow<std::uint32_t>(model::shared_inter);
-export inline constexpr std::uint32_t qwen4_df2_layers = core::narrow<std::uint32_t>(model::df2_layers);
-export inline constexpr std::uint32_t qwen4_df2_kv_dim = core::narrow<std::uint32_t>(model::df2_kv_heads * model::df2_head_dim);
-export inline constexpr std::uint32_t qwen4_df2_inter = core::narrow<std::uint32_t>(model::df2_inter);
 export inline constexpr std::uint32_t qwen4_df2_sel_rank = core::narrow<std::uint32_t>(model::df2_sel_rank);
 
-static_assert(qwen4_gdn_qkv == 8192);
-static_assert(qwen4_vocab_per_card == 124'160);
 static_assert(model::cards == 2, "TP2 shard planner splits across exactly two cards");
 
-/** Which speculative drafter weights a checkpoint bake includes alongside the 40-layer Qwen4 trunk. */
-export enum class DraftInclusion : std::uint8_t {
-	CoreOnly,
-	WithMtp,
-	WithMtpAndDflash2,
-};
-
-/** How a checkpoint tensor distributes across the two tensor-parallel RTX 3090 cards and host RAM. */
-export enum class Placement : std::uint8_t {
-	HostPinned,
-	Replicated,
-	SplitRows,
-	SplitCols,
-	SplitGdnQkv,
-	Excluded,
-};
-
-/** Decoder token-mixer kind for each Qwen4 layer (`layer % 4 == 3` is QSA, otherwise GDN). */
-export enum class LayerKind : std::uint8_t {
-	Gdn,
-	Qsa,
-};
+export enum class DraftInclusion : std::uint8_t { CoreOnly, WithMtp, WithMtpAndDflash2 };
+export enum class Placement : std::uint8_t { HostPinned, ValidateMetadata, Replicated, SplitRows, SplitCols, SplitGdnQkv, Excluded };
+export using model::LayerKind;
 
 export [[nodiscard]] constexpr auto layer_kind(std::uint32_t layer_index) -> LayerKind {
-	return model::is_qsa_layer(core::narrow<int>(layer_index)) ? LayerKind::Qsa : LayerKind::Gdn;
+	return model::layer_kind(core::narrow<int>(layer_index));
 }
 
-/** One half-open slice `[begin, begin + length)` along a tensor's split axis. */
 export struct AxisSlice {
 	std::uint32_t begin;
 	std::uint32_t length;
-
 	[[nodiscard]] constexpr auto operator==(AxisSlice const&) const -> bool = default;
 };
 
-/** Expected specification of one checkpoint tensor for a given tier and dense format. */
 export struct TensorSpec {
 	std::string name;
 	safetensors::Dtype expected_dtype;
 	std::vector<std::size_t> expected_shape;
 	Placement placement;
 	TensorKind target_kind;
-
 	[[nodiscard]] auto operator==(TensorSpec const&) const -> bool = default;
 };
 
-/** One card's slice of a checkpoint tensor in the TP2 shard plan. */
 export struct CardSlice {
 	std::string name;
 	Placement placement;
@@ -99,435 +55,400 @@ export struct CardSlice {
 	std::array<AxisSlice, 3> slices;
 	std::uint32_t card_rows;
 	std::uint32_t card_cols;
-
 	[[nodiscard]] auto operator==(CardSlice const&) const -> bool = default;
 };
 
-/** Complete, validated TP2 shard plan for both GPUs plus host-pinned tables and excluded ViT tensors. */
+export struct ExpectedBakedEntry {
+	std::uint64_t name_hash;
+	TensorKind kind;
+	[[nodiscard]] constexpr auto operator==(ExpectedBakedEntry const&) const -> bool = default;
+};
+
 export struct ShardPlan {
 	WeightTier tier;
 	DenseFormat dense_format;
+	PleFormat ple_format;
 	std::vector<CardSlice> card_zero;
 	std::vector<CardSlice> card_one;
 	std::vector<std::string> host_tensors;
+	std::vector<std::string> metadata_tensors;
 	std::vector<std::string> excluded_tensors;
-
 	[[nodiscard]] auto operator==(ShardPlan const&) const -> bool = default;
 };
 
-[[nodiscard]] constexpr auto dense_target_kind(DenseFormat dense_format) -> TensorKind {
-	switch (dense_format) {
-	case DenseFormat::Int8PerChan:
-		return TensorKind::Int8PerChan;
-	case DenseFormat::Bf16:
-		return TensorKind::Bf16Mma;
+enum class KindRule : std::uint8_t { Dense, Bf16Mma, Bf16Raw, Fp32Raw };
+enum class ExpertLayout : std::uint8_t { SplitPerExpert, FusedBf16Mtp };
+
+struct TensorTemplate {
+	std::string_view suffix;
+	safetensors::Dtype dtype;
+	std::uint8_t rank;
+	std::array<std::size_t, 3> shape;
+	Placement placement;
+	KindRule kind;
+};
+
+struct ExpertProjSpec { std::string_view name; std::size_t rows; std::size_t cols; Placement placement; };
+
+using safetensors::Dtype;
+[[nodiscard]] consteval auto s1(std::string_view n, std::size_t d0, Placement p, KindRule k) -> TensorTemplate {
+	return {.suffix = n, .dtype = Dtype::Bf16, .rank = 1, .shape = {d0}, .placement = p, .kind = k};
+}
+[[nodiscard]] consteval auto s2(std::string_view n, std::size_t d0, std::size_t d1, Placement p, KindRule k) -> TensorTemplate {
+	return {.suffix = n, .dtype = Dtype::Bf16, .rank = 2, .shape = {d0, d1}, .placement = p, .kind = k};
+}
+[[nodiscard]] consteval auto s3(std::string_view n, std::size_t d0, std::size_t d1, std::size_t d2, Placement p, KindRule k) -> TensorTemplate {
+	return {.suffix = n, .dtype = Dtype::Bf16, .rank = 3, .shape = {d0, d1, d2}, .placement = p, .kind = k};
+}
+[[nodiscard]] consteval auto i64(std::string_view n, std::size_t d0) -> TensorTemplate {
+	return {.suffix = n, .dtype = Dtype::I64, .rank = 1, .shape = {d0}, .placement = Placement::ValidateMetadata, .kind = KindRule::Fp32Raw};
+}
+
+inline constexpr std::size_t idx_total_rows = (model::idx_q_heads + model::idx_kv_heads) * model::idx_head_dim;
+inline constexpr std::size_t df2_kv_dim = model::df2_kv_heads * model::df2_head_dim;
+
+// First 3 entries form an HC mixer; all 4 form a per-layer HC block.
+inline constexpr auto hc_block_templates = std::array<TensorTemplate, 4>{{
+    s1("hc_norm.weight", model::hc_hidden, Placement::Replicated, KindRule::Bf16Raw),
+    s2("input_mix_weight_down.weight", model::hc_lowrank, model::hc_hidden, Placement::Replicated, KindRule::Dense),
+    s2("input_mix_weight_up.weight", model::hc_hidden, model::hc_lowrank, Placement::Replicated, KindRule::Dense),
+    s2("block_inject_weight.weight", model::hc_count, model::hc_hidden, Placement::Replicated, KindRule::Bf16Raw),
+}};
+inline constexpr std::size_t hc_mixer_count = 3;
+
+inline constexpr auto qsa_templates = std::array<TensorTemplate, 9>{{
+    s2("self_attn.q_proj.weight", model::qsa_q_heads * 2 * model::qsa_head_dim, model::hidden, Placement::SplitRows, KindRule::Dense),
+    s2("self_attn.k_proj.weight", model::qsa_kv_heads * model::qsa_head_dim, model::hidden, Placement::SplitRows, KindRule::Dense),
+    s2("self_attn.v_proj.weight", model::qsa_kv_heads * model::qsa_head_dim, model::hidden, Placement::SplitRows, KindRule::Dense),
+    s1("self_attn.q_norm.weight", model::qsa_head_dim, Placement::Replicated, KindRule::Bf16Raw),
+    s1("self_attn.k_norm.weight", model::qsa_head_dim, Placement::Replicated, KindRule::Bf16Raw),
+    s2("self_attn.o_proj.weight", model::hidden, model::qsa_q_heads * model::qsa_head_dim, Placement::SplitCols, KindRule::Dense),
+    s2("self_attn.indexer.index_qk_proj.weight", idx_total_rows, model::hidden, Placement::Replicated, KindRule::Bf16Mma),
+    s1("self_attn.indexer.q_layernorm.weight", model::idx_head_dim, Placement::Replicated, KindRule::Bf16Raw),
+    s1("self_attn.indexer.k_layernorm.weight", model::idx_head_dim, Placement::Replicated, KindRule::Bf16Raw),
+}};
+
+inline constexpr auto gdn_templates = std::array<TensorTemplate, 9>{{
+    s2("linear_attn.in_proj_qkv.weight", model::gdn_conv_channels, model::hidden, Placement::SplitGdnQkv, KindRule::Dense),
+    s2("linear_attn.in_proj_z.weight", model::gdn_v_dim, model::hidden, Placement::SplitRows, KindRule::Dense),
+    s2("linear_attn.in_proj_a.weight", model::gdn_v_heads, model::hidden, Placement::SplitRows, KindRule::Bf16Mma),
+    s2("linear_attn.in_proj_b.weight", model::gdn_v_heads, model::hidden, Placement::SplitRows, KindRule::Bf16Mma),
+    s3("linear_attn.conv1d.weight", model::gdn_conv_channels, 1, model::gdn_conv_k, Placement::SplitGdnQkv, KindRule::Bf16Raw),
+    // Real Qwen4 checkpoints store GDN A_log and dt_bias in BF16 [32]; widened to FP32 at bake time for exact decay math.
+    s1("linear_attn.A_log", model::gdn_v_heads, Placement::SplitRows, KindRule::Fp32Raw),
+    s1("linear_attn.dt_bias", model::gdn_v_heads, Placement::SplitRows, KindRule::Fp32Raw),
+    s1("linear_attn.norm.weight", model::gdn_head_dim, Placement::Replicated, KindRule::Bf16Raw),
+    s2("linear_attn.out_proj.weight", model::hidden, model::gdn_v_dim, Placement::SplitCols, KindRule::Dense),
+}};
+
+inline constexpr auto moe_shared_templates = std::array<TensorTemplate, 5>{{
+    s2("mlp.gate.weight", model::num_experts, model::hidden, Placement::Replicated, KindRule::Bf16Mma),
+    s2("mlp.shared_expert_gate.weight", 1, model::hidden, Placement::Replicated, KindRule::Bf16Raw),
+    s2("mlp.shared_expert.gate_proj.weight", model::shared_inter, model::hidden, Placement::SplitRows, KindRule::Dense),
+    s2("mlp.shared_expert.up_proj.weight", model::shared_inter, model::hidden, Placement::SplitRows, KindRule::Dense),
+    s2("mlp.shared_expert.down_proj.weight", model::hidden, model::shared_inter, Placement::SplitCols, KindRule::Dense),
+}};
+
+inline constexpr auto ple_templates = std::array<TensorTemplate, 9>{{
+    s2("key_proj.weight", model::hc_hidden, model::hidden, Placement::Replicated, KindRule::Bf16Mma),
+    s2("value_proj.weight", model::hidden, model::hidden, Placement::Replicated, KindRule::Bf16Mma),
+    s1("norm_key.weight", model::hc_hidden, Placement::Replicated, KindRule::Bf16Raw),
+    s1("norm_query.weight", model::hc_hidden, Placement::Replicated, KindRule::Bf16Raw),
+    s1("norm_conv.weight", model::hc_hidden, Placement::Replicated, KindRule::Bf16Raw),
+    s3("conv1d.weight", model::hc_hidden, 1, model::ple_conv_k, Placement::Replicated, KindRule::Bf16Raw),
+    i64("ple_embedding.layer_multipliers", model::ple_ngram_size),
+    i64("ple_embedding.ngram_heads_offsets", model::ple_num_heads),
+    i64("ple_embedding.ngram_heads_vocab_sizes", model::ple_num_heads),
+}};
+
+inline constexpr auto mtp_top_templates = std::array<TensorTemplate, 4>{{
+    s1("mtp.pre_fc_norm_embedding.weight", model::hidden, Placement::Replicated, KindRule::Bf16Raw),
+    s1("mtp.pre_fc_norm_hidden.weight", model::hc_hidden, Placement::Replicated, KindRule::Bf16Raw),
+    s2("mtp.fc_embedding.weight", model::hidden, model::hidden, Placement::Replicated, KindRule::Dense),
+    s2("mtp.fc_hidden.weight", model::hidden, model::hidden, Placement::Replicated, KindRule::Dense),
+}};
+
+inline constexpr auto df2_top_templates = std::array<TensorTemplate, 6>{{
+    s2("fc.weight", model::hidden, model::df2_layers * model::hidden, Placement::Replicated, KindRule::Bf16Mma),
+    s1("hidden_norm.weight", model::hidden, Placement::Replicated, KindRule::Bf16Raw),
+    s1("norm.weight", model::hidden, Placement::Replicated, KindRule::Bf16Raw),
+    s2("candidate_selector.hidden_projection.weight", model::df2_sel_rank, model::hidden, Placement::Replicated, KindRule::Bf16Mma),
+    s2(host_df2_pred_codebook_name, model::vocab, model::df2_sel_rank, Placement::HostPinned, KindRule::Bf16Raw),
+    s2("candidate_selector.successor_codebook", model::vocab, model::df2_sel_rank, Placement::SplitRows, KindRule::Bf16Raw),
+}};
+
+inline constexpr auto df2_layer_templates = std::array<TensorTemplate, 15>{{
+    s1("input_layernorm.weight", model::hidden, Placement::Replicated, KindRule::Bf16Raw),
+    s1("post_attention_layernorm.weight", model::hidden, Placement::Replicated, KindRule::Bf16Raw),
+    s2("self_attn.q_proj.weight", model::hidden, model::hidden, Placement::Replicated, KindRule::Bf16Mma),
+    s2("self_attn.k_proj.weight", df2_kv_dim, model::hidden, Placement::Replicated, KindRule::Bf16Mma),
+    s2("self_attn.v_proj.weight", df2_kv_dim, model::hidden, Placement::Replicated, KindRule::Bf16Mma),
+    s2("self_attn.o_proj.weight", model::hidden, model::hidden, Placement::Replicated, KindRule::Bf16Mma),
+    s1("self_attn.q_norm.weight", model::df2_head_dim, Placement::Replicated, KindRule::Bf16Raw),
+    s1("self_attn.k_norm.weight", model::df2_head_dim, Placement::Replicated, KindRule::Bf16Raw),
+    s2("mlp.gate_proj.weight", model::df2_inter, model::hidden, Placement::Replicated, KindRule::Bf16Mma),
+    s2("mlp.up_proj.weight", model::df2_inter, model::hidden, Placement::Replicated, KindRule::Bf16Mma),
+    s2("mlp.down_proj.weight", model::hidden, model::df2_inter, Placement::Replicated, KindRule::Bf16Mma),
+    s3("attention_conv.base_kernel", 2, model::df2_conv_k, model::hidden, Placement::Replicated, KindRule::Bf16Raw),
+    s2("attention_conv.kernel_projection.weight", model::df2_conv_proj_rows, model::hidden, Placement::Replicated, KindRule::Bf16Mma),
+    s3("mlp_conv.base_kernel", 2, model::df2_conv_k, model::hidden, Placement::Replicated, KindRule::Bf16Raw),
+    s2("mlp_conv.kernel_projection.weight", model::df2_conv_proj_rows, model::hidden, Placement::Replicated, KindRule::Bf16Mma),
+}};
+
+inline constexpr auto expert_projs = std::array<ExpertProjSpec, 3>{{
+    {.name = "gate_proj", .rows = model::moe_inter, .cols = model::hidden, .placement = Placement::SplitRows},
+    {.name = "up_proj", .rows = model::moe_inter, .cols = model::hidden, .placement = Placement::SplitRows},
+    {.name = "down_proj", .rows = model::hidden, .cols = model::moe_inter, .placement = Placement::SplitCols},
+}};
+
+[[nodiscard]] constexpr auto resolve_kind(KindRule rule, DenseFormat dense) -> TensorKind {
+	switch (rule) {
+	case KindRule::Dense: return dense == DenseFormat::Int8PerChan ? TensorKind::Int8PerChan : TensorKind::Bf16Mma;
+	case KindRule::Bf16Mma: return TensorKind::Bf16Mma;
+	case KindRule::Bf16Raw: return TensorKind::Bf16Raw;
+	case KindRule::Fp32Raw: return TensorKind::Fp32Raw;
 	}
 	std::unreachable();
 }
 
-[[nodiscard]] constexpr auto expert_target_kind(WeightTier tier) -> TensorKind {
-	switch (tier) {
-	case WeightTier::TierA_NvFp4:
-		return TensorKind::NvFp4G16;
-	case WeightTier::TierB_OfficialFp8:
-		return TensorKind::Fp8E4m3Block128;
+auto push_spec(std::vector<TensorSpec>& out, std::string name, Dtype dtype, std::initializer_list<std::size_t> shape,
+               Placement placement, TensorKind kind) -> void {
+	out.push_back({.name = std::move(name), .expected_dtype = dtype, .expected_shape = {shape}, .placement = placement, .target_kind = kind});
+}
+
+auto append_templates(std::vector<TensorSpec>& out, std::string_view prefix, std::span<TensorTemplate const> specs, DenseFormat dense) -> void {
+	for (auto const& s : specs) {
+		auto name = std::string{};
+		name.reserve(prefix.size() + s.suffix.size());
+		name.append(prefix).append(s.suffix);
+		auto const dims = std::span{s.shape}.first(s.rank);
+		out.push_back({.name = std::move(name), .expected_dtype = s.dtype, .expected_shape = {dims.begin(), dims.end()},
+		               .placement = s.placement, .target_kind = resolve_kind(s.kind, dense)});
 	}
-	std::unreachable();
 }
 
-auto push_spec(std::vector<TensorSpec>& out, std::string name, safetensors::Dtype dtype, std::initializer_list<std::size_t> shape,
-               Placement placement, TensorKind target_kind) -> void {
-	out.push_back(TensorSpec{
-	    .name = std::move(name),
-	    .expected_dtype = dtype,
-	    .expected_shape = std::vector<std::size_t>(shape),
-	    .placement = placement,
-	    .target_kind = target_kind,
-	});
-}
-
-auto append_qsa_tensors(std::vector<TensorSpec>& out, std::string_view prefix, TensorKind dense_kind) -> void {
-	using safetensors::Dtype;
-	auto constexpr q_proj_rows = std::size_t{qwen4_qsa_q_heads} * 2 * qwen4_qsa_head_dim;
-	auto constexpr kv_proj_rows = std::size_t{qwen4_qsa_kv_heads} * qwen4_qsa_head_dim;
-	auto constexpr o_proj_cols = std::size_t{qwen4_qsa_q_heads} * qwen4_qsa_head_dim;
-	auto constexpr idx_rows = std::size_t{qwen4_idx_heads} * qwen4_idx_head_dim;
-	push_spec(out, std::format("{}self_attn.q_proj.weight", prefix), Dtype::Bf16, {q_proj_rows, qwen4_hidden}, Placement::SplitRows,
-	          dense_kind);
-	push_spec(out, std::format("{}self_attn.k_proj.weight", prefix), Dtype::Bf16, {kv_proj_rows, qwen4_hidden}, Placement::SplitRows,
-	          dense_kind);
-	push_spec(out, std::format("{}self_attn.v_proj.weight", prefix), Dtype::Bf16, {kv_proj_rows, qwen4_hidden}, Placement::SplitRows,
-	          dense_kind);
-	push_spec(out, std::format("{}self_attn.q_norm.weight", prefix), Dtype::Bf16, {qwen4_qsa_head_dim}, Placement::Replicated,
-	          TensorKind::Bf16Raw);
-	push_spec(out, std::format("{}self_attn.k_norm.weight", prefix), Dtype::Bf16, {qwen4_qsa_head_dim}, Placement::Replicated,
-	          TensorKind::Bf16Raw);
-	push_spec(out, std::format("{}self_attn.o_proj.weight", prefix), Dtype::Bf16, {qwen4_hidden, o_proj_cols}, Placement::SplitCols,
-	          dense_kind);
-	push_spec(out, std::format("{}self_attn.indexer.qk_proj.weight", prefix), Dtype::Bf16, {idx_rows, qwen4_hidden}, Placement::Replicated,
-	          TensorKind::Bf16Mma);
-	push_spec(out, std::format("{}self_attn.indexer.q_norm.weight", prefix), Dtype::Bf16, {qwen4_idx_head_dim}, Placement::Replicated,
-	          TensorKind::Bf16Raw);
-	push_spec(out, std::format("{}self_attn.indexer.k_norm.weight", prefix), Dtype::Bf16, {qwen4_idx_head_dim}, Placement::Replicated,
-	          TensorKind::Bf16Raw);
-}
-
-auto append_gdn_tensors(std::vector<TensorSpec>& out, std::string_view prefix, TensorKind dense_kind) -> void {
-	using safetensors::Dtype;
-	auto constexpr v_features = std::size_t{qwen4_gdn_v_heads} * qwen4_gdn_head_dim;
-	push_spec(out, std::format("{}linear_attn.in_proj_qkv.weight", prefix), Dtype::Bf16, {qwen4_gdn_qkv, qwen4_hidden},
-	          Placement::SplitGdnQkv, dense_kind);
-	push_spec(out, std::format("{}linear_attn.in_proj_z.weight", prefix), Dtype::Bf16, {v_features, qwen4_hidden}, Placement::SplitRows,
-	          dense_kind);
-	push_spec(out, std::format("{}linear_attn.in_proj_a.weight", prefix), Dtype::Bf16, {qwen4_gdn_v_heads, qwen4_hidden},
-	          Placement::SplitRows, TensorKind::Bf16Mma);
-	push_spec(out, std::format("{}linear_attn.in_proj_b.weight", prefix), Dtype::Bf16, {qwen4_gdn_v_heads, qwen4_hidden},
-	          Placement::SplitRows, TensorKind::Bf16Mma);
-	push_spec(out, std::format("{}linear_attn.conv1d.weight", prefix), Dtype::Bf16, {qwen4_gdn_qkv, 1, qwen4_gdn_conv_k},
-	          Placement::SplitGdnQkv, TensorKind::Bf16Raw);
-	push_spec(out, std::format("{}linear_attn.A_log", prefix), Dtype::F32, {qwen4_gdn_v_heads}, Placement::SplitRows, TensorKind::Fp32Raw);
-	push_spec(out, std::format("{}linear_attn.dt_bias", prefix), Dtype::F32, {qwen4_gdn_v_heads}, Placement::SplitRows,
-	          TensorKind::Fp32Raw);
-	push_spec(out, std::format("{}linear_attn.norm.weight", prefix), Dtype::Bf16, {qwen4_gdn_head_dim}, Placement::Replicated,
-	          TensorKind::Bf16Raw);
-	push_spec(out, std::format("{}linear_attn.out_proj.weight", prefix), Dtype::Bf16, {qwen4_hidden, v_features}, Placement::SplitCols,
-	          dense_kind);
-}
-
-auto append_hc_tensors(std::vector<TensorSpec>& out, std::string_view prefix, TensorKind dense_kind) -> void {
-	using safetensors::Dtype;
-	push_spec(out, std::format("{}norm.weight", prefix), Dtype::Bf16, {qwen4_hc_count, qwen4_hidden}, Placement::Replicated,
-	          TensorKind::Bf16Raw);
-	push_spec(out, std::format("{}down_proj.weight", prefix), Dtype::Bf16, {qwen4_hc_lowrank, qwen4_hc_hidden}, Placement::Replicated,
-	          dense_kind);
-	push_spec(out, std::format("{}up_proj.weight", prefix), Dtype::Bf16, {qwen4_hc_hidden, qwen4_hc_lowrank}, Placement::Replicated,
-	          dense_kind);
-	push_spec(out, std::format("{}inj_proj.weight", prefix), Dtype::Bf16, {qwen4_hc_count, qwen4_hc_hidden}, Placement::Replicated,
-	          TensorKind::Bf16Raw);
-}
-
-auto append_moe_tensors(std::vector<TensorSpec>& out, std::string_view prefix, WeightTier tier, TensorKind dense_kind) -> void {
-	using safetensors::Dtype;
-	push_spec(out, std::format("{}mlp.gate.weight", prefix), Dtype::Bf16, {qwen4_num_experts, qwen4_hidden}, Placement::Replicated,
-	          TensorKind::Bf16Mma);
-	push_spec(out, std::format("{}mlp.shared_expert_gate.weight", prefix), Dtype::Bf16, {1, qwen4_hidden}, Placement::Replicated,
-	          TensorKind::Bf16Raw);
-	push_spec(out, std::format("{}mlp.shared_expert.gate_proj.weight", prefix), Dtype::Bf16, {qwen4_shared_inter, qwen4_hidden},
-	          Placement::SplitRows, dense_kind);
-	push_spec(out, std::format("{}mlp.shared_expert.up_proj.weight", prefix), Dtype::Bf16, {qwen4_shared_inter, qwen4_hidden},
-	          Placement::SplitRows, dense_kind);
-	push_spec(out, std::format("{}mlp.shared_expert.down_proj.weight", prefix), Dtype::Bf16, {qwen4_hidden, qwen4_shared_inter},
-	          Placement::SplitCols, dense_kind);
-
-	auto const exp_kind = expert_target_kind(tier);
-	auto const append_expert_proj = [&](std::uint32_t expert, std::string_view proj, std::size_t rows, std::size_t cols,
-	                                    Placement placement) {
-		auto const base = std::format("{}mlp.experts.{}.{}", prefix, expert, proj);
-		if (tier == WeightTier::TierA_NvFp4) {
-			push_spec(out, std::format("{}.weight", base), Dtype::U8, {rows, cols / 2}, placement, exp_kind);
-			push_spec(out, std::format("{}.weight_scale", base), Dtype::F8E4M3, {rows, cols / model::nvfp4_scale_group}, placement,
-			          exp_kind);
-			push_spec(out, std::format("{}.weight_scale_2", base), Dtype::F32, {}, Placement::Replicated, TensorKind::Fp32Raw);
-		} else {
-			push_spec(out, std::format("{}.weight", base), Dtype::F8E4M3, {rows, cols}, placement, exp_kind);
-			push_spec(out, std::format("{}.weight_scale_inv", base), Dtype::F32,
-			          {model::divide_up(rows, model::fp8_scale_block), model::divide_up(cols, model::fp8_scale_block)}, placement,
-			          TensorKind::Fp32Raw);
+auto append_routed_experts(std::vector<TensorSpec>& out, std::string_view prefix, WeightTier tier, ExpertLayout layout) -> void {
+	auto const exp_kind = tier == WeightTier::TierA_NvFp4 ? TensorKind::NvFp4G16 : TensorKind::Fp8E4m3Block128;
+	if (layout == ExpertLayout::FusedBf16Mtp) {
+		// Qwen4-35B-A3B-NVFP4 keeps MTP experts in fused 3D BF16; the baker slices and quantizes them to NVFP4 g16.
+		push_spec(out, std::format("{}mlp.experts.gate_up_proj", prefix), Dtype::Bf16,
+		          {model::num_experts, std::size_t{2} * model::moe_inter, model::hidden}, Placement::Replicated, exp_kind);
+		push_spec(out, std::format("{}mlp.experts.down_proj", prefix), Dtype::Bf16, {model::num_experts, model::hidden, model::moe_inter},
+		          Placement::Replicated, exp_kind);
+		return;
+	}
+	for (auto expert = std::uint32_t{0}; expert < model::num_experts; ++expert) {
+		for (auto const& p : expert_projs) {
+			auto const base = std::format("{}mlp.experts.{}.{}", prefix, expert, p.name);
+			if (tier == WeightTier::TierA_NvFp4) {
+				push_spec(out, std::format("{}.weight", base), Dtype::U8, {p.rows, p.cols / 2}, p.placement, exp_kind);
+				push_spec(out, std::format("{}.weight_scale", base), Dtype::F8E4M3, {p.rows, p.cols / model::nvfp4_scale_group}, p.placement, exp_kind);
+				push_spec(out, std::format("{}.weight_scale_2", base), Dtype::F32, {}, Placement::Replicated, TensorKind::Fp32Raw);
+			} else {
+				push_spec(out, std::format("{}.weight", base), Dtype::F8E4M3, {p.rows, p.cols}, p.placement, exp_kind);
+				push_spec(out, std::format("{}.weight_scale_inv", base), Dtype::F32,
+				          {model::divide_up(p.rows, model::fp8_scale_block), model::divide_up(p.cols, model::fp8_scale_block)}, p.placement,
+				          TensorKind::Fp32Raw);
+			}
 		}
-	};
-	for (auto expert = std::uint32_t{0}; expert < qwen4_num_experts; ++expert) {
-		append_expert_proj(expert, "gate_proj", qwen4_moe_inter, qwen4_hidden, Placement::SplitRows);
-		append_expert_proj(expert, "up_proj", qwen4_moe_inter, qwen4_hidden, Placement::SplitRows);
-		append_expert_proj(expert, "down_proj", qwen4_hidden, qwen4_moe_inter, Placement::SplitCols);
 	}
 }
 
-/**
- * Exact compile-time tensor count of the Qwen4-35B-A3B checkpoint inventory for `tier` and `drafts`.
- * @limitKind derived
- * @owner src/bake/shard_plan.cc
- * @unit tensors
- * @scope exact capacity reserved by `expected_inventory`
- * @derivation Sum of global (5) + PLE (7) + `model::layers` * (2 HC * 4 + mixer * 9 + MoE) + optional MTP + optional DFlash2
- * @from device/model.h engine::model::{layers, qsa_layers, gdn_layers, num_experts, mtp_layers, df2_layers}
- */
-export [[nodiscard]] constexpr auto expected_tensor_count(WeightTier tier, DraftInclusion drafts) -> std::size_t {
-	constexpr auto global_tensors = std::size_t{5};
-	constexpr auto ple_tensors = std::size_t{7};
-	constexpr auto hc_tensors = std::size_t{4};
-	constexpr auto qsa_tensors = std::size_t{9};
-	constexpr auto gdn_tensors = std::size_t{9};
-	constexpr auto shared_moe_tensors = std::size_t{5};
-	constexpr auto expert_projections = std::size_t{3};
-	auto const tensors_per_expert_proj = tier == WeightTier::TierA_NvFp4 ? std::size_t{3} : std::size_t{2};
-	auto const moe_tensors = shared_moe_tensors + (model::num_experts * expert_projections * tensors_per_expert_proj);
-
-	auto total = global_tensors + ple_tensors + (model::layers * 2 * hc_tensors) + (model::qsa_layers * qsa_tensors) +
-	             (model::gdn_layers * gdn_tensors) + (model::layers * moe_tensors);
-	if (drafts == DraftInclusion::WithMtp || drafts == DraftInclusion::WithMtpAndDflash2) {
-		constexpr auto mtp_head_tensors = std::size_t{4};
-		total += model::mtp_layers * (mtp_head_tensors + qsa_tensors + moe_tensors);
+/** Exact compile-time tensor count derived directly from the declarative template tables and `engine.model`. */
+export [[nodiscard]] constexpr auto expected_tensor_count(WeightTier tier, PleFormat ple_format, DraftInclusion drafts) -> std::size_t {
+	auto const ple = ple_templates.size() + model::ple_shard_count + (ple_format == PleFormat::Fp8E4m3 ? std::size_t{1} : std::size_t{0});
+	auto const trunk_moe =
+	    moe_shared_templates.size() + (model::num_experts * expert_projs.size() * (tier == WeightTier::TierA_NvFp4 ? std::size_t{3} : std::size_t{2}));
+	auto total = std::size_t{2} + hc_mixer_count + ple + (model::layers * ((2 * hc_block_templates.size()) + trunk_moe)) +
+	             (model::qsa_layers * qsa_templates.size()) + (model::gdn_layers * gdn_templates.size());
+	if (drafts != DraftInclusion::CoreOnly) {
+		auto const mtp_moe = tier == WeightTier::TierA_NvFp4 ? (moe_shared_templates.size() + std::size_t{2}) : trunk_moe;
+		total += model::mtp_layers * (mtp_top_templates.size() + hc_mixer_count + (2 * hc_block_templates.size()) + qsa_templates.size() + mtp_moe);
 	}
-	if (drafts == DraftInclusion::WithMtpAndDflash2) {
-		constexpr auto df2_top_tensors = std::size_t{6};
-		constexpr auto df2_layer_tensors = std::size_t{11};
-		total += df2_top_tensors + (model::df2_layers * df2_layer_tensors);
-	}
+	if (drafts == DraftInclusion::WithMtpAndDflash2) { total += df2_top_templates.size() + (model::df2_layers * df2_layer_templates.size()); }
 	return total;
 }
 
-static_assert(expected_tensor_count(WeightTier::TierA_NvFp4, DraftInclusion::WithMtpAndDflash2) == 95'435);
-static_assert(expected_tensor_count(WeightTier::TierB_OfficialFp8, DraftInclusion::CoreOnly) == 62'332);
+static_assert(expected_tensor_count(WeightTier::TierA_NvFp4, PleFormat::Fp8E4m3, DraftInclusion::WithMtp) == 93'214);
+static_assert(expected_tensor_count(WeightTier::TierA_NvFp4, PleFormat::Fp8E4m3, DraftInclusion::WithMtpAndDflash2) == 93'295);
+static_assert(expected_tensor_count(WeightTier::TierB_OfficialFp8, PleFormat::Fp8E4m3, DraftInclusion::WithMtp) == 64'028);
+static_assert(expected_tensor_count(WeightTier::TierB_OfficialFp8, PleFormat::Fp8E4m3, DraftInclusion::WithMtpAndDflash2) == 64'109);
+static_assert(expected_tensor_count(WeightTier::TierB_OfficialFp8, PleFormat::Fp8E4m3, DraftInclusion::CoreOnly) == 62'463);
 
-/** Builds the complete Qwen4-35B-A3B checkpoint tensor inventory for the chosen precision tier and drafter set. */
-export [[nodiscard]] auto expected_inventory(WeightTier tier, DenseFormat dense_format, DraftInclusion drafts) -> std::vector<TensorSpec> {
-	using safetensors::Dtype;
-	auto const dense_kind = dense_target_kind(dense_format);
-	auto const expected_count = expected_tensor_count(tier, drafts);
+/** Builds the exact Hugging Face Qwen4-35B-A3B checkpoint tensor inventory for the chosen precision tier and drafter set. */
+export [[nodiscard]] auto expected_inventory(WeightTier tier, DenseFormat dense_format, PleFormat ple_format, DraftInclusion drafts)
+    -> std::vector<TensorSpec> {
+	auto const expected_count = expected_tensor_count(tier, ple_format, drafts);
+	auto const hc_mixer = std::span<TensorTemplate const>{hc_block_templates}.first(hc_mixer_count);
 	auto out = std::vector<TensorSpec>{};
 	out.reserve(expected_count);
-
-	push_spec(out, "model.embed_tokens.weight", Dtype::Bf16, {qwen4_vocab, qwen4_hidden}, Placement::HostPinned, TensorKind::Bf16Raw);
-	push_spec(out, "model.final_hc.norm.weight", Dtype::Bf16, {qwen4_hc_count, qwen4_hidden}, Placement::Replicated, TensorKind::Bf16Raw);
-	push_spec(out, "model.final_hc.down_proj.weight", Dtype::Bf16, {qwen4_hc_lowrank, qwen4_hc_hidden}, Placement::Replicated, dense_kind);
-	push_spec(out, "model.final_hc.up_proj.weight", Dtype::Bf16, {qwen4_hc_hidden, qwen4_hc_lowrank}, Placement::Replicated, dense_kind);
-	push_spec(out, "lm_head.weight", Dtype::Bf16, {qwen4_vocab, qwen4_hidden}, Placement::SplitRows, TensorKind::LmHeadPlaneHi4);
-
-	// Layer-2 PLE / N-gram Engram weights (layer_idx == model::ple_layer_idx).
-	auto const ple_table_dtype = (tier == WeightTier::TierB_OfficialFp8) ? Dtype::F8E4M3 : Dtype::Bf16;
-	auto const ple_prefix = std::format("model.layers.{}.ple.", qwen4_ple_layer);
-	push_spec(out, std::format("{}embed.weight", ple_prefix), ple_table_dtype, {qwen4_ple_rows, qwen4_ple_head_dim}, Placement::HostPinned,
-	          TensorKind::Bf16Raw);
-	push_spec(out, std::format("{}key_proj.weight", ple_prefix), Dtype::Bf16, {qwen4_hc_hidden, qwen4_hidden}, Placement::Replicated,
-	          TensorKind::Bf16Mma);
-	push_spec(out, std::format("{}val_proj.weight", ple_prefix), Dtype::Bf16, {qwen4_hidden, qwen4_hidden}, Placement::Replicated,
-	          TensorKind::Bf16Mma);
-	push_spec(out, std::format("{}key_norm.weight", ple_prefix), Dtype::Bf16, {qwen4_hidden}, Placement::Replicated, TensorKind::Bf16Raw);
-	push_spec(out, std::format("{}query_norm.weight", ple_prefix), Dtype::Bf16, {qwen4_hidden}, Placement::Replicated, TensorKind::Bf16Raw);
-	push_spec(out, std::format("{}conv_norm.weight", ple_prefix), Dtype::Bf16, {qwen4_hidden}, Placement::Replicated, TensorKind::Bf16Raw);
-	push_spec(out, std::format("{}conv1d.weight", ple_prefix), Dtype::Bf16, {qwen4_hc_hidden, 1, qwen4_ple_conv_k}, Placement::Replicated,
-	          TensorKind::Bf16Raw);
-
-	for (auto layer = std::uint32_t{0}; layer < qwen4_layers; ++layer) {
-		auto const prefix = std::format("model.layers.{}.", layer);
-		append_hc_tensors(out, std::format("{}attn_hc.", prefix), dense_kind);
-		append_hc_tensors(out, std::format("{}moe_hc.", prefix), dense_kind);
-		if (layer_kind(layer) == LayerKind::Qsa) {
-			append_qsa_tensors(out, prefix, dense_kind);
-		} else {
-			append_gdn_tensors(out, prefix, dense_kind);
-		}
-		append_moe_tensors(out, prefix, tier, dense_kind);
+	push_spec(out, std::string{host_embed_tokens_name}, Dtype::Bf16, {model::vocab, model::hidden}, Placement::HostPinned, TensorKind::Bf16Raw);
+	append_templates(out, "model.language_model.hyper_connection_mixer.", hc_mixer, dense_format);
+	push_spec(out, "lm_head.weight", Dtype::Bf16, {model::vocab, model::hidden}, Placement::SplitRows, TensorKind::LmHeadPlaneHi4);
+	auto const ple_prefix = std::format("model.language_model.layers.{}.ple.", model::ple_layer_idx);
+	append_templates(out, ple_prefix, ple_templates, dense_format);
+	auto const ple_dtype = ple_format == PleFormat::Fp8E4m3 ? Dtype::F8E4M3 : Dtype::Bf16;
+	auto const ple_kind = ple_format == PleFormat::Fp8E4m3 ? TensorKind::Fp8Raw : TensorKind::Bf16Raw;
+	for (auto shard = std::uint32_t{0}; shard < model::ple_shard_count; ++shard) {
+		push_spec(out, std::format("{}ple_embedding.ngram_embedding.shard_{}.weight", ple_prefix, shard), ple_dtype,
+		          {model::ple_shard_rows, model::ple_head_dim}, Placement::HostPinned, ple_kind);
 	}
-
-	if (drafts == DraftInclusion::WithMtp || drafts == DraftInclusion::WithMtpAndDflash2) {
-		push_spec(out, "mtp.fc.weight", Dtype::Bf16, {qwen4_hidden, std::size_t{2} * qwen4_hidden}, Placement::SplitCols, dense_kind);
-		push_spec(out, "mtp.pre_fc_norm_embedding.weight", Dtype::Bf16, {qwen4_hidden}, Placement::Replicated, TensorKind::Bf16Raw);
-		push_spec(out, "mtp.pre_fc_norm_hidden.weight", Dtype::Bf16, {qwen4_hidden}, Placement::Replicated, TensorKind::Bf16Raw);
-		push_spec(out, "mtp.norm.weight", Dtype::Bf16, {qwen4_hidden}, Placement::Replicated, TensorKind::Bf16Raw);
-		append_qsa_tensors(out, "mtp.layers.0.", dense_kind);
-		append_moe_tensors(out, "mtp.layers.0.", tier, dense_kind);
+	if (ple_format == PleFormat::Fp8E4m3) {
+		push_spec(out, std::string{host_ple_scale_name}, tier == WeightTier::TierA_NvFp4 ? Dtype::F32 : Dtype::Bf16, {1},
+		          Placement::HostPinned, TensorKind::Fp32Raw);
 	}
-
+	auto const append_block = [&](std::string_view prefix, LayerKind kind, ExpertLayout layout) {
+		append_templates(out, std::format("{}attn_hyper_connection.", prefix), hc_block_templates, dense_format);
+		append_templates(out, std::format("{}mlp_hyper_connection.", prefix), hc_block_templates, dense_format);
+		append_templates(out, prefix, kind == LayerKind::Qsa ? std::span<TensorTemplate const>{qsa_templates} : gdn_templates, dense_format);
+		append_templates(out, prefix, moe_shared_templates, dense_format);
+		append_routed_experts(out, prefix, tier, layout);
+	};
+	for (auto layer = std::uint32_t{0}; layer < model::layers; ++layer) {
+		append_block(std::format("model.language_model.layers.{}.", layer), layer_kind(layer), ExpertLayout::SplitPerExpert);
+	}
+	if (drafts != DraftInclusion::CoreOnly) {
+		append_templates(out, "", mtp_top_templates, dense_format);
+		append_templates(out, "mtp.hyper_connection_mixer.", hc_mixer, dense_format);
+		append_block("mtp.layers.0.", LayerKind::Qsa, tier == WeightTier::TierA_NvFp4 ? ExpertLayout::FusedBf16Mtp : ExpertLayout::SplitPerExpert);
+	}
 	if (drafts == DraftInclusion::WithMtpAndDflash2) {
-		// DFlash2 5-layer body stays BF16 unconditionally (quantizing it degrades code acceptance).
-		auto constexpr df2_fc_cols = std::size_t{qwen4_df2_layers} * qwen4_hidden;
-		push_spec(out, "dflash.fc.weight", Dtype::Bf16, {qwen4_hidden, df2_fc_cols}, Placement::Replicated, TensorKind::Bf16Mma);
-		push_spec(out, "dflash.norm.weight", Dtype::Bf16, {qwen4_hidden}, Placement::Replicated, TensorKind::Bf16Raw);
-		push_spec(out, "dflash.lm_head.weight", Dtype::Bf16, {qwen4_vocab, qwen4_hidden}, Placement::SplitRows, TensorKind::LmHeadPlaneHi4);
-		push_spec(out, "dflash.selector.hidden_proj.weight", Dtype::Bf16, {qwen4_df2_sel_rank, qwen4_hidden}, Placement::Replicated,
-		          TensorKind::Bf16Mma);
-		push_spec(out, "dflash.selector.pred_embed.weight", Dtype::Bf16, {qwen4_vocab, qwen4_df2_sel_rank}, Placement::Replicated,
-		          TensorKind::Bf16Raw);
-		push_spec(out, "dflash.selector.succ_embed.weight", Dtype::Bf16, {qwen4_vocab, qwen4_df2_sel_rank}, Placement::Replicated,
-		          TensorKind::Bf16Raw);
-		for (auto layer = std::uint32_t{0}; layer < qwen4_df2_layers; ++layer) {
-			auto const prefix = std::format("dflash.layers.{}.", layer);
-			push_spec(out, std::format("{}input_layernorm.weight", prefix), Dtype::Bf16, {qwen4_hidden}, Placement::Replicated,
-			          TensorKind::Bf16Raw);
-			push_spec(out, std::format("{}post_attention_layernorm.weight", prefix), Dtype::Bf16, {qwen4_hidden}, Placement::Replicated,
-			          TensorKind::Bf16Raw);
-			push_spec(out, std::format("{}self_attn.q_proj.weight", prefix), Dtype::Bf16, {qwen4_hidden, qwen4_hidden},
-			          Placement::Replicated, TensorKind::Bf16Mma);
-			push_spec(out, std::format("{}self_attn.k_proj.weight", prefix), Dtype::Bf16, {qwen4_df2_kv_dim, qwen4_hidden},
-			          Placement::Replicated, TensorKind::Bf16Mma);
-			push_spec(out, std::format("{}self_attn.v_proj.weight", prefix), Dtype::Bf16, {qwen4_df2_kv_dim, qwen4_hidden},
-			          Placement::Replicated, TensorKind::Bf16Mma);
-			push_spec(out, std::format("{}self_attn.o_proj.weight", prefix), Dtype::Bf16, {qwen4_hidden, qwen4_hidden},
-			          Placement::Replicated, TensorKind::Bf16Mma);
-			push_spec(out, std::format("{}self_attn.delta_proj.weight", prefix), Dtype::Bf16, {qwen4_hidden, qwen4_hidden},
-			          Placement::Replicated, TensorKind::Bf16Mma);
-			push_spec(out, std::format("{}mlp.gate_proj.weight", prefix), Dtype::Bf16, {qwen4_df2_inter, qwen4_hidden},
-			          Placement::Replicated, TensorKind::Bf16Mma);
-			push_spec(out, std::format("{}mlp.up_proj.weight", prefix), Dtype::Bf16, {qwen4_df2_inter, qwen4_hidden}, Placement::Replicated,
-			          TensorKind::Bf16Mma);
-			push_spec(out, std::format("{}mlp.down_proj.weight", prefix), Dtype::Bf16, {qwen4_hidden, qwen4_df2_inter},
-			          Placement::Replicated, TensorKind::Bf16Mma);
-			push_spec(out, std::format("{}mlp.delta_proj.weight", prefix), Dtype::Bf16, {qwen4_hidden, qwen4_hidden}, Placement::Replicated,
-			          TensorKind::Bf16Mma);
+		append_templates(out, "", df2_top_templates, dense_format);
+		for (auto layer = std::uint32_t{0}; layer < model::df2_layers; ++layer) {
+			append_templates(out, std::format("layers.{}.", layer), df2_layer_templates, dense_format);
 		}
 	}
 	core::invariant(out.size() == expected_count);
 	return out;
 }
 
-[[nodiscard]] auto is_excluded_visual(std::string_view name) -> bool {
-	return name.starts_with("model.visual.") || name.starts_with("visual.");
+export [[nodiscard]] auto is_routed_expert_source(std::string_view name) -> bool { return name.find(".mlp.experts.") != std::string_view::npos; }
+
+/** Exact canonical directory entries written into one GPU card's `"QW4I"` file (`card0` or `card1`). */
+export [[nodiscard]] auto expected_baked_card_entries(WeightTier tier, DenseFormat dense_format, DraftInclusion drafts)
+    -> std::vector<ExpectedBakedEntry> {
+	auto const inventory = expected_inventory(tier, dense_format, PleFormat::Fp8E4m3, drafts);
+	auto out = std::vector<ExpectedBakedEntry>{};
+	out.reserve(2048);
+	auto const emit = [&](std::string_view name, TensorKind kind) { out.push_back({.name_hash = hash_tensor_name(name), .kind = kind}); };
+	for (auto const& s : inventory) {
+		if (s.placement == Placement::HostPinned || s.placement == Placement::ValidateMetadata || s.placement == Placement::Excluded ||
+		    is_routed_expert_source(s.name)) { continue; }
+		if (s.target_kind == TensorKind::Int8PerChan) {
+			emit(s.name, TensorKind::Int8PerChan);
+			emit(std::format("{}.row_scales", s.name), TensorKind::Fp32Raw);
+		} else if (s.target_kind == TensorKind::LmHeadPlaneHi4) {
+			for (auto const& [ext, kind] : std::array<std::pair<std::string_view, TensorKind>, 4>{{
+			         {".hi4", TensorKind::LmHeadPlaneHi4}, {".mid4", TensorKind::LmHeadPlaneMid4},
+			         {".lo8", TensorKind::LmHeadPlaneLo8}, {".meta", TensorKind::LmHeadMeta},
+			     }}) { emit(std::format("{}{}", s.name, ext), kind); }
+		} else { emit(s.name, s.target_kind); }
+	}
+	auto const emit_experts = [&](std::string_view prefix) {
+		for (auto const& p : expert_projs) {
+			auto const base = std::format("{}mlp.experts.{}", prefix, p.name);
+			if (tier == WeightTier::TierA_NvFp4) {
+				emit(std::format("{}.weight", base), TensorKind::NvFp4G16);
+				emit(std::format("{}.weight_scale", base), TensorKind::NvFp4G16);
+				emit(std::format("{}.weight_scale_2", base), TensorKind::Fp32Raw);
+			} else {
+				emit(std::format("{}.weight", base), TensorKind::Fp8E4m3Block128);
+				emit(std::format("{}.weight_scale_inv", base), TensorKind::Fp32Raw);
+			}
+		}
+	};
+	for (auto layer = std::uint32_t{0}; layer < model::layers; ++layer) { emit_experts(std::format("model.language_model.layers.{}.", layer)); }
+	if (drafts != DraftInclusion::CoreOnly) { emit_experts("mtp.layers.0."); }
+	return out;
+}
+
+/** Exact canonical directory entries written into the host-pinned `<stem>.host.qw4i` file. */
+export [[nodiscard]] auto expected_baked_host_entries(PleFormat ple_format, DraftInclusion drafts) -> std::vector<ExpectedBakedEntry> {
+	auto out = std::vector<ExpectedBakedEntry>{
+	    {.name_hash = hash_tensor_name(host_embed_tokens_name), .kind = TensorKind::Bf16Raw},
+	    {.name_hash = hash_tensor_name(host_ple_table_name), .kind = ple_format == PleFormat::Fp8E4m3 ? TensorKind::Fp8Raw : TensorKind::Bf16Raw},
+	    {.name_hash = hash_tensor_name(host_ple_scale_name), .kind = TensorKind::Fp32Raw},
+	};
+	if (drafts == DraftInclusion::WithMtpAndDflash2) { out.push_back({.name_hash = hash_tensor_name(host_df2_pred_codebook_name), .kind = TensorKind::Bf16Raw}); }
+	return out;
+}
+
+[[nodiscard]] auto is_excluded(safetensors::Tensor const& t, WeightTier tier, DraftInclusion drafts) -> bool {
+	return t.name.starts_with("model.visual.") || t.name.starts_with("visual.") ||
+	       (drafts == DraftInclusion::CoreOnly && t.name.starts_with("mtp.")) ||
+	       (tier == WeightTier::TierA_NvFp4 && t.name.starts_with("model.language_model.layers.") && is_routed_expert_source(t.name) &&
+	        t.name.ends_with(".input_scale") && t.dtype == Dtype::F32 && t.shape.empty());
 }
 
 [[nodiscard]] auto slice_for_card(TensorSpec const& spec, Card card) -> core::Result<CardSlice, BakeError> {
-	auto const rank = spec.expected_shape.size();
-	auto const rows = rank >= 1 ? core::narrow<std::uint32_t>(spec.expected_shape.at(0)) : std::uint32_t{1};
-	auto const cols = rank >= 2 ? core::narrow<std::uint32_t>(spec.expected_shape.at(1)) : std::uint32_t{1};
-	auto const card_idx = card == Card::Zero ? std::uint32_t{0} : std::uint32_t{1};
-	auto constexpr tp_cards = core::narrow<std::uint32_t>(model::cards);
-
+	core::invariant(card == Card::Zero || card == Card::One);
+	auto const rows = !spec.expected_shape.empty() ? core::narrow<std::uint32_t>(spec.expected_shape.at(0)) : std::uint32_t{1};
+	auto const cols = spec.expected_shape.size() >= 2 ? core::narrow<std::uint32_t>(spec.expected_shape.at(1)) : std::uint32_t{1};
+	auto const ci = card == Card::Zero ? std::uint32_t{0} : std::uint32_t{1};
+	auto constexpr tp = core::narrow<std::uint32_t>(model::cards);
+	auto const single = [&](std::uint8_t axis, std::uint32_t begin, std::uint32_t len, std::uint32_t cr, std::uint32_t cc) {
+		return CardSlice{.name = spec.name, .placement = spec.placement, .target_kind = spec.target_kind, .split_axis = axis, .slice_count = 1,
+		                 .slices = {AxisSlice{.begin = begin, .length = len}, {}, {}}, .card_rows = cr, .card_cols = cc};
+	};
 	switch (spec.placement) {
-	case Placement::Replicated:
-		return CardSlice{
-		    .name = spec.name,
-		    .placement = spec.placement,
-		    .target_kind = spec.target_kind,
-		    .split_axis = 0,
-		    .slice_count = 1,
-		    .slices = {AxisSlice{.begin = 0, .length = rows}, AxisSlice{}, AxisSlice{}},
-		    .card_rows = rows,
-		    .card_cols = cols,
-		};
-	case Placement::SplitRows: {
-		if (rows % tp_cards != 0) {
-			return refuse(Failure::InvalidShape);
-		}
-		auto const half = rows / tp_cards;
-		return CardSlice{
-		    .name = spec.name,
-		    .placement = spec.placement,
-		    .target_kind = spec.target_kind,
-		    .split_axis = 0,
-		    .slice_count = 1,
-		    .slices = {AxisSlice{.begin = card_idx * half, .length = half}, AxisSlice{}, AxisSlice{}},
-		    .card_rows = half,
-		    .card_cols = cols,
-		};
-	}
-	case Placement::SplitCols: {
-		if (cols % tp_cards != 0) {
-			return refuse(Failure::InvalidShape);
-		}
-		auto const half = cols / tp_cards;
-		return CardSlice{
-		    .name = spec.name,
-		    .placement = spec.placement,
-		    .target_kind = spec.target_kind,
-		    .split_axis = 1,
-		    .slice_count = 1,
-		    .slices = {AxisSlice{.begin = card_idx * half, .length = half}, AxisSlice{}, AxisSlice{}},
-		    .card_rows = rows,
-		    .card_cols = half,
-		};
-	}
+	case Placement::Replicated: return single(0, 0, rows, rows, cols);
+	case Placement::SplitRows:
+		return rows % tp == 0 ? core::Result<CardSlice, BakeError>{single(0, ci * (rows / tp), rows / tp, rows / tp, cols)} : refuse(Failure::InvalidShape);
+	case Placement::SplitCols:
+		return cols % tp == 0 ? core::Result<CardSlice, BakeError>{single(1, ci * (cols / tp), cols / tp, rows, cols / tp)} : refuse(Failure::InvalidShape);
 	case Placement::SplitGdnQkv: {
 		// Q (2048) | K (2048) | V (4096): each card receives its TP2 slice of Q, K, and V.
-		auto constexpr q_len = qwen4_gdn_k_heads * qwen4_gdn_head_dim;
-		auto constexpr k_len = qwen4_gdn_k_heads * qwen4_gdn_head_dim;
-		auto constexpr v_len = qwen4_gdn_v_heads * qwen4_gdn_head_dim;
-		auto const s0 = AxisSlice{.begin = card_idx * (q_len / tp_cards), .length = q_len / tp_cards};
-		auto const s1 = AxisSlice{.begin = q_len + (card_idx * (k_len / tp_cards)), .length = k_len / tp_cards};
-		auto const s2 = AxisSlice{.begin = q_len + k_len + (card_idx * (v_len / tp_cards)), .length = v_len / tp_cards};
-		return CardSlice{
-		    .name = spec.name,
-		    .placement = spec.placement,
-		    .target_kind = spec.target_kind,
-		    .split_axis = 0,
-		    .slice_count = 3,
-		    .slices = {s0, s1, s2},
-		    .card_rows = rows / tp_cards,
-		    .card_cols = cols,
-		};
+		auto constexpr kd = core::narrow<std::uint32_t>(model::gdn_k_dim);
+		auto constexpr vd = core::narrow<std::uint32_t>(model::gdn_v_dim);
+		return CardSlice{.name = spec.name, .placement = spec.placement, .target_kind = spec.target_kind, .split_axis = 0, .slice_count = 3,
+		                 .slices = {AxisSlice{.begin = ci * (kd / tp), .length = kd / tp},
+		                            AxisSlice{.begin = kd + (ci * (kd / tp)), .length = kd / tp},
+		                            AxisSlice{.begin = (2U * kd) + (ci * (vd / tp)), .length = vd / tp}},
+		                 .card_rows = rows / tp, .card_cols = cols};
 	}
-	case Placement::HostPinned:
-	case Placement::Excluded:
-		return refuse(Failure::CorruptHeader);
+	case Placement::HostPinned: case Placement::ValidateMetadata: case Placement::Excluded: return refuse(Failure::CorruptHeader);
 	}
 	std::unreachable();
 }
 
-/**
- * Validates every tensor from a Qwen4 safetensors checkpoint against the exact Qwen4-35B-A3B inventory and computes
- * balanced TP2 Card 0 / Card 1 slices, host-pinned tables, and excluded ViT tensors. Fails closed on missing,
- * duplicate, unknown, wrong-dtype, or wrong-shape tensors.
- */
+/** Validates checkpoint tensors against the Qwen4-35B-A3B inventory and computes balanced TP2 Card 0 / Card 1 slices. */
 export [[nodiscard]] auto plan_shards(std::span<safetensors::Tensor const> available, WeightTier tier, DenseFormat dense_format,
-                                      DraftInclusion drafts) -> core::Result<ShardPlan, BakeError> {
-	auto const inventory = expected_inventory(tier, dense_format, drafts);
-	auto index_by_name = std::unordered_map<std::string_view, std::size_t>{};
-	index_by_name.reserve(inventory.size());
-	for (auto index = std::size_t{0}; index < inventory.size(); ++index) {
-		index_by_name.emplace(inventory.at(index).name, index);
-	}
-
+                                      PleFormat ple_format, DraftInclusion drafts) -> core::Result<ShardPlan, BakeError> {
+	auto const inventory = expected_inventory(tier, dense_format, ple_format, drafts);
+	auto by_name = std::unordered_map<std::string_view, std::size_t>{};
+	by_name.reserve(inventory.size());
+	for (auto i = std::size_t{0}; i < inventory.size(); ++i) { by_name.emplace(inventory.at(i).name, i); }
 	auto present = std::vector<bool>(inventory.size(), false);
 	auto excluded = std::vector<std::string>{};
 	auto seen_excluded = std::unordered_set<std::string_view>{};
-
-	for (auto const& tensor : available) {
-		if (is_excluded_visual(tensor.name)) {
-			if (!seen_excluded.insert(tensor.name).second) {
-				return refuse(Failure::DuplicateTensor);
-			}
-			excluded.push_back(tensor.name);
+	for (auto const& t : available) {
+		if (is_excluded(t, tier, drafts)) {
+			if (!seen_excluded.insert(t.name).second) { return refuse(Failure::DuplicateTensor); }
+			excluded.push_back(t.name);
 			continue;
 		}
-		auto const found = index_by_name.find(tensor.name);
-		if (found == index_by_name.end()) {
-			return refuse(Failure::UnknownTensor);
-		}
-		auto const spec_index = found->second;
-		if (present.at(spec_index)) {
-			return refuse(Failure::DuplicateTensor);
-		}
-		auto const& spec = inventory.at(spec_index);
-		if (tensor.dtype != spec.expected_dtype) {
-			return refuse(Failure::DtypeMismatch);
-		}
-		if (tensor.shape != spec.expected_shape) {
-			return refuse(Failure::ShapeMismatch);
-		}
-		present.at(spec_index) = true;
+		auto const it = by_name.find(t.name);
+		if (it == by_name.end()) { return refuse(Failure::UnknownTensor); }
+		if (present.at(it->second)) { return refuse(Failure::DuplicateTensor); }
+		auto const& spec = inventory.at(it->second);
+		if (t.dtype != spec.expected_dtype) { return refuse(Failure::DtypeMismatch); }
+		if (t.shape != spec.expected_shape) { return refuse(Failure::ShapeMismatch); }
+		present.at(it->second) = true;
 	}
-
-	for (auto const hit : present) {
-		if (!hit) {
-			return refuse(Failure::MissingTensor);
-		}
-	}
-
-	auto plan = ShardPlan{
-	    .tier = tier,
-	    .dense_format = dense_format,
-	    .card_zero = {},
-	    .card_one = {},
-	    .host_tensors = {},
-	    .excluded_tensors = std::move(excluded),
-	};
+	if (std::ranges::contains(present, false)) { return refuse(Failure::MissingTensor); }
+	auto plan = ShardPlan{.tier = tier, .dense_format = dense_format, .ple_format = ple_format, .card_zero = {}, .card_one = {},
+	                      .host_tensors = {}, .metadata_tensors = {}, .excluded_tensors = std::move(excluded)};
 	plan.card_zero.reserve(inventory.size());
 	plan.card_one.reserve(inventory.size());
-
 	for (auto const& spec : inventory) {
-		if (spec.placement == Placement::HostPinned) {
-			plan.host_tensors.push_back(spec.name);
-			continue;
-		}
-		auto slice0 = slice_for_card(spec, Card::Zero);
-		auto slice1 = slice_for_card(spec, Card::One);
-		if (!slice0) {
-			return std::unexpected(slice0.error());
-		}
-		if (!slice1) {
-			return std::unexpected(slice1.error());
-		}
-		plan.card_zero.push_back(std::move(*slice0));
-		plan.card_one.push_back(std::move(*slice1));
+		if (spec.placement == Placement::HostPinned) { plan.host_tensors.push_back(spec.name); continue; }
+		if (spec.placement == Placement::ValidateMetadata) { plan.metadata_tensors.push_back(spec.name); continue; }
+		auto s0 = slice_for_card(spec, Card::Zero);
+		auto s1 = slice_for_card(spec, Card::One);
+		if (!s0) { return std::unexpected(s0.error()); }
+		if (!s1) { return std::unexpected(s1.error()); }
+		plan.card_zero.push_back(std::move(*s0));
+		plan.card_one.push_back(std::move(*s1));
 	}
 	return plan;
 }

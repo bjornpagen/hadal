@@ -3,167 +3,97 @@ export module engine.openai:assembly;
 
 import std;
 import engine.core;
+import engine.grammar;
 import engine.json;
 import engine.sched;
+import engine.sha256;
 import :boundary;
 
-/**
- * A response as the engine's outputs build it, the same for a whole response and a streamed one: its output items in
- * order, the one still growing, and the steps a stream announces them by. A reply's reasoning, its answer and each
- * call are items; a run of one kind of text is one item, and text of another kind, or a call, closes it.
- */
+/** Incrementally builds a Responses object and the stream steps that announce each item and delta. */
 namespace engine::openai {
 
-/** `response.output_item.added` for the item at `index`. */
-export struct Added {
-	std::uint32_t index;
-};
+export struct Added { std::uint32_t index; };
+export struct PartOpened { std::uint32_t index; };
+export struct Delta { std::uint32_t index; std::string text; };
+export struct TextClosed { std::uint32_t index; };
+export struct PartClosed { std::uint32_t index; };
+export struct Done { std::uint32_t index; };
 
-/** `response.content_part.added` for the text item at `index`. */
-export struct PartOpened {
-	std::uint32_t index;
-};
-
-/** More text of the item at `index`: its text, its arguments or its input. */
-export struct Delta {
-	std::uint32_t index;
-	std::string text;
-};
-
-/** The `.done` event of the item's text. */
-export struct TextClosed {
-	std::uint32_t index;
-};
-
-/** `response.content_part.done` for the text item at `index`. */
-export struct PartClosed {
-	std::uint32_t index;
-};
-
-/** `response.output_item.done` for the item at `index`. */
-export struct Done {
-	std::uint32_t index;
-};
-
-/** What a stream says, in order, as a response grows. */
 export using Step = std::variant<Added, PartOpened, Delta, TextClosed, PartClosed, Done>;
+export enum class Text : std::uint8_t { Reasoning, Answer };
 
-/** The two kinds of text a reply writes outside its calls. */
-export enum class Text : std::uint8_t {
-	Reasoning,
-	Answer,
-};
-
-/** An item's text: the one string the item grows by. */
-struct Grown {
-	template<class Item>
-	[[nodiscard]] auto operator()(Item& item) const -> auto& {
-		if constexpr (requires { item.arguments; }) {
-			return item.arguments;
-		} else if constexpr (requires { item.input; }) {
-			return item.input;
-		} else {
-			return item.text;
-		}
+/** Reconciles incremental streamed call text against the authoritative closing text, returning any trailing delta to emit. */
+[[nodiscard]] auto reconcile_call_text(std::string& current, std::string&& final_text, std::size_t& text_bytes)
+    -> std::optional<std::string> {
+	if (current.empty()) {
+		text_bytes += final_text.size();
+		current = final_text;
+		return final_text.empty() ? std::nullopt : std::optional{std::move(final_text)};
 	}
-};
-
-struct Facts {
-	[[nodiscard]] auto operator()(json::ReasoningOutput const& item) const -> std::pair<json::Stream, std::string_view> {
-		return {json::Stream::ReasoningText, item.id};
+	if (final_text.size() > current.size() && std::string_view{final_text}.starts_with(current)) {
+		auto rest = final_text.substr(current.size());
+		text_bytes += rest.size();
+		current = std::move(final_text);
+		return rest;
 	}
+	if (current != final_text) { current = std::move(final_text); }
+	return std::nullopt;
+}
 
-	[[nodiscard]] auto operator()(json::MessageOutput const& item) const -> std::pair<json::Stream, std::string_view> {
-		return {json::Stream::OutputText, item.id};
-	}
+template<class Item>
+[[nodiscard]] auto grown_text(Item& item) -> auto& {
+	if constexpr (requires { item.arguments; }) { return item.arguments; }
+	else if constexpr (requires { item.input; }) { return item.input; }
+	else { return item.text; }
+}
 
-	[[nodiscard]] auto operator()(json::FunctionCallOutput const& item) const -> std::pair<json::Stream, std::string_view> {
-		return {json::Stream::Arguments, item.id};
-	}
+auto settle_item(json::OutputItem& item, json::ItemStatus status) -> void {
+	std::visit([status](auto& held) {
+		if constexpr (requires { held.status; }) { held.status = status; }
+	}, item);
+}
 
-	[[nodiscard]] auto operator()(json::CustomCallOutput const& item) const -> std::pair<json::Stream, std::string_view> {
-		return {json::Stream::CustomInput, item.id};
-	}
-};
-
-/** How an item ends: whole, or cut off by the budget. The sdk's custom call has no status. */
-struct Settle {
-	json::ItemStatus status;
-
-	auto operator()(json::ReasoningOutput& item) const -> void {
-		item.status = status;
-	}
-
-	auto operator()(json::MessageOutput& item) const -> void {
-		item.status = status;
-	}
-
-	auto operator()(json::FunctionCallOutput& item) const -> void {
-		item.status = status;
-	}
-
-	auto operator()(json::CustomCallOutput& /*item*/) const -> void {}
-};
-
-/** One response under construction. */
+/** One Responses object under construction. */
 export class Assembly {
 public:
 	explicit Assembly(json::Response response) : response_{std::move(response)} {}
 
-	/**
-	 * One output of an accepted reply (its texts, its calls, its finish), and the steps a stream announces it by.
-	 * `sources` names new items and stamps the finish. The verdicts and the other terminal answers are the caller's.
-	 */
 	template<Sources S>
 	[[nodiscard]] auto take(Output const& output, S& sources) -> std::vector<Step> {
-		if (auto const reasoning = core::alternative<Reasoning>(output)) {
-			return text(Text::Reasoning, reasoning->text, sources);
-		}
-		if (auto const content = core::alternative<Content>(output)) {
-			return text(Text::Answer, content->text, sources);
-		}
-		if (auto const opened = core::alternative<CallBegin>(output)) {
-			return begin(*opened, sources);
-		}
-		if (auto const part = core::alternative<CallDelta>(output)) {
-			return call_delta(*part);
-		}
-		if (auto const closed = core::alternative<CallEnd>(output)) {
-			return end(*closed);
-		}
-		// After its verdict, an accepted request's reply says only its texts and calls, then its finish.
-		core::invariant(std::holds_alternative<Finished>(output));
-		return finish(std::get<Finished>(output), sources.unix_seconds());
+		return core::match(
+		    output,
+		    [&](Reasoning const& r) { return text(Text::Reasoning, r.text, sources); },
+		    [&](Content const& c) { return text(Text::Answer, c.text, sources); },
+		    [&](CallBegin const& b) { return begin(b, sources); },
+		    [&](CallDelta const& d) { return call_delta(d); },
+		    [&](CallEnd const& e) { return end(e); },
+		    [&](Finished const& f) { return finish(f, sources.unix_seconds()); },
+		    [](auto const&) -> std::vector<Step> { core::invariant(false); std::unreachable(); });
 	}
 
-	/** More text of `kind`: it extends the open item of its kind, or closes the open item and opens its own. */
 	template<Sources S>
-	[[nodiscard]] auto text(Text kind, std::string text, S& sources) -> std::vector<Step> {
+	[[nodiscard]] auto text(Text kind, std::string piece, S& sources) -> std::vector<Step> {
 		auto steps = std::vector<Step>{};
-		text_bytes_ += text.size();
+		text_bytes_ += piece.size();
 		if (!open_ || open_->kind != kind) {
 			close(steps, json::ItemStatus::Completed);
 			auto const index = next_index();
 			if (kind == Text::Reasoning) {
-				response_.output.emplace_back(
-				    json::ReasoningOutput{.id = fresh_id(sources, "rs"), .text = {}, .status = json::ItemStatus::InProgress});
+				response_.output.emplace_back(json::ReasoningOutput{.id = fresh_id(sources, "rs"), .text = {}, .status = json::ItemStatus::InProgress});
 			} else {
-				response_.output.emplace_back(
-				    json::MessageOutput{.id = fresh_id(sources, "msg"), .text = {}, .status = json::ItemStatus::InProgress});
+				response_.output.emplace_back(json::MessageOutput{.id = fresh_id(sources, "msg"), .text = {}, .status = json::ItemStatus::InProgress});
 			}
 			open_ = Open{.index = index, .kind = kind};
 			steps.emplace_back(Added{.index = index});
 			steps.emplace_back(PartOpened{.index = index});
 		}
-		std::visit(Grown{}, response_.output.back()).append(text);
-		steps.emplace_back(Delta{.index = open_->index, .text = std::move(text)});
+		std::visit([&piece](auto& held) { grown_text(held).append(piece); }, response_.output.back());
+		steps.emplace_back(Delta{.index = open_->index, .text = std::move(piece)});
 		return steps;
 	}
 
-	/** A call opens, closing the open text item: announced now, its text comes whole when it ends. */
 	template<Sources S>
 	[[nodiscard]] auto begin(CallBegin const& call, S& sources) -> std::vector<Step> {
-		// Calls open in order, one at a time.
 		core::invariant(!calling_ && call.index == calls_);
 		auto steps = std::vector<Step>{};
 		close(steps, json::ItemStatus::Completed);
@@ -171,20 +101,11 @@ public:
 		auto id = fresh_id(sources, call.callee == Callee::Function ? "fc" : "ctc");
 		auto call_id = fresh_id(sources, "call");
 		text_bytes_ += call.name.size();
-		switch (call.callee) {
-		case Callee::Function:
+		if (call.callee == Callee::Function) {
 			response_.output.emplace_back(json::FunctionCallOutput{
-			    .id = std::move(id),
-			    .call_id = std::move(call_id),
-			    .name = call.name,
-			    .arguments = {},
-			    .status = json::ItemStatus::InProgress,
-			});
-			break;
-		case Callee::Custom:
-			response_.output.emplace_back(
-			    json::CustomCallOutput{.id = std::move(id), .call_id = std::move(call_id), .name = call.name, .input = {}});
-			break;
+			    .id = std::move(id), .call_id = std::move(call_id), .name = call.name, .arguments = {}, .status = json::ItemStatus::InProgress});
+		} else {
+			response_.output.emplace_back(json::CustomCallOutput{.id = std::move(id), .call_id = std::move(call_id), .name = call.name, .input = {}});
 		}
 		calling_ = index;
 		calls_ += 1;
@@ -192,50 +113,35 @@ public:
 		return steps;
 	}
 
-	/** Incremental arguments text for the open call. */
 	[[nodiscard]] auto call_delta(CallDelta delta) -> std::vector<Step> {
 		core::invariant(calling_.has_value() && delta.index + 1 == calls_);
 		auto const index = calling_.value();
+		// `hadal-lark` calls exclusively emit a complete self-contained base64 HDT1 binary tape when closed.
+		if (hadal_lark_definition(index).has_value()) { return {}; }
 		text_bytes_ += delta.text.size();
-		auto& item = response_.output[index];
-		std::visit(Grown{}, item).append(delta.text);
+		std::visit([&delta](auto& held) { grown_text(held).append(delta.text); }, response_.output[index]);
 		return {Delta{.index = index, .text = std::move(delta.text)}};
 	}
 
-	/** The open call ends with its whole authoritative text. */
 	[[nodiscard]] auto end(CallEnd call) -> std::vector<Step> {
 		core::invariant(calling_.has_value() && call.index + 1 == calls_);
 		auto const index = calling_.value();
 		calling_.reset();
-		auto& item = response_.output[index];
-		auto& current = std::visit(Grown{}, item);
-		auto steps = std::vector<Step>{};
-		if (current.empty()) {
-			text_bytes_ += call.text.size();
-			current = call.text;
-			if (!call.text.empty()) {
-				steps.emplace_back(Delta{.index = index, .text = std::move(call.text)});
-			}
-		} else if (call.text.size() > current.size() && std::string_view{call.text}.starts_with(current)) {
-			auto rest = call.text.substr(current.size());
-			text_bytes_ += rest.size();
-			current = std::move(call.text);
-			steps.emplace_back(Delta{.index = index, .text = std::move(rest)});
-		} else if (current != call.text) {
-			current = std::move(call.text);
+		if (auto const definition = hadal_lark_definition(index)) {
+			call.text = call.closing == Closing::Closed ? encode_hadal_lark_tape(*definition, call.text).value_or(std::string{}) : std::string{};
 		}
-		std::visit(Settle{.status = call.closing == Closing::Closed ? json::ItemStatus::Completed : json::ItemStatus::Incomplete}, item);
+		auto& item = response_.output[index];
+		auto steps = std::vector<Step>{};
+		if (auto emitted = std::visit([&](auto& held) { return reconcile_call_text(grown_text(held), std::move(call.text), text_bytes_); }, item)) {
+			steps.emplace_back(Delta{.index = index, .text = *std::move(emitted)});
+		}
+		settle_item(item, call.closing == Closing::Closed ? json::ItemStatus::Completed : json::ItemStatus::Incomplete);
 		steps.emplace_back(TextClosed{.index = index});
 		steps.emplace_back(Done{.index = index});
 		return steps;
 	}
 
-	/**
-	 * The reply ends: an open item ends with it, cut off when the budget ended the reply, and the response takes its
-	 * status, usage and completion time.
-	 */
 	[[nodiscard]] auto finish(Finished const& finished, std::int64_t now) -> std::vector<Step> {
-		// The parser closes every call before the reply's end.
 		core::invariant(!calling_);
 		auto const stopped = std::holds_alternative<sched::Stopped>(finished.ending);
 		auto steps = std::vector<Step>{};
@@ -246,46 +152,52 @@ public:
 		return steps;
 	}
 
-	[[nodiscard]] auto response() const -> json::Response const& {
-		return response_;
-	}
+	[[nodiscard]] auto response() const -> json::Response const& { return response_; }
+	[[nodiscard]] auto item(std::uint32_t index) const -> json::OutputItem const& { return response_.output.at(index); }
+	[[nodiscard]] auto text_bytes() const -> std::size_t { return text_bytes_; }
 
-	[[nodiscard]] auto item(std::uint32_t index) const -> json::OutputItem const& {
-		return response_.output.at(index);
-	}
-
-	/** The stream an item's text grows by, and the item's id. */
 	[[nodiscard]] auto facts(std::uint32_t index) const -> std::pair<json::Stream, std::string_view> {
-		return std::visit(Facts{}, item(index));
+		return core::match(
+		    item(index),
+		    [](json::ReasoningOutput const& r) -> std::pair<json::Stream, std::string_view> { return {json::Stream::ReasoningText, r.id}; },
+		    [](json::MessageOutput const& m) -> std::pair<json::Stream, std::string_view> { return {json::Stream::OutputText, m.id}; },
+		    [](json::FunctionCallOutput const& f) -> std::pair<json::Stream, std::string_view> { return {json::Stream::Arguments, f.id}; },
+		    [](json::CustomCallOutput const& c) -> std::pair<json::Stream, std::string_view> { return {json::Stream::CustomInput, c.id}; });
 	}
 
-	/** The item's whole text: its text, its arguments or its input. */
 	[[nodiscard]] auto text_of(std::uint32_t index) const -> std::string_view {
-		return std::visit(Grown{}, item(index));
-	}
-
-	/** The bytes of text the response holds: every item's text, and every call's name. */
-	[[nodiscard]] auto text_bytes() const -> std::size_t {
-		return text_bytes_;
+		return std::visit([](auto const& held) -> std::string_view { return grown_text(held); }, item(index));
 	}
 
 private:
-	/** The text item still growing, and its kind. */
-	struct Open {
-		std::uint32_t index;
-		Text kind;
-	};
+	struct Open { std::uint32_t index; Text kind; };
 
-	[[nodiscard]] auto next_index() const -> std::uint32_t {
-		return core::narrow<std::uint32_t>(response_.output.size());
+	[[nodiscard]] auto next_index() const -> std::uint32_t { return core::narrow<std::uint32_t>(response_.output.size()); }
+
+	[[nodiscard]] auto hadal_lark_definition(std::uint32_t index) const -> std::optional<std::string_view> {
+		auto const call = core::alternative<json::CustomCallOutput>(response_.output[index]);
+		if (!call) { return std::nullopt; }
+		auto const tool = std::ranges::find(response_.tools, call->name, &json::Tool::name);
+		if (tool == response_.tools.end()) { return std::nullopt; }
+		auto const custom = core::alternative<json::CustomTool>(tool->input);
+		if (!custom || !custom->grammar || custom->grammar->syntax != json::GrammarSyntax::HadalLark) { return std::nullopt; }
+		return custom->grammar->definition;
+	}
+
+	[[nodiscard]] static auto encode_hadal_lark_tape(std::string_view definition, std::string_view input) -> std::optional<std::string> {
+		auto const compiled = grammar::compile_lark(definition);
+		if (!compiled) { return std::nullopt; }
+		auto const digest = sha256::digest(definition);
+		auto sha_bytes = std::array<std::uint8_t, 32>{};
+		std::ranges::transform(digest.bytes, sha_bytes.begin(), [](std::byte b) { return std::to_integer<std::uint8_t>(b); });
+		auto const tape = grammar::extract_derivation_tape(*compiled, input, sha_bytes);
+		return tape ? std::optional{grammar::base64_encode(*tape)} : std::nullopt;
 	}
 
 	auto close(std::vector<Step>& steps, json::ItemStatus status) -> void {
-		if (!open_) {
-			return;
-		}
+		if (!open_) { return; }
 		auto const index = open_->index;
-		std::visit(Settle{.status = status}, response_.output[index]);
+		settle_item(response_.output[index], status);
 		steps.emplace_back(TextClosed{.index = index});
 		steps.emplace_back(PartClosed{.index = index});
 		steps.emplace_back(Done{.index = index});

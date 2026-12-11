@@ -149,6 +149,86 @@ auto stopped_as_optional_materializes_both_channels(t::Context& ctx) -> void {
 	ctx.expect(ex::wait<ProbeError>(std::move(stopped)) == value(-1), "stopped becomes nullopt in stopped_as_optional");
 }
 
+auto from_result_value_success_and_error(t::Context& ctx) -> void {
+	for (auto const seed : std::views::iota(-20, 20)) {
+		auto ok_sender = ex::from_result<std::int32_t, ProbeError>([seed] -> engine::core::Result<std::int32_t, ProbeError> {
+			return seed * 3;
+		});
+		static_assert(ex::sender<decltype(ok_sender)>, "from_result produces a sender");
+		if (!ctx.expect(ex::wait<ProbeError>(std::move(ok_sender)) == value(seed * 3), "from_result delivers value")) {
+			return;
+		}
+		auto err_sender = ex::from_result<std::int32_t, ProbeError>([seed] -> engine::core::Result<std::int32_t, ProbeError> {
+			return std::unexpected(ProbeError{seed});
+		});
+		if (!ctx.expect(ex::wait<ProbeError>(std::move(err_sender)) == failure(seed), "from_result delivers typed error")) {
+			return;
+		}
+	}
+
+	auto unique_chain =
+	    ex::from_result<std::unique_ptr<std::int32_t>, ProbeError>(
+	        [owned = std::make_unique<std::int32_t>(19)] mutable -> engine::core::Result<std::unique_ptr<std::int32_t>, ProbeError> {
+		        *owned += 23;
+		        return std::move(owned);
+	        }) |
+	    ex::then([](std::unique_ptr<std::int32_t> ptr) {
+		    return *ptr;
+	    });
+	ctx.expect(ex::wait<ProbeError>(std::move(unique_chain)) == value(42), "from_result owns move-only captures and values");
+
+	auto recovered = ex::from_result<std::int32_t, ProbeError>([] -> engine::core::Result<std::int32_t, ProbeError> {
+		                 return std::unexpected(ProbeError{11});
+	                 }) |
+	                 ex::upon_error([](ProbeError error) {
+		                 return error.code * 2;
+	                 });
+	ctx.expect(ex::wait<ProbeError>(std::move(recovered)) == value(22), "from_result error composes with upon_error");
+}
+
+auto from_result_void_success_and_error(t::Context& ctx) -> void {
+	auto ok = ex::from_result<void, ProbeError>([] -> engine::core::Result<void, ProbeError> {
+		return {};
+	});
+	static_assert(ex::sender<decltype(ok)>, "void from_result produces a sender");
+	auto const waited_ok = ex::wait<ProbeError>(std::move(ok));
+	ctx.expect(waited_ok.has_value() && waited_ok->has_value(), "void from_result completes on value channel");
+
+	auto err = ex::from_result<void, ProbeError>([] -> engine::core::Result<void, ProbeError> {
+		return std::unexpected(ProbeError{17});
+	});
+	auto const waited_err = ex::wait<ProbeError>(std::move(err));
+	ctx.expect(waited_err.has_value() && !waited_err->has_value() && waited_err->error() == ProbeError{17},
+	           "void from_result completes on error channel");
+
+	auto chained = ex::from_result<void, ProbeError>([] -> engine::core::Result<void, ProbeError> {
+		               return {};
+	               }) |
+	               ex::then([] {
+		               return std::int32_t{77};
+	               });
+	ctx.expect(ex::wait<ProbeError>(std::move(chained)) == value(77), "void from_result composes with then");
+
+	auto joined = ex::when_all(ex::from_result<void, ProbeError>([] -> engine::core::Result<void, ProbeError> {
+		                           return {};
+	                           }),
+	                           ex::from_result<std::int32_t, ProbeError>([] -> engine::core::Result<std::int32_t, ProbeError> {
+		                           return std::int32_t{99};
+	                           }));
+	ctx.expect(ex::wait<ProbeError>(std::move(joined)) == value(99), "void from_result composes with when_all");
+
+	auto recovered = ex::from_result<void, ProbeError>([] -> engine::core::Result<void, ProbeError> {
+		                 return std::unexpected(ProbeError{31});
+	                 }) |
+	                 ex::then([] noexcept {
+		                 return std::int32_t{0};
+	                 }) |
+	                 ex::upon_error([](ProbeError error) {
+		                 return error.code + 1;
+	                 });
+	ctx.expect(ex::wait<ProbeError>(std::move(recovered)) == value(32), "void from_result error skips then and hits upon_error");
+}
+
 }
 
 auto main(int argc, char** argv) -> int {
@@ -163,5 +243,7 @@ auto main(int argc, char** argv) -> int {
 	                  t::test("when_all_fails_with_child_error", when_all_fails_with_the_child_error),
 	                  t::test("into_variant_round_trips", into_variant_round_trips),
 	                  t::test("stopped_as_optional_materializes_both_channels", stopped_as_optional_materializes_both_channels),
+	                  t::test("from_result_value_success_and_error", from_result_value_success_and_error),
+	                  t::test("from_result_void_success_and_error", from_result_void_success_and_error),
 	              });
 }

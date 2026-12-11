@@ -11,13 +11,19 @@
 
 namespace engine::device::sampling {
 
+#if defined(__CUDA_ARCH__)
+#define HADAL_SAMPLING_EXP_INLINE [[clang::always_inline]]
+#else
+#define HADAL_SAMPLING_EXP_INLINE
+#endif
+
 static_assert(sizeof(long long) == 8 && sizeof(double) == 8, "the exponential works in 64-bit words");
 
 /**
  * (a * b) / 2^62 rounded to nearest, for fixed-point values with 62 fraction bits and |a|, |b| < 2^63: the 128-bit
  * product is assembled from four 32-bit partial products.
  */
-[[nodiscard]] constexpr auto multiply_fixed62(long long a, long long b) -> long long {
+[[nodiscard]] HADAL_SAMPLING_EXP_INLINE constexpr auto multiply_fixed62(long long a, long long b) -> long long {
 	unsigned long long const magnitude_a = a < 0 ? 0ULL - static_cast<unsigned long long>(a) : static_cast<unsigned long long>(a);
 	unsigned long long const magnitude_b = b < 0 ? 0ULL - static_cast<unsigned long long>(b) : static_cast<unsigned long long>(b);
 	unsigned long long const a_low = magnitude_a & 0xffffffffULL;
@@ -45,7 +51,7 @@ static_assert(sizeof(long long) == 8 && sizeof(double) == 8, "the exponential wo
  * its Taylor series to the 22nd term in fixed point with 62 fraction bits (truncation error under 2^-90), rounded
  * once to binary64; 2^k is added to the exponent field.
  */
-[[nodiscard]] constexpr auto exp_nonpositive(double x) -> double {
+[[nodiscard]] HADAL_SAMPLING_EXP_INLINE constexpr auto exp_nonpositive(double x) -> double {
 	constexpr double ln2 = 0x1.62e42fefa39efp-1;
 	// ln2 = part1 + part2 + part3 to 2^-112; the parts have 33, 33 and 43 significant bits, so k * part is exact for
 	// |k| <= 1021.
@@ -74,5 +80,7 @@ static_assert(sizeof(long long) == 8 && sizeof(double) == 8, "the exponential wo
 static_assert(exp_nonpositive(0.0) == 1.0 && exp_nonpositive(-0.0) == 1.0, "the leading weight is exactly one");
 static_assert(exp_nonpositive(-708.5) == 0.0 && exp_nonpositive(-__builtin_inf()) == 0.0);
 static_assert(exp_nonpositive(-708.0) > 0x1p-1022, "every nonzero weight is normal");
+
+#undef HADAL_SAMPLING_EXP_INLINE
 
 }

@@ -21,7 +21,9 @@ auto abi_image_is_one_terminated_string(t::Context& ctx) -> void {
 }
 
 auto abi_header_matches_its_text(t::Context& ctx) -> void {
-	auto const body = std::string_view{engine::ptx::abi.text.data(), engine::ptx::abi.text.size() - 1};
+	auto const body = engine::ptx::abi.body();
+	ctx.expect_eq(body.size() + 1, engine::ptx::abi.text.size());
+	ctx.expect_eq(body.find('\0'), std::string_view::npos);
 	ctx.expect(parse_header(body) == engine::ptx::abi.header, "parsed abi header equals embedded header");
 }
 

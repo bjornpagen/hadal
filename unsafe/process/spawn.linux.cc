@@ -13,17 +13,18 @@ export module engine.process:spawn;
 
 import std;
 import engine.core;
+import engine.posix;
 import :error;
 
 namespace engine::process {
 
 /** A pipe whose two ends are not inherited across exec: [read, write]. */
-[[nodiscard]] auto open_pipe() -> core::Result<std::array<int, 2>, ProcessError> {
-	auto ends = std::array<int, 2>{-1, -1};
-	if (::pipe2(ends.data(), O_CLOEXEC) != 0) {
+[[nodiscard]] auto open_pipe() -> core::Result<std::array<posix::OwnedFd, 2>, ProcessError> {
+	auto raw = std::array<int, 2>{-1, -1};
+	if (::pipe2(raw.data(), O_CLOEXEC) != 0) {
 		return failed(Stage::Pipe, errno);
 	}
-	return ends;
+	return std::array{posix::OwnedFd{raw[0]}, posix::OwnedFd{raw[1]}};
 }
 
 /**

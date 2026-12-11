@@ -147,4 +147,55 @@ export template<class E, class Sndr>
 	return std::move(std::get<std::expected<Tuple, E>>(state.outcome));
 }
 
+template<class T, class E>
+struct ResultSignatures {
+	using type = stdexec::completion_signatures<stdexec::set_value_t(T), stdexec::set_error_t(E)>;
+};
+
+template<class E>
+struct ResultSignatures<void, E> {
+	using type = stdexec::completion_signatures<stdexec::set_value_t(), stdexec::set_error_t(E)>;
+};
+
+/** Owning sender adapting a `core::Result<T, E>` callable onto `set_value` / `set_error`. */
+export template<class T, core::Classified E, class Fn>
+    requires std::move_constructible<Fn> && std::invocable<Fn> && std::same_as<std::invoke_result_t<Fn>, core::Result<T, E>>
+struct ResultSender {
+	using sender_concept = stdexec::sender_t;
+	using completion_signatures = ResultSignatures<T, E>::type;
+
+	Fn work;
+
+	template<class Receiver>
+	struct Operation {
+		Receiver receiver;
+		Fn work;
+
+		auto start() & noexcept -> void {
+			auto outcome = std::invoke(std::move(work));
+			if (outcome) {
+				if constexpr (std::is_void_v<T>) {
+					stdexec::set_value(std::move(receiver));
+				} else {
+					stdexec::set_value(std::move(receiver), std::move(*outcome));
+				}
+				return;
+			}
+			stdexec::set_error(std::move(receiver), std::move(outcome.error()));
+		}
+	};
+
+	template<class Receiver>
+	[[nodiscard]] auto connect(Receiver receiver) && noexcept -> Operation<Receiver> {
+		return Operation<Receiver>{.receiver = std::move(receiver), .work = std::move(work)};
+	}
+};
+
+/** Adapts an owning callable returning `core::Result<T, E>` into a sender completing on value or typed error. */
+export template<class T, core::Classified E, class Fn>
+    requires std::move_constructible<Fn> && std::invocable<Fn> && std::same_as<std::invoke_result_t<Fn>, core::Result<T, E>>
+[[nodiscard]] auto from_result(Fn work) -> ResultSender<T, E, Fn> {
+	return ResultSender<T, E, Fn>{.work = std::move(work)};
+}
+
 }

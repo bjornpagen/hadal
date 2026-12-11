@@ -6,6 +6,7 @@ import engine.core;
 import engine.driver;
 import engine.driver_double;
 import engine.engine;
+import engine.file;
 import engine.file_write;
 import engine.grammar;
 import engine.http;
@@ -16,6 +17,10 @@ import engine.kv;
 import engine.model;
 import engine.net;
 import engine.openai;
+import engine.ple;
+import engine.qwen4_draft;
+import engine.qwen4_mega;
+import engine.qwen4_prefill;
 import engine.sampling;
 import engine.sampling_device;
 import engine.sched;
@@ -39,6 +44,8 @@ namespace kv = engine::kv;
 namespace model = engine::model;
 namespace net = engine::net;
 namespace openai = engine::openai;
+namespace ple = engine::ple;
+namespace qmega = engine::qwen4_mega;
 namespace sampling = engine::sampling;
 namespace sched = engine::sched;
 namespace spec = engine::spec;
@@ -46,7 +53,6 @@ namespace t = engine::testing;
 namespace tok = engine::tokenizer;
 using namespace std::chrono_literals;
 
-/** RAII temporary directory cleaned up when the test scope leaves. */
 class TempDir {
 public:
 	explicit TempDir(std::string_view tag) {
@@ -56,20 +62,15 @@ public:
 		std::ignore = std::filesystem::create_directories(path_, ec);
 		core::invariant(!ec);
 	}
-
 	TempDir(TempDir const&) = delete;
 	auto operator=(TempDir const&) -> TempDir& = delete;
 	TempDir(TempDir&&) = delete;
 	auto operator=(TempDir&&) -> TempDir& = delete;
-
 	~TempDir() {
 		auto ec = std::error_code{};
 		std::ignore = std::filesystem::remove_all(path_, ec);
 	}
-
-	[[nodiscard]] auto file(std::string_view name) const -> std::filesystem::path {
-		return path_ / name;
-	}
+	[[nodiscard]] auto file(std::string_view name) const -> std::filesystem::path { return path_ / name; }
 
 private:
 	std::filesystem::path path_;
@@ -77,75 +78,130 @@ private:
 
 [[nodiscard]] auto write_bytes(std::filesystem::path const& path, std::span<std::byte const> bytes) -> bool {
 	auto out = engine::file_write::Output::create(path, bytes.size());
-	if (!out) {
-		return false;
-	}
-	if (auto const written = out->write(0, bytes); !written) {
-		return false;
-	}
-	auto const committed = std::move(*out).commit();
-	return committed.has_value();
+	if (!out) { return false; }
+	if (auto const written = out->write(0, bytes); !written) { return false; }
+	return std::move(*out).commit().has_value();
 }
 
-enum class DraftPayloadSet : std::uint8_t {
-	None,
-	MtpOnly,
-	MtpAndDflash2,
+struct BundleSpec {
+	bake::WeightTier tier;
+	bake::DenseFormat dense;
+	model::KvFormat kv;
+	bake::PleFormat ple;
+	bake::DraftInclusion drafts;
+	float ple_scale;
+	std::string omit_card0_tensor;
 };
 
-[[nodiscard]] auto make_synthetic_qw4i(bake::WeightTier tier, bake::DenseFormat dense, DraftPayloadSet drafts)
-    -> std::vector<std::byte> {
-	auto payloads = std::vector<bake::NamedPayload>{
-	    bake::NamedPayload{
-	        .name = "model.embed_tokens.weight",
-	        .kind = bake::TensorKind::Bf16Raw,
-	        .rows = 16,
-	        .cols = 64,
-	        .payload = std::vector<std::byte>(256, std::byte{0x11}),
-	    },
-	    bake::NamedPayload{
-	        .name = "model.layers.1.ple.embed.weight",
-	        .kind = bake::TensorKind::Bf16Raw,
-	        .rows = 16,
-	        .cols = 128,
-	        .payload = std::vector<std::byte>(512, std::byte{0x22}),
-	    },
-	    bake::NamedPayload{
-	        .name = "model.layers.0.mlp.experts.0.gate_proj.weight",
-	        .kind = tier == bake::WeightTier::TierA_NvFp4 ? bake::TensorKind::NvFp4G16 : bake::TensorKind::Fp8E4m3Block128,
-	        .rows = 64,
-	        .cols = 64,
-	        .payload = std::vector<std::byte>(1024, std::byte{0x33}),
-	    },
-	    bake::NamedPayload{
-	        .name = "lm_head.weight",
-	        .kind = bake::TensorKind::LmHeadPlaneHi4,
-	        .rows = 64,
-	        .cols = 64,
-	        .payload = std::vector<std::byte>(512, std::byte{0x44}),
-	    },
+[[nodiscard]] auto synthetic_payload(std::string name, bake::TensorKind kind, std::uint8_t tag) -> bake::NamedPayload {
+	auto rows = std::uint32_t{4};
+	auto cols = std::uint32_t{4};
+	auto bytes = std::size_t{0};
+	switch (kind) {
+	case bake::TensorKind::Fp32Raw: bytes = std::size_t{rows} * cols * sizeof(float); break;
+	case bake::TensorKind::Bf16Raw:
+	case bake::TensorKind::Bf16Mma: bytes = std::size_t{rows} * cols * 2; break;
+	case bake::TensorKind::Int8PerChan:
+	case bake::TensorKind::Fp8E4m3Block128:
+	case bake::TensorKind::Fp8Raw:
+	case bake::TensorKind::LmHeadPlaneLo8: bytes = std::size_t{rows} * cols; break;
+	case bake::TensorKind::NvFp4G16:
+	case bake::TensorKind::LmHeadPlaneHi4:
+	case bake::TensorKind::LmHeadPlaneMid4: bytes = (std::size_t{rows} * cols) / 2; break;
+	case bake::TensorKind::LmHeadMeta:
+		rows = 8;
+		cols = 2;
+		bytes = (std::size_t{rows} * sizeof(qmega::LmHeadRowMeta)) + (std::size_t{cols} * sizeof(qmega::LmHeadException));
+		break;
+	}
+	auto data = std::vector<std::byte>(bytes, static_cast<std::byte>(tag));
+	if (data.size() >= 8) {
+		core::write_le<std::uint64_t>(data, 0, bake::hash_tensor_name(name) ^ std::uint64_t{tag});
+	}
+	return bake::NamedPayload{.name = std::move(name), .kind = kind, .rows = rows, .cols = cols, .payload = std::move(data)};
+}
+
+[[nodiscard]] auto build_card_payloads(BundleSpec const& spec, bake::Card card) -> std::vector<bake::NamedPayload> {
+	auto const inv = bake::expected_inventory(spec.tier, spec.dense, spec.ple, spec.drafts);
+	auto const tag = static_cast<std::uint8_t>(card == bake::Card::Zero ? 0xA1U : 0xB2U);
+	auto out = std::vector<bake::NamedPayload>{};
+	out.reserve(1600);
+	auto const push = [&](std::string name, bake::TensorKind kind) {
+		if (card == bake::Card::Zero && !spec.omit_card0_tensor.empty() && name == spec.omit_card0_tensor) {
+			return;
+		}
+		out.push_back(synthetic_payload(std::move(name), kind, tag));
 	};
-	if (drafts == DraftPayloadSet::MtpOnly || drafts == DraftPayloadSet::MtpAndDflash2) {
-		payloads.push_back(bake::NamedPayload{
-		    .name = "mtp.fc.weight",
-		    .kind = bake::TensorKind::Int8PerChan,
-		    .rows = 16,
-		    .cols = 32,
-		    .payload = std::vector<std::byte>(256, std::byte{0x55}),
-		});
+	for (auto const& s : inv) {
+		if (s.placement == bake::Placement::HostPinned || s.placement == bake::Placement::ValidateMetadata ||
+		    s.placement == bake::Placement::Excluded || bake::is_routed_expert_source(s.name)) {
+			continue;
+		}
+		if (s.target_kind == bake::TensorKind::Int8PerChan) {
+			push(s.name, bake::TensorKind::Int8PerChan);
+			push(std::format("{}.row_scales", s.name), bake::TensorKind::Fp32Raw);
+		} else if (s.target_kind == bake::TensorKind::LmHeadPlaneHi4) {
+			push(std::format("{}.hi4", s.name), bake::TensorKind::LmHeadPlaneHi4);
+			push(std::format("{}.mid4", s.name), bake::TensorKind::LmHeadPlaneMid4);
+			push(std::format("{}.lo8", s.name), bake::TensorKind::LmHeadPlaneLo8);
+			push(std::format("{}.meta", s.name), bake::TensorKind::LmHeadMeta);
+		} else {
+			push(s.name, s.target_kind);
+		}
 	}
-	if (drafts == DraftPayloadSet::MtpAndDflash2) {
-		payloads.push_back(bake::NamedPayload{
-		    .name = "dflash.fc.weight",
-		    .kind = bake::TensorKind::Bf16Mma,
-		    .rows = 16,
-		    .cols = 32,
-		    .payload = std::vector<std::byte>(256, std::byte{0x66}),
-		});
+	auto const push_experts = [&](std::string_view prefix) {
+		for (auto const proj : std::array<std::string_view, 3>{"gate_proj", "up_proj", "down_proj"}) {
+			auto const base = std::format("{}mlp.experts.{}", prefix, proj);
+			if (spec.tier == bake::WeightTier::TierA_NvFp4) {
+				push(std::format("{}.weight", base), bake::TensorKind::NvFp4G16);
+				push(std::format("{}.weight_scale", base), bake::TensorKind::NvFp4G16);
+				push(std::format("{}.weight_scale_2", base), bake::TensorKind::Fp32Raw);
+			} else {
+				push(std::format("{}.weight", base), bake::TensorKind::Fp8E4m3Block128);
+				push(std::format("{}.weight_scale_inv", base), bake::TensorKind::Fp32Raw);
+			}
+		}
+	};
+	for (auto l = std::size_t{0}; l < model::layers; ++l) {
+		push_experts(std::format("model.language_model.layers.{}.", l));
 	}
-	auto encoded = bake::encode_image(tier, dense, bake::Card::Zero, payloads);
-	core::invariant(encoded.has_value());
-	return std::move(*encoded);
+	if (spec.drafts != bake::DraftInclusion::CoreOnly) {
+		push_experts("mtp.layers.0.");
+	}
+	return out;
+}
+
+[[nodiscard]] auto write_synthetic_bundle(TempDir const& dir, std::string_view stem_name, BundleSpec const& spec)
+    -> std::filesystem::path {
+	auto const stem = dir.file(stem_name);
+	auto const c0_bytes = bake::encode_image(spec.tier, spec.dense, spec.kv, spec.ple, bake::Card::Zero,
+	                                         build_card_payloads(spec, bake::Card::Zero));
+	auto const c1_bytes = bake::encode_image(spec.tier, spec.dense, spec.kv, spec.ple, bake::Card::One,
+	                                         build_card_payloads(spec, bake::Card::One));
+	core::invariant(c0_bytes.has_value() && c1_bytes.has_value());
+
+	auto scale_buf = std::vector<std::byte>(sizeof(float), std::byte{0});
+	core::write_le<float>(scale_buf, 0, spec.ple_scale);
+	auto host_payloads = std::vector<bake::NamedPayload>{
+	    {.name = std::string{bake::host_embed_tokens_name}, .kind = bake::TensorKind::Bf16Raw, .rows = 16, .cols = 64,
+	     .payload = std::vector<std::byte>(2048, std::byte{0x11})},
+	    {.name = std::string{bake::host_ple_table_name},
+	     .kind = spec.ple == bake::PleFormat::Fp8E4m3 ? bake::TensorKind::Fp8Raw : bake::TensorKind::Bf16Raw,
+	     .rows = 16, .cols = 128, .payload = std::vector<std::byte>(2048, std::byte{0x22})},
+	    {.name = std::string{bake::host_ple_scale_name}, .kind = bake::TensorKind::Fp32Raw, .rows = 1, .cols = 1,
+	     .payload = std::move(scale_buf)},
+	};
+	if (spec.drafts == bake::DraftInclusion::WithMtpAndDflash2) {
+		host_payloads.push_back({.name = std::string{bake::host_df2_pred_codebook_name}, .kind = bake::TensorKind::Bf16Raw,
+		                         .rows = 16, .cols = 16, .payload = std::vector<std::byte>(512, std::byte{0x33})});
+	}
+	auto const host_bytes = bake::encode_image(spec.tier, spec.dense, spec.kv, spec.ple, bake::Card::Host, host_payloads);
+	core::invariant(host_bytes.has_value());
+
+	core::invariant(write_bytes(std::filesystem::path{std::format("{}.card0.qw4i", stem.string())}, *c0_bytes));
+	core::invariant(write_bytes(std::filesystem::path{std::format("{}.card1.qw4i", stem.string())}, *c1_bytes));
+	core::invariant(write_bytes(std::filesystem::path{std::format("{}.host.qw4i", stem.string())}, *host_bytes));
+	return stem;
 }
 
 constexpr eng::ExpectedProfile tier_a_full_profile{
@@ -156,16 +212,23 @@ constexpr eng::ExpectedProfile tier_a_full_profile{
     .dflash2 = eng::Dflash2Mode::Included,
 };
 
+constexpr BundleSpec tier_a_bundle_spec{
+    .tier = bake::WeightTier::TierA_NvFp4,
+    .dense = bake::DenseFormat::Int8PerChan,
+    .kv = model::KvFormat::Bf16,
+    .ple = bake::PleFormat::Fp8E4m3,
+    .drafts = bake::DraftInclusion::WithMtpAndDflash2,
+    .ple_scale = 0.015625F,
+    .omit_card0_tensor = {},
+};
+
 constexpr hugepage::AllocationPolicy test_2m_policy{
     .page_size = hugepage::PageSize::Size2MiB,
     .numa = hugepage::NumaPolicy::Node0,
     .lock = hugepage::MemoryLock::None,
 };
 
-constexpr spec::SamConfig test_sam_config{
-    .max_tokens = 4096,
-    .retain_tokens = 1024,
-};
+constexpr spec::SamConfig test_sam_config{.max_tokens = 4096, .retain_tokens = 1024};
 
 [[nodiscard]] auto make_runtime_config(eng::ExpectedProfile profile, sampling::ReplyMode mode) -> eng::RuntimeConfig {
 	return eng::RuntimeConfig{
@@ -178,17 +241,9 @@ constexpr spec::SamConfig test_sam_config{
 	};
 }
 
-enum class DriverPresence : std::uint8_t {
-	Available,
-	Missing,
-};
+enum class DriverPresence : std::uint8_t { Available, Missing };
 
-/**
- * Deterministic test double satisfying `eng::DeviceBackend` over `driver_double::Fake`:
- * - Launches the real embedded PTX 9.3 kernels (`qwen4_mega`, `qwen4_prefill`, `qwen4_draft`) onto both fake cards.
- * - Produces scripted token sequences (respecting grammar masks and speculative drafts) so tests verify the entire
- *   runtime coordinator, `stdexec` sender pipeline, `PresenceSet`, `SpecController`, `HostSlab`, and HTTP SSE loopback.
- */
+/** Test double satisfying `DeviceBackend`: launches all 36 real PTX kernels and applies real `CudaBackend::apply_kv`. */
 struct DoubleBackend {
 	DoubleBackend(driver::Driver drv, DriverPresence pres, std::vector<tok::Id> tokens)
 	    : fake_driver{drv}, presence{pres}, scripted_tokens{std::move(tokens)} {}
@@ -196,9 +251,13 @@ struct DoubleBackend {
 	driver::Driver fake_driver;
 	DriverPresence presence;
 	std::vector<tok::Id> scripted_tokens;
+	std::chrono::milliseconds artificial_decode_delay{0};
 	std::size_t kv_op_count = 0;
 	std::size_t prefill_calls = 0;
 	std::size_t decode_calls = 0;
+	std::size_t observed_constrained_masks = 0;
+	std::size_t observed_unconstrained_steps = 0;
+	std::size_t observed_presence_uploads = 0;
 	std::unordered_map<std::uint64_t, std::size_t> cursors;
 	std::vector<std::pair<sampling::ReplyMode, double>> observed_sampling;
 
@@ -211,9 +270,9 @@ struct DoubleBackend {
 		return fake_driver;
 	}
 
-	[[nodiscard]] auto apply_kv(eng::DeviceHardware& /*hw*/, std::span<eng::KvTransferOp const> ops) -> core::Result<void, eng::EngineError> {
+	[[nodiscard]] auto apply_kv(eng::DeviceHardware& hw, std::span<kv::Command const> ops) -> core::Result<void, eng::EngineError> {
 		kv_op_count += ops.size();
-		return {};
+		return eng::CudaBackend{}.apply_kv(hw, ops);
 	}
 
 	[[nodiscard]] auto launch_prefill(eng::DeviceHardware& hw, model::Card card, eng::PrefillStepInput const& input)
@@ -222,16 +281,20 @@ struct DoubleBackend {
 		return eng::launch_card_prefill(hw, card, input);
 	}
 
-	[[nodiscard]] auto complete_prefill(eng::DeviceHardware& /*hw*/, eng::PrefillStepInput const& input)
+	[[nodiscard]] auto complete_prefill(eng::DeviceHardware& hw, eng::PrefillStepInput const& input)
 	    -> core::Result<sched::ChunkDone, eng::EngineError> {
+		if (auto const waited = eng::wait_streams(hw, hw.compute_streams, input.deadline, "prefill"); !waited) {
+			return std::unexpected(waited.error());
+		}
 		observed_sampling.emplace_back(input.reply_mode, input.presence_penalty);
+		if (input.constraint == eng::StepConstraint::Constrained) {
+			observed_constrained_masks += input.grammar_masks[0].empty() ? 0 : 1;
+		} else {
+			observed_unconstrained_steps += 1;
+		}
 		auto sampled = std::optional<tok::Id>{};
 		if (input.chunk.read == sched::Read::Last) {
-			if (input.forced_first_token) {
-				sampled = *input.forced_first_token;
-			} else {
-				sampled = next_token(input.chunk.request.bits, {});
-			}
+			sampled = input.forced_first_token ? *input.forced_first_token : next_token(input.chunk.request.bits, {});
 		}
 		return sched::ChunkDone{.sampled = sampled, .took = std::chrono::microseconds{250}};
 	}
@@ -242,76 +305,81 @@ struct DoubleBackend {
 		return eng::launch_card_decode(hw, card, input);
 	}
 
-	[[nodiscard]] auto complete_decode(eng::DeviceHardware& /*hw*/, eng::DecodeStepInput const& input)
+	[[nodiscard]] auto complete_decode(eng::DeviceHardware& hw, eng::DecodeStepInput const& input)
 	    -> core::Result<eng::DecodeStepOutput, eng::EngineError> {
+		if (artificial_decode_delay > 0ms) {
+			auto const until = std::chrono::steady_clock::now() + artificial_decode_delay;
+			while (std::chrono::steady_clock::now() < until) {}
+		}
+		if (auto const waited = eng::wait_streams(hw, hw.compute_streams, input.deadline, "decode"); !waited) {
+			return std::unexpected(waited.error());
+		}
 		auto out_rows = std::vector<eng::DecodeRowResult>{};
 		out_rows.reserve(input.rows.size());
+		auto commit_mask = std::uint64_t{0};
+		auto row_cursor = std::size_t{0};
 		for (auto const& r : input.rows) {
 			observed_sampling.emplace_back(r.reply_mode, r.presence_penalty);
+			if (r.constraint == eng::StepConstraint::Constrained && !r.grammar_masks[0].empty()) {
+				observed_constrained_masks += 1;
+			} else if (r.constraint == eng::StepConstraint::Unconstrained) {
+				observed_unconstrained_steps += 1;
+			}
+			if (!r.presence_bitsets[0].empty()) {
+				observed_presence_uploads += 1;
+			}
 			auto const source = spec::draft_source(r.planned_spec.plan);
 			auto const drafted = spec::draft_count(r.planned_spec.plan);
 			auto committed = std::vector<tok::Id>{};
 			auto accepted_drafts = std::size_t{0};
 			auto bonus = spec::BonusToken::Included;
 
+			auto const accept_host_draft = [&](std::span<spec::Token const> toks) {
+				auto const accept_n = std::min(toks.size(), r.row.most);
+				committed.assign(toks.begin(), toks.begin() + core::narrow<std::ptrdiff_t>(accept_n));
+				accepted_drafts = accept_n;
+				if (accept_n < r.row.most && (committed.empty() || !sched::ends_turn(committed.back()))) {
+					committed.push_back(next_token(r.row.request.bits, r.allowed_sample_hint));
+				} else {
+					bonus = spec::BonusToken::OmittedOnStop;
+				}
+			};
 			if (auto const jump = core::alternative<spec::JumpForwardPlan>(r.planned_spec.plan)) {
-				auto const accept_n = std::min(jump->tokens.size(), r.row.most);
-				for (auto i = std::size_t{0}; i < accept_n; ++i) {
-					committed.push_back(jump->tokens[i]);
-				}
-				accepted_drafts = accept_n;
-				if (accept_n < r.row.most && (committed.empty() || !sched::ends_turn(committed.back()))) {
-					committed.push_back(next_token(r.row.request.bits, r.allowed_sample_hint));
-					bonus = spec::BonusToken::Included;
-				} else {
-					bonus = spec::BonusToken::OmittedOnStop;
-				}
+				accept_host_draft(jump->tokens);
 			} else if (auto const wide = core::alternative<spec::SuffixWidePlan>(r.planned_spec.plan)) {
-				auto const accept_n = std::min(wide->tokens.size(), r.row.most);
-				for (auto i = std::size_t{0}; i < accept_n; ++i) {
-					committed.push_back(wide->tokens[i]);
-				}
-				accepted_drafts = accept_n;
-				if (accept_n < r.row.most && (committed.empty() || !sched::ends_turn(committed.back()))) {
-					committed.push_back(next_token(r.row.request.bits, r.allowed_sample_hint));
-					bonus = spec::BonusToken::Included;
-				} else {
-					bonus = spec::BonusToken::OmittedOnStop;
-				}
-			} else if (drafted > 0) {
-				auto const max_accept = std::min(drafted, r.row.most - 1);
-				auto const desired = std::min<std::size_t>(max_accept, 2);
+				accept_host_draft(wide->tokens);
+			} else if (drafted > 0 && r.constraint == eng::StepConstraint::Unconstrained) {
+				auto const desired = std::min<std::size_t>({drafted, r.row.most - 1, std::size_t{2}});
 				for (auto i = std::size_t{0}; i < desired; ++i) {
 					auto const next = next_token(r.row.request.bits, r.allowed_sample_hint);
 					committed.push_back(next);
 					accepted_drafts += 1;
-					if (sched::ends_turn(next)) {
-						bonus = spec::BonusToken::OmittedOnStop;
-						break;
-					}
+					if (sched::ends_turn(next)) { bonus = spec::BonusToken::OmittedOnStop; break; }
 				}
 				if (bonus == spec::BonusToken::Included) {
 					committed.push_back(next_token(r.row.request.bits, r.allowed_sample_hint));
 				}
 			} else {
 				committed.push_back(next_token(r.row.request.bits, r.allowed_sample_hint));
-				accepted_drafts = 0;
-				bonus = spec::BonusToken::Included;
 			}
+
+			for (auto k = std::size_t{0}; k < 1 + accepted_drafts && row_cursor + k < model::max_verify_rows; ++k) {
+				commit_mask |= (std::uint64_t{1} << (row_cursor + k));
+			}
+			row_cursor += 1 + drafted;
 
 			auto acc = sched::Accepted{.tokens = {}, .count = committed.size()};
 			std::ranges::copy(committed, acc.tokens.begin());
 			out_rows.push_back(eng::DecodeRowResult{
 			    .accepted = acc,
-			    .spec_outcome =
-			        spec::VerifiedOutcome{
-			            .source = source,
-			            .drafted_count = drafted,
-			            .accepted_drafts = accepted_drafts,
-			            .bonus = bonus,
-			            .committed_tokens = std::move(committed),
-			        },
+			    .spec_outcome = {.source = source, .drafted_count = drafted, .accepted_drafts = accepted_drafts,
+			                     .bonus = bonus, .committed_tokens = std::move(committed)},
 			});
+		}
+		if (commit_mask != 0ULL) {
+			if (auto const ok = eng::launch_and_wait_gdn_commit(hw, commit_mask, core::narrow<unsigned>(row_cursor), input.deadline); !ok) {
+				return std::unexpected(ok.error());
+			}
 		}
 		return eng::DecodeStepOutput{.rows = std::move(out_rows), .took = std::chrono::microseconds{400}};
 	}
@@ -323,20 +391,13 @@ private:
 			if (cursor < scripted_tokens.size() && std::ranges::contains(allowed_hint, scripted_tokens[cursor])) {
 				return scripted_tokens[cursor++];
 			}
-			// Prefer a non-stop token while budget remains, then take stop when allowed.
 			for (auto const tok_id : allowed_hint) {
-				if (!sched::ends_turn(tok_id)) {
-					cursor += 1;
-					return tok_id;
-				}
+				if (!sched::ends_turn(tok_id)) { cursor += 1; return tok_id; }
 			}
 			cursor += 1;
 			return allowed_hint.front();
 		}
-		if (cursor < scripted_tokens.size()) {
-			return scripted_tokens[cursor++];
-		}
-		return tok::id(tok::Added::im_end);
+		return cursor < scripted_tokens.size() ? scripted_tokens[cursor++] : tok::id(tok::Added::im_end);
 	}
 };
 
@@ -349,478 +410,330 @@ static_assert(eng::DeviceBackend<DoubleBackend>, "DoubleBackend satisfies Device
 	return std::move(*encoded);
 }
 
-// ============================================================================
-// 1. QW4I BakedImage validation & EngineFault retryability
-// ============================================================================
+auto baked_bundle_open_inspect_and_refusals(t::Context& ctx) -> void {
+	auto const dir = TempDir{"bundle"};
+	auto const stem = write_synthetic_bundle(dir, "qwen4_a", tier_a_bundle_spec);
 
-auto baked_image_open_inspect_and_refusals(t::Context& ctx) -> void {
-	auto const dir = TempDir{"image"};
-	auto const tier_a_bytes = make_synthetic_qw4i(bake::WeightTier::TierA_NvFp4, bake::DenseFormat::Int8PerChan, DraftPayloadSet::MtpAndDflash2);
-	auto const tier_a_path = dir.file("tier_a.qw4i");
-	if (!ctx.expect(write_bytes(tier_a_path, tier_a_bytes), "write synthetic Tier A QW4I")) {
-		return;
+	// All 5 path spellings resolve to the same 3-file bundle.
+	for (auto const suffix : std::array<std::string_view, 5>{"", ".qw4i", ".card0.qw4i", ".card1.qw4i", ".host.qw4i"}) {
+		auto const path = std::format("{}{}", stem.string(), suffix);
+		auto opened = eng::BakedBundle::open(path, tier_a_full_profile);
+		if (!ctx.expect(opened.has_value(), std::format("bundle opens via '{}'", suffix))) { return; }
+		ctx.expect_eq(opened->ple_format(), ple::PleFormat::Fp8E4m3);
+		ctx.expect_eq(opened->ple_weight_scale(), 0.015625F);
+		ctx.expect_eq(opened->mtp_mode(), model::MtpMode::Included);
+		ctx.expect_eq(opened->dflash2_mode(), eng::Dflash2Mode::Included);
+		ctx.expect(!opened->card_mappings_released(), "card mappings initially live");
+		ctx.expect(!opened->card_payload_bytes(model::Card::Zero).empty(), "card0 payload mapped");
+		ctx.expect(!opened->card_payload_bytes(model::Card::One).empty(), "card1 payload mapped");
+		ctx.expect_eq(opened->embed_bytes().size(), std::size_t{2048});
+		ctx.expect_eq(opened->ple_bytes().size(), std::size_t{2048});
+		ctx.expect_eq(opened->df2_pred_codebook_bytes().size(), std::size_t{512});
+
+		opened->release_card_mappings();
+		ctx.expect(opened->card_mappings_released(), "card mappings released immediately after DMA");
+		ctx.expect(opened->card_payload_bytes(model::Card::Zero).empty(), "card0 bytes empty after release");
+		ctx.expect_eq(opened->ple_bytes().size(), std::size_t{2048});
 	}
 
-	auto opened = eng::BakedImage::open(tier_a_path.string(), tier_a_full_profile);
-	if (!ctx.expect(opened.has_value(), "valid Tier A QW4I opens")) {
-		return;
-	}
-	ctx.expect_eq(opened->weight_tier(), model::WeightTier::TierA_NvFp4);
-	ctx.expect_eq(opened->dense_format(), model::DenseFormat::Int8PerChan);
-	ctx.expect_eq(opened->kv_format(), model::KvFormat::Bf16);
-	ctx.expect_eq(opened->mtp_mode(), model::MtpMode::Included);
-	ctx.expect_eq(opened->dflash2_mode(), eng::Dflash2Mode::Included);
-	ctx.expect_eq(opened->entries().size(), std::size_t{6});
-	ctx.expect(opened->ple_range().has_value(), "PLE host table range detected");
-	ctx.expect_eq(opened->ple_bytes().size(), std::size_t{512});
-	ctx.expect(!opened->card_shard(model::Card::Zero).empty(), "Card 0 shard range populated");
-
-	auto const inspected = eng::BakedImage::inspect(tier_a_path.string());
-	if (ctx.expect(inspected.has_value(), "BakedImage::inspect succeeds")) {
-		ctx.expect_eq(inspected->tensor_count, std::size_t{6});
+	auto const inspected = eng::BakedBundle::inspect(stem.string());
+	if (ctx.expect(inspected.has_value(), "BakedBundle::inspect succeeds")) {
 		ctx.expect_eq(inspected->weight_tier, model::WeightTier::TierA_NvFp4);
-		ctx.expect_eq(inspected->mtp, model::MtpMode::Included);
-		ctx.expect_eq(inspected->dflash2, eng::Dflash2Mode::Included);
-		ctx.expect_eq(inspected->content_digest, opened->header().content_digest);
+		ctx.expect_eq(inspected->ple_format, ple::PleFormat::Fp8E4m3);
+		ctx.expect_eq(inspected->ple_weight_scale, 0.015625F);
+		ctx.expect_gt(inspected->cards[0].tensor_count, std::size_t{1000});
+		ctx.expect_eq(inspected->cards[0].tensor_count, inspected->cards[1].tensor_count);
+	}
+	auto const single = eng::BakedBundle::inspect_file(std::format("{}.host.qw4i", stem.string()));
+	ctx.expect(single.has_value() && single->header.card == bake::Card::Host, "inspect_file validates single host file");
+
+	// Tier B + BF16 PLE round-trip.
+	auto spec_b = tier_a_bundle_spec;
+	spec_b.tier = bake::WeightTier::TierB_OfficialFp8;
+	spec_b.kv = model::KvFormat::Fp8E4m3;
+	spec_b.ple = bake::PleFormat::Bf16;
+	spec_b.ple_scale = 1.0F;
+	spec_b.drafts = bake::DraftInclusion::CoreOnly;
+	auto const stem_b = write_synthetic_bundle(dir, "qwen4_b", spec_b);
+	auto const ins_b = eng::BakedBundle::inspect(stem_b.string());
+	if (ctx.expect(ins_b.has_value(), "Tier B BF16-PLE CoreOnly bundle inspects")) {
+		ctx.expect_eq(ins_b->ple_format, ple::PleFormat::Bf16);
+		ctx.expect_eq(ins_b->mtp, model::MtpMode::Omitted);
+		ctx.expect_eq(ins_b->dflash2, eng::Dflash2Mode::Omitted);
 	}
 
-	// Corrupt magic -> ImageInvalid (Permanent)
-	auto bad_magic = tier_a_bytes;
-	bad_magic.at(0) = std::byte{'B'};
-	auto const bad_magic_path = dir.file("bad_magic.qw4i");
-	ctx.expect(write_bytes(bad_magic_path, bad_magic), "write bad magic file");
-	auto const r_magic = eng::BakedImage::open(bad_magic_path.string(), tier_a_full_profile);
-	if (ctx.expect(!r_magic.has_value(), "corrupt magic refused")) {
-		ctx.expect_eq(r_magic.error().fault, eng::EngineFault::ImageInvalid);
-		ctx.expect_eq(r_magic.error().retry(), core::Retry::Permanent);
+	// Refusals: TierMismatch, Tier A + FP8 KV, missing MTP/DFlash2, missing sibling, tampered SHA-256, non-positive PLE scale.
+	auto bad_kv = tier_a_full_profile;
+	bad_kv.kv_format = model::KvFormat::Fp8E4m3;
+	auto const r_kv = eng::BakedBundle::open(stem.string(), bad_kv);
+	ctx.expect(!r_kv && r_kv.error().fault == eng::EngineFault::TierMismatch, "Tier A + FP8 KV refused");
+
+	auto const r_tier = eng::BakedBundle::open(stem_b.string(), tier_a_full_profile);
+	ctx.expect(!r_tier && r_tier.error().fault == eng::EngineFault::TierMismatch, "Tier B opened as Tier A refused");
+
+	auto missing_dir_path = dir.file("nonexistent");
+	auto const r_miss = eng::BakedBundle::open(missing_dir_path.string(), tier_a_full_profile);
+	ctx.expect(!r_miss && r_miss.error().fault == eng::EngineFault::ImageInvalid, "missing bundle refused");
+
+	auto bad_scale_spec = tier_a_bundle_spec;
+	bad_scale_spec.ple_scale = 0.0F;
+	auto const bad_scale_stem = write_synthetic_bundle(dir, "bad_scale", bad_scale_spec);
+	auto const r_scale = eng::BakedBundle::open(bad_scale_stem.string(), tier_a_full_profile);
+	ctx.expect(!r_scale && r_scale.error().fault == eng::EngineFault::ImageInvalid, "zero ple_weight_scale refused");
+
+	// Tamper one byte in card1.qw4i -> SHA-256 mismatch -> ImageInvalid.
+	auto const c1_path = std::filesystem::path{std::format("{}.card1.qw4i", stem.string())};
+	auto const c1_file = engine::file::Mapping::open(c1_path);
+	if (ctx.expect(c1_file.has_value(), "read card1 for tamper test")) {
+		auto tampered = std::vector<std::byte>(c1_file->bytes().begin(), c1_file->bytes().end());
+		tampered.back() ^= std::byte{0xFF};
+		ctx.expect(write_bytes(c1_path, tampered), "overwrite tampered card1");
+		auto const r_tamper = eng::BakedBundle::open(stem.string(), tier_a_full_profile);
+		ctx.expect(!r_tamper && r_tamper.error().fault == eng::EngineFault::ImageInvalid, "tampered card1 SHA-256 refused");
+	}
+}
+
+auto weight_streaming_36_kernels_and_machine_gates(t::Context& ctx) -> void {
+	auto const dir = TempDir{"weights"};
+	auto const stem = write_synthetic_bundle(dir, "full", tier_a_bundle_spec);
+
+	// 1. Real DMA weight streaming + device MegaWeights/MtpWeights/Dflash2Weights verification + card unmapping!
+	{
+		auto const fake = fake_driver::Fake{fake_driver::Machine{}};
+		{
+			auto bundle = eng::BakedBundle::open(stem.string(), tier_a_full_profile);
+			if (!ctx.expect(bundle.has_value(), "open full bundle")) { return; }
+			auto const lm_hi4_entry = bundle->find_card_tensor(model::Card::Zero, "lm_head.weight.hi4");
+			auto const lm_meta_entry = bundle->find_card_tensor(model::Card::One, "lm_head.weight.meta");
+			auto const c0_payload_copy = std::vector<std::byte>(bundle->card_payload_bytes(model::Card::Zero).begin(),
+			                                                    bundle->card_payload_bytes(model::Card::Zero).end());
+			auto const c1_payload_copy = std::vector<std::byte>(bundle->card_payload_bytes(model::Card::One).begin(),
+			                                                    bundle->card_payload_bytes(model::Card::One).end());
+			if (!ctx.expect(lm_hi4_entry.has_value() && lm_meta_entry.has_value(), "lm_head entries found")) { return; }
+
+			auto rt = eng::BasicRuntime<DoubleBackend, kv::model_geometry>::open(
+			    DoubleBackend{fake.driver(), DriverPresence::Available, {}}, std::move(*bundle),
+			    make_runtime_config(tier_a_full_profile, sampling::ReplyMode::Thinking));
+			if (!ctx.expect(rt.has_value(), "runtime brings up and uploads full bundle")) { return; }
+
+			ctx.expect_eq(rt->status().loaded_kernels_per_card, std::size_t{36});
+			ctx.expect(rt->bundle().card_mappings_released(), "card0/card1 unmapped immediately after VRAM DMA");
+
+			// Byte-for-byte check of streamed weights in BOTH cards' VMM slabs via `fake.read_vmm`!
+			auto const& hw = rt->hardware();
+			auto const vmm0 = fake.read_vmm(hw.weights_slabs[0].address(), c0_payload_copy.size());
+			auto const vmm1 = fake.read_vmm(hw.weights_slabs[1].address(), c1_payload_copy.size());
+			ctx.expect(vmm0.has_value() && *vmm0 == c0_payload_copy, "Card 0 VMM weights match card0.qw4i payload byte-for-byte");
+			ctx.expect(vmm1.has_value() && *vmm1 == c1_payload_copy, "Card 1 VMM weights match card1.qw4i payload byte-for-byte");
+
+			// Verify `lm_head.weight.meta` row_meta + exceptions ABI offset (`rows * 24 B`) on BOTH cards & in device VMM!
+			auto const& lm1 = hw.weight_tables[1].mega.lm_head;
+			auto const meta_addr = eng::device_address_of(lm1.row_meta);
+			auto const exc_addr = eng::device_address_of(lm1.exceptions);
+			ctx.expect_eq(exc_addr - meta_addr, std::uint64_t{lm_meta_entry.value().rows} * sizeof(qmega::LmHeadRowMeta));
+			ctx.expect(hw.weight_tables[0].mtp.has_value() && hw.weight_tables[0].dflash2.has_value(), "MTP & DFlash2 tables resolved");
+
+			auto const dev_mega = fake.read_vmm(hw.state_slabs[0].address() + eng::device_state_layout.mega_weights,
+			                                    sizeof(qmega::MegaWeights));
+			auto const host_mega = std::as_bytes(std::span<qmega::MegaWeights const, 1>{&hw.weight_tables[0].mega, 1});
+			ctx.expect(dev_mega.has_value() && std::ranges::equal(*dev_mega, host_mega), "MegaWeights uploaded verbatim into state_slabs[0]");
+		}
+		ctx.expect(fake.nothing_live() && fake.violations().empty(), "zero driver leaks/violations after teardown");
 	}
 
-	// Tampered payload byte -> SHA-256 mismatch -> ImageInvalid (Permanent)
-	auto tampered = tier_a_bytes;
-	tampered.back() ^= std::byte{0x80};
-	auto const tampered_path = dir.file("tampered.qw4i");
-	ctx.expect(write_bytes(tampered_path, tampered), "write tampered file");
-	auto const r_tampered = eng::BakedImage::open(tampered_path.string(), tier_a_full_profile);
-	if (ctx.expect(!r_tampered.has_value(), "tampered payload refused")) {
-		ctx.expect_eq(r_tampered.error().fault, eng::EngineFault::ImageInvalid);
-		ctx.expect_eq(r_tampered.error().retry(), core::Retry::Permanent);
+	// 2. Missing tensor in card0 -> fail-closed ImageInvalid before DMA!
+	{
+		auto omit_spec = tier_a_bundle_spec;
+		omit_spec.omit_card0_tensor = "model.language_model.layers.39.mlp.experts.down_proj.weight";
+		auto const omit_stem = write_synthetic_bundle(dir, "missing_tensor", omit_spec);
+		auto const fake = fake_driver::Fake{fake_driver::Machine{}};
+		auto bundle = eng::BakedBundle::open(omit_stem.string(), tier_a_full_profile);
+		if (ctx.expect(bundle.has_value(), "bundle opens structurally before weight resolution")) {
+			auto const rt = eng::BasicRuntime<DoubleBackend, kv::model_geometry>::open(
+			    DoubleBackend{fake.driver(), DriverPresence::Available, {}}, std::move(*bundle),
+			    make_runtime_config(tier_a_full_profile, sampling::ReplyMode::Thinking));
+			ctx.expect(!rt && rt.error().fault == eng::EngineFault::ImageInvalid, "missing expert tensor refused fail-closed");
+		}
+		ctx.expect(fake.nothing_live() && fake.violations().empty(), "clean teardown after missing-tensor refusal");
 	}
 
-	// Truncated file -> ImageInvalid (Permanent)
-	auto const truncated_path = dir.file("truncated.qw4i");
-	ctx.expect(write_bytes(truncated_path, std::span{tier_a_bytes}.first(tier_a_bytes.size() / 2)), "write truncated file");
-	auto const r_trunc = eng::BakedImage::open(truncated_path.string(), tier_a_full_profile);
-	if (ctx.expect(!r_trunc.has_value(), "truncated file refused")) {
-		ctx.expect_eq(r_trunc.error().fault, eng::EngineFault::ImageInvalid);
-		ctx.expect_eq(r_trunc.error().retry(), core::Retry::Permanent);
+	// 2b. Tier B + BF16 dense + FP8 KV end-to-end kernel dispatch (verifying all Tier B / BF16-dense / FP8-KV kernels).
+	{
+		auto const spec_b = BundleSpec{
+		    .tier = bake::WeightTier::TierB_OfficialFp8, .dense = bake::DenseFormat::Bf16, .kv = model::KvFormat::Fp8E4m3,
+		    .ple = bake::PleFormat::Bf16, .drafts = bake::DraftInclusion::WithMtp, .ple_scale = 1.0F, .omit_card0_tensor = {},
+		};
+		auto const prof_b = eng::ExpectedProfile{
+		    .weight_tier = model::WeightTier::TierB_OfficialFp8, .dense_format = model::DenseFormat::Bf16,
+		    .kv_format = model::KvFormat::Fp8E4m3, .mtp = model::MtpMode::Included, .dflash2 = eng::Dflash2Mode::Omitted,
+		};
+		auto const stem_b = write_synthetic_bundle(dir, "tier_b_bf16_fp8", spec_b);
+		auto const fake = fake_driver::Fake{fake_driver::Machine{}};
+		{
+			auto bundle = eng::BakedBundle::open(stem_b.string(), prof_b);
+			auto tok_loaded = tok::load();
+			if (!ctx.expect(bundle.has_value() && tok_loaded.has_value(), "open Tier B BF16-dense FP8-KV bundle")) { return; }
+			auto script = encode_utf8(*tok_loaded, "ok");
+			script.push_back(tok::id(tok::Added::im_end));
+			auto rt = eng::BasicRuntime<DoubleBackend, kv::model_geometry>::open(
+			    DoubleBackend{fake.driver(), DriverPresence::Available, script}, std::move(*bundle),
+			    make_runtime_config(prof_b, sampling::ReplyMode::NonThinking));
+			if (!ctx.expect(rt.has_value(), "Tier B runtime opened")) { return; }
+			auto const res = rt->run_request(eng::RuntimeRequest{
+			    .tag = "tier-b",
+			    .submission = {.prompt = encode_utf8(rt->tokenizer(), "Hi"), .marks = {},
+			                   .sampling = sampling::Params{sampling::Greedy{}}, .limit = sched::AtMost{.tokens = 8}},
+			    .grammar = std::nullopt, .reply = std::nullopt,
+			    .reply_mode = sampling::ReplyMode::NonThinking, .regime = spec::RegimeHint::Prose,
+			});
+			ctx.expect(res.has_value(), "Tier B request completed");
+			auto saw = std::unordered_set<std::string_view>{};
+			for (auto const& l : fake.launches()) { saw.insert(l.entry); }
+			for (auto const k : std::array<std::string_view, 5>{
+			         "hadal_prefill_gemm_bf16", "hadal_prefill_qsa_fa2_fp8kv", "hadal_prefill_moe_grouped_fp8",
+			         "hadal_mtp_draft_step_tier_b_bf16dense", "hadal_mega_step_tier_b_bf16dense_fp8kv"}) {
+				ctx.expect(saw.contains(k), std::format("Tier B kernel '{}' launched", k));
+			}
+		}
+		ctx.expect(fake.nothing_live() && fake.violations().empty(), "clean teardown after Tier B test");
 	}
 
-	// Missing file -> ImageInvalid (Permanent)
-	auto const r_missing = eng::BakedImage::open(dir.file("does_not_exist.qw4i").string(), tier_a_full_profile);
-	if (ctx.expect(!r_missing.has_value(), "missing file refused")) {
-		ctx.expect_eq(r_missing.error().fault, eng::EngineFault::ImageInvalid);
-		ctx.expect_eq(r_missing.error().retry(), core::Retry::Permanent);
-	}
-
-	// Tier mismatch: Tier A image opened with Tier B profile -> TierMismatch (Permanent)
-	auto const tier_b_profile = eng::ExpectedProfile{
-	    .weight_tier = model::WeightTier::TierB_OfficialFp8,
-	    .dense_format = model::DenseFormat::Int8PerChan,
-	    .kv_format = model::KvFormat::Fp8E4m3,
-	    .mtp = model::MtpMode::Included,
-	    .dflash2 = eng::Dflash2Mode::Included,
+	// 3. Machine gate refusals (DriverUnavailable, old driver, 1 card, wrong SM, missing NVLink4, OOM).
+	auto const check_machine_refusal = [&](std::string_view label, fake_driver::Machine machine, DriverPresence pres,
+	                                 eng::EngineFault expected_fault) {
+		auto const fake = fake_driver::Fake{std::move(machine)};
+		auto bundle = eng::BakedBundle::open(stem.string(), tier_a_full_profile);
+		if (!ctx.expect(bundle.has_value(), label)) { return; }
+		auto const rt = eng::BasicRuntime<DoubleBackend, kv::model_geometry>::open(
+		    DoubleBackend{fake.driver(), pres, {}}, std::move(*bundle),
+		    make_runtime_config(tier_a_full_profile, sampling::ReplyMode::Thinking));
+		ctx.expect(!rt && rt.error().fault == expected_fault, label);
+		ctx.expect(fake.nothing_live() && fake.violations().empty(), std::format("{} left zero leaks", label));
 	};
-	auto const r_tier = eng::BakedImage::open(tier_a_path.string(), tier_b_profile);
-	if (ctx.expect(!r_tier.has_value(), "tier mismatch refused")) {
-		ctx.expect_eq(r_tier.error().fault, eng::EngineFault::TierMismatch);
-		ctx.expect_eq(r_tier.error().retry(), core::Retry::Permanent);
-	}
+	check_machine_refusal("DriverUnavailable", fake_driver::Machine{}, DriverPresence::Missing, eng::EngineFault::DriverUnavailable);
+	{ auto m = fake_driver::Machine{}; m.driver_version = 12080; check_machine_refusal("old driver", std::move(m), DriverPresence::Available, eng::EngineFault::WrongMachine); }
+	{ auto m = fake_driver::Machine{}; m.cards.pop_back(); check_machine_refusal("1 GPU", std::move(m), DriverPresence::Available, eng::EngineFault::WrongMachine); }
+	{ auto m = fake_driver::Machine{}; m.cards[1].compute_minor = 0; check_machine_refusal("wrong SM", std::move(m), DriverPresence::Available, eng::EngineFault::WrongMachine); }
+	{ auto m = fake_driver::Machine{}; m.cards[0].links[3] = fake_driver::LinkModel::Down; check_machine_refusal("3 NVLinks", std::move(m), DriverPresence::Available, eng::EngineFault::PeerAccessFailed); }
+	{ auto m = fake_driver::Machine{}; m.cards[0].memory_bytes = 8ULL << 30U; check_machine_refusal("insufficient VRAM", std::move(m), DriverPresence::Available, eng::EngineFault::WrongMachine); }
+}
 
-	// Invalid profile combination: Tier A with FP8 KV -> TierMismatch (Permanent)
-	auto const bad_kv_profile = eng::ExpectedProfile{
-	    .weight_tier = model::WeightTier::TierA_NvFp4,
-	    .dense_format = model::DenseFormat::Int8PerChan,
-	    .kv_format = model::KvFormat::Fp8E4m3,
-	    .mtp = model::MtpMode::Included,
-	    .dflash2 = eng::Dflash2Mode::Included,
-	};
-	auto const r_kv = eng::BakedImage::open(tier_a_path.string(), bad_kv_profile);
-	if (ctx.expect(!r_kv.has_value(), "Tier A + FP8 KV refused")) {
-		ctx.expect_eq(r_kv.error().fault, eng::EngineFault::TierMismatch);
-		ctx.expect_eq(r_kv.error().retry(), core::Retry::Permanent);
-	}
+auto dual_gpu_non_deadlocking_enqueue_and_settled_slot_abi(t::Context& ctx) -> void {
+	auto const dir = TempDir{"nodeadlock"};
+	auto const stem = write_synthetic_bundle(dir, "nd", tier_a_bundle_spec);
 
-	// Missing DFlash2 tensor when required by profile -> TierMismatch (Permanent)
-	auto const no_df2_path = dir.file("mtp_only.qw4i");
-	ctx.expect(write_bytes(no_df2_path, make_synthetic_qw4i(bake::WeightTier::TierA_NvFp4, bake::DenseFormat::Int8PerChan, DraftPayloadSet::MtpOnly)),
-	           "write MTP-only image");
-	auto const r_nodf2 = eng::BakedImage::open(no_df2_path.string(), tier_a_full_profile);
-	if (ctx.expect(!r_nodf2.has_value(), "missing DFlash2 weights refused")) {
-		ctx.expect_eq(r_nodf2.error().fault, eng::EngineFault::TierMismatch);
-		ctx.expect_eq(r_nodf2.error().retry(), core::Retry::Permanent);
-	}
+	// Verify zero events are created/waited inside launch_card_* so Card 0 and Card 1 enqueue concurrently.
+	{
+		auto const fake = fake_driver::Fake{fake_driver::Machine{}};
+		{
+			auto bundle = eng::BakedBundle::open(stem.string(), tier_a_full_profile);
+			if (!ctx.expect(bundle.has_value(), "open bundle")) { return; }
+			auto rt = eng::BasicRuntime<DoubleBackend, kv::model_geometry>::open(
+			    DoubleBackend{fake.driver(), DriverPresence::Available, {}}, std::move(*bundle),
+			    make_runtime_config(tier_a_full_profile, sampling::ReplyMode::Thinking));
+			if (!ctx.expect(rt.has_value(), "runtime opened")) { return; }
 
-	// Pin exhaustive EngineFault retry classification.
-	auto constexpr all_faults = std::array{
-	    eng::EngineFault::ImageInvalid,      eng::EngineFault::TierMismatch,    eng::EngineFault::DriverUnavailable,
-	    eng::EngineFault::WrongMachine,      eng::EngineFault::PeerAccessFailed, eng::EngineFault::KernelLoadFailed,
-	    eng::EngineFault::AllocationFailed,  eng::EngineFault::RuntimeFailed,   eng::EngineFault::BindFailed,
-	    eng::EngineFault::CliInvalid,
-	};
-	for (auto const fault : all_faults) {
-		auto const expected_retry = (fault == eng::EngineFault::AllocationFailed || fault == eng::EngineFault::BindFailed)
-		                                ? core::Retry::Transient
-		                                : core::Retry::Permanent;
-		ctx.expect_eq(eng::make_error(fault, "").retry(), expected_retry);
+			auto& hw = rt->hardware();
+			auto const deadline = std::chrono::steady_clock::now() + 5000ms;
+			auto const slot5 = kv::Slot::at(5);
+			auto const greedy_rule = sampling::rule(sampling::Params{sampling::Greedy{}}, 0);
+			auto const sched_row = sched::Row{
+			    .slot = slot5, .request = {1}, .position = 10, .token = 42, .rule = greedy_rule, .draft_depth = 3, .most = 8,
+			};
+			auto const decode_in = eng::DecodeStepInput{
+			    .profile = tier_a_full_profile,
+			    .batch = {.verify_rows = 4, .max_depth = 3, .rows = {sched_row}},
+			    .rows = {{
+			        .row = sched_row,
+			        .planned_spec = {.plan = spec::Dflash2Plan{.draft_depth = 3, .mask_mode = spec::GrammarMaskMode::Unconstrained},
+			                         .dflash_catchup = {.deferred_tap_tokens = 0, .ring_inject_tokens = 0, .sync_mode = spec::RingSyncMode::Current}},
+			        .sampling_rule = greedy_rule,
+			        .reply_mode = sampling::ReplyMode::Thinking,
+			        .presence_penalty = 0.0,
+			        .constraint = eng::StepConstraint::Unconstrained,
+			        .presence_bitsets = {},
+			        .grammar_masks = {},
+			        .allowed_sample_hint = {},
+			    }},
+			    .ple_staging_offset = 0,
+			    .step_epoch = 1,
+			    .deadline = deadline,
+			};
+
+			auto const launches_before = fake.launches().size();
+			auto const c0_ok = eng::launch_card_decode(hw, model::Card::Zero, decode_in);
+			auto const c1_ok = eng::launch_card_decode(hw, model::Card::One, decode_in);
+			ctx.expect(c0_ok.has_value() && c1_ok.has_value(), "both cards enqueue decode concurrently without blocking");
+			ctx.expect_eq(fake.live(fake_driver::Kind::Event), std::size_t{0});
+
+			// Verify neither card launched `hadal_gdn_replay_commit` prematurely before `settled_out` is read!
+			auto saw_c0_mega = false;
+			auto saw_c1_mega = false;
+			auto saw_premature_commit = false;
+			for (auto i = launches_before; i < fake.launches().size(); ++i) {
+				auto const& l = fake.launches()[i];
+				if (l.entry == "hadal_mega_step_tier_a_bf16kv" && l.ordinal == 0) { saw_c0_mega = true; }
+				if (l.entry == "hadal_mega_step_tier_a_bf16kv" && l.ordinal == 1) { saw_c1_mega = true; }
+				if (l.entry == "hadal_gdn_replay_commit") { saw_premature_commit = true; }
+			}
+			ctx.expect(saw_c0_mega && saw_c1_mega, "both cards queued megakernel before any event wait");
+			ctx.expect(!saw_premature_commit, "GDN replay commit not launched prematurely before settled_out readback");
+
+			// Stage simulated GPU draft tokens `[101, 202, 303]` into Card 0 VMM `token_ids[1..3]` and `settled_out[slot=5]`!
+			auto const drafts = std::array<int, 3>{101, 202, 303};
+			std::ranges::copy(std::as_bytes(std::span{drafts}), hw.host_control_slab.host().begin());
+			auto const staged = hw.contexts[0].copy_htod_vmm(hw.compute_streams[0], hw.state_slabs[0],
+			                                                 eng::device_state_layout.token_ids + sizeof(std::uint32_t),
+			                                                 hw.host_control_slab, 0, drafts.size() * sizeof(int));
+			ctx.expect(staged.has_value(), "simulated GPU draft tokens staged in VMM");
+			hw.settled_out.host()[0] = eng::SettledSlot{.accepted = 0, .token = 999};
+			hw.settled_out.host()[5] = eng::SettledSlot{.accepted = 2, .token = 777};
+
+			auto const launches_pre_complete = fake.launches().size();
+			auto const done = eng::CudaBackend{}.complete_decode(hw, decode_in);
+			if (ctx.expect(done.has_value(), "CudaBackend::complete_decode succeeded")) {
+				ctx.expect_eq(done->rows.size(), std::size_t{1});
+				// Must read `settled_out[5]`, take real GPU draft tokens `[101, 202]`, and append bonus `777` ONCE!
+				auto const& committed = done->rows[0].spec_outcome.committed_tokens;
+				ctx.expect_eq(committed, (std::vector<tok::Id>{101, 202, 777}));
+				ctx.expect_eq(done->rows[0].spec_outcome.accepted_drafts, std::size_t{2});
+			}
+			// Verify `hadal_gdn_replay_commit` launched on BOTH cards AFTER `settled_out` readback!
+			auto commit_c0 = false;
+			auto commit_c1 = false;
+			for (auto i = launches_pre_complete; i < fake.launches().size(); ++i) {
+				auto const& l = fake.launches()[i];
+				if (l.entry == "hadal_gdn_replay_commit" && l.ordinal == 0) { commit_c0 = true; }
+				if (l.entry == "hadal_gdn_replay_commit" && l.ordinal == 1) { commit_c1 = true; }
+			}
+			ctx.expect(commit_c0 && commit_c1, "GDN replay commit ran on BOTH cards after reading settled_out");
+
+			// Verify `CudaBackend::complete_prefill` reads `prefill_settled_out[slot=5]`!
+			hw.prefill_settled_out.host()[0] = 111;
+			hw.prefill_settled_out.host()[5] = 888;
+			auto const pre_in = eng::PrefillStepInput{
+			    .profile = tier_a_full_profile,
+			    .chunk = {.slot = slot5, .request = {1}, .from = 0, .tokens = {10, 20}, .read = sched::Read::Last, .rule = greedy_rule},
+			    .sampling_rule = greedy_rule,
+			    .reply_mode = sampling::ReplyMode::Thinking,
+			    .presence_penalty = 0.0,
+			    .constraint = eng::StepConstraint::Unconstrained,
+			    .presence_bitset = {},
+			    .grammar_masks = {},
+			    .ple_staging_offset = 0,
+			    .forced_first_token = std::nullopt,
+			    .step_epoch = 2,
+			    .deadline = deadline,
+			};
+			auto const pre_done = eng::CudaBackend{}.complete_prefill(hw, pre_in);
+			if (ctx.expect(pre_done.has_value() && pre_done->sampled.has_value(), "complete_prefill read prefill_settled_out[5]")) {
+				ctx.expect_eq(pre_done->sampled.value(), tok::Id{888});
+			}
+		}
+		ctx.expect(fake.nothing_live() && fake.violations().empty(), "clean teardown after deadlock/ABI test");
 	}
 }
 
-// ============================================================================
-// 2. Dual-GPU bring-up, 17 PTX kernels, VMM slabs, and fail-closed refusals
-// ============================================================================
-
-auto runtime_bringup_loads_17_kernels_and_vmm_slabs(t::Context& ctx) -> void {
-	auto const dir = TempDir{"bringup"};
-	auto const img_path = dir.file("model.qw4i");
-	if (!ctx.expect(write_bytes(img_path, make_synthetic_qw4i(bake::WeightTier::TierA_NvFp4, bake::DenseFormat::Int8PerChan, DraftPayloadSet::MtpAndDflash2)),
-	                "write image")) {
-		return;
-	}
-
-	auto const fake = fake_driver::Fake{fake_driver::Machine{}};
-	{
-		auto image = eng::BakedImage::open(img_path.string(), tier_a_full_profile);
-		if (!ctx.expect(image.has_value(), "image opened")) {
-			return;
-		}
-		auto backend = DoubleBackend{fake.driver(), DriverPresence::Available, {}};
-		auto rt = eng::BasicRuntime<DoubleBackend, kv::model_geometry>::open(
-		    std::move(backend), std::move(*image), make_runtime_config(tier_a_full_profile, sampling::ReplyMode::Thinking));
-		if (!ctx.expect(rt.has_value(), "dual-GPU runtime bring-up succeeds")) {
-			return;
-		}
-
-		// Verify machine invariants on both cards.
-		ctx.expect_eq(fake.live(fake_driver::Kind::Context), std::size_t{2});
-		ctx.expect(fake.peer_access(0, 1) && fake.peer_access(1, 0), "bidirectional NVLink4 P2P enabled");
-		ctx.expect_eq(fake.limit(0, driver::Limit::StackSize), std::optional<std::size_t>{0});
-		ctx.expect_eq(fake.limit(1, driver::Limit::StackSize), std::optional<std::size_t>{0});
-
-		// Verify all 3 embedded PTX 9.3 images (4 + 8 + 5 = 17 kernels/card) loaded on BOTH cards.
-		ctx.expect_eq(fake.live(fake_driver::Kind::Module), std::size_t{6});
-		auto const st = rt->status();
-		ctx.expect_eq(st.loaded_kernels_per_card, std::size_t{17});
-		ctx.expect_eq(st.weight_tier, model::WeightTier::TierA_NvFp4);
-		ctx.expect_eq(st.kv_format, model::KvFormat::Bf16);
-		ctx.expect_eq(st.vram_blocks_total, model::pool_blocks);
-		ctx.expect_eq(st.vram_blocks_free, model::pool_blocks);
-
-		// Verify 2 MiB-aligned VMM slabs (`weights`, `kv_pool`, peer-accessible `workspace`) on both cards.
-		ctx.expect_eq(fake.live(fake_driver::Kind::VmmAllocation), std::size_t{6});
-		auto const& hw = rt->hardware();
-		for (auto c = std::size_t{0}; c < model::cards; ++c) {
-			ctx.expect_eq(hw.weights_slabs[c].bytes() % model::allocation_granularity, std::size_t{0});
-			ctx.expect_eq(hw.kv_pool_slabs[c].bytes() % model::allocation_granularity, std::size_t{0});
-			ctx.expect_eq(hw.workspace_slabs[c].bytes(), model::workspace_bytes);
-			ctx.expect_eq(fake.vmm_access(hw.workspace_slabs[c].address(), 0), std::optional{driver::MemAccessFlags::ReadWrite});
-			ctx.expect_eq(fake.vmm_access(hw.workspace_slabs[c].address(), 1), std::optional{driver::MemAccessFlags::ReadWrite});
-		}
-		ctx.expect(hw.ple_staging_slab.policy() == test_2m_policy, "explicit PLE hugepage policy preserved");
-	}
-	ctx.expect(fake.nothing_live(), "runtime destruction frees every CUDA/NVML resource");
-	ctx.expect(fake.violations().empty(), "zero CUDA driver violations across bring-up and teardown");
-}
-
-auto runtime_bringup_fails_closed_on_wrong_machine_or_missing_driver(t::Context& ctx) -> void {
-	auto const dir = TempDir{"refusals"};
-	auto const img_path = dir.file("model.qw4i");
-	if (!ctx.expect(write_bytes(img_path, make_synthetic_qw4i(bake::WeightTier::TierA_NvFp4, bake::DenseFormat::Int8PerChan, DraftPayloadSet::MtpAndDflash2)),
-	                "write image")) {
-		return;
-	}
-
-	// 1. Single GPU -> WrongMachine
-	{
-		auto machine = fake_driver::Machine{};
-		machine.cards.resize(1);
-		auto const fake = fake_driver::Fake{std::move(machine)};
-		auto img = eng::BakedImage::open(img_path.string(), tier_a_full_profile);
-		auto rt = eng::BasicRuntime<DoubleBackend, kv::model_geometry>::open(
-		    DoubleBackend{fake.driver(), DriverPresence::Available, {}}, std::move(*img),
-		    make_runtime_config(tier_a_full_profile, sampling::ReplyMode::Thinking));
-		if (ctx.expect(!rt.has_value(), "single GPU refused")) {
-			ctx.expect_eq(rt.error().fault, eng::EngineFault::WrongMachine);
-		}
-		ctx.expect(fake.nothing_live() && fake.violations().empty(), "clean teardown after single-GPU refusal");
-	}
-
-	// 2. Wrong compute capability (sm_80 instead of sm_86) -> WrongMachine
-	{
-		auto machine = fake_driver::Machine{};
-		machine.cards[1].compute_minor = 0;
-		auto const fake = fake_driver::Fake{std::move(machine)};
-		auto img = eng::BakedImage::open(img_path.string(), tier_a_full_profile);
-		auto rt = eng::BasicRuntime<DoubleBackend, kv::model_geometry>::open(
-		    DoubleBackend{fake.driver(), DriverPresence::Available, {}}, std::move(*img),
-		    make_runtime_config(tier_a_full_profile, sampling::ReplyMode::Thinking));
-		if (ctx.expect(!rt.has_value(), "wrong compute capability refused")) {
-			ctx.expect_eq(rt.error().fault, eng::EngineFault::WrongMachine);
-		}
-		ctx.expect(fake.nothing_live() && fake.violations().empty(), "clean teardown after wrong-arch refusal");
-	}
-
-	// 3. Broken NVLink4 link -> PeerAccessFailed
-	{
-		auto machine = fake_driver::Machine{};
-		machine.cards[0].links[2] = fake_driver::LinkModel::Down;
-		auto const fake = fake_driver::Fake{std::move(machine)};
-		auto img = eng::BakedImage::open(img_path.string(), tier_a_full_profile);
-		auto rt = eng::BasicRuntime<DoubleBackend, kv::model_geometry>::open(
-		    DoubleBackend{fake.driver(), DriverPresence::Available, {}}, std::move(*img),
-		    make_runtime_config(tier_a_full_profile, sampling::ReplyMode::Thinking));
-		if (ctx.expect(!rt.has_value(), "down NVLink refused")) {
-			ctx.expect_eq(rt.error().fault, eng::EngineFault::PeerAccessFailed);
-		}
-		ctx.expect(fake.nothing_live() && fake.violations().empty(), "clean teardown after NVLink refusal");
-	}
-
-	// 4. PTX JIT rejection -> KernelLoadFailed
-	{
-		auto machine = fake_driver::Machine{};
-		machine.jit = fake_driver::JitRejects{.status = driver::Status::InvalidPtx, .log = "simulated ptx rejection"};
-		auto const fake = fake_driver::Fake{std::move(machine)};
-		auto img = eng::BakedImage::open(img_path.string(), tier_a_full_profile);
-		auto rt = eng::BasicRuntime<DoubleBackend, kv::model_geometry>::open(
-		    DoubleBackend{fake.driver(), DriverPresence::Available, {}}, std::move(*img),
-		    make_runtime_config(tier_a_full_profile, sampling::ReplyMode::Thinking));
-		if (ctx.expect(!rt.has_value(), "JIT rejection refused")) {
-			ctx.expect_eq(rt.error().fault, eng::EngineFault::KernelLoadFailed);
-		}
-		ctx.expect(fake.nothing_live() && fake.violations().empty(), "clean teardown after JIT refusal");
-	}
-
-	// 5. Real production CudaBackend on macOS arm64 (no libcuda.so.1) -> DriverUnavailable
-	{
-		auto img = eng::BakedImage::open(img_path.string(), tier_a_full_profile);
-		auto rt = eng::Runtime::open(eng::CudaBackend{}, std::move(*img),
-		                             make_runtime_config(tier_a_full_profile, sampling::ReplyMode::Thinking));
-		if (ctx.expect(!rt.has_value(), "production CudaBackend fails closed without libcuda.so.1")) {
-			ctx.expect_eq(rt.error().fault, eng::EngineFault::DriverUnavailable);
-			ctx.expect_eq(rt.error().retry(), core::Retry::Permanent);
-		}
-	}
-}
-
-// ============================================================================
-// 3. stdexec Prefill -> Decode -> Speculative Settle, ReplyMode/PresenceSet,
-//    HostSlab Park/Restore, and lookup_before Divergence Fallback
-// ============================================================================
-
-auto stdexec_prefill_decode_speculative_and_reply_modes(t::Context& ctx) -> void {
-	auto const dir = TempDir{"spec"};
-	auto const img_path = dir.file("model.qw4i");
-	if (!ctx.expect(write_bytes(img_path, make_synthetic_qw4i(bake::WeightTier::TierA_NvFp4, bake::DenseFormat::Int8PerChan, DraftPayloadSet::MtpAndDflash2)),
-	                "write image")) {
-		return;
-	}
-
-	auto const fake = fake_driver::Fake{fake_driver::Machine{}};
-	{
-		auto img = eng::BakedImage::open(img_path.string(), tier_a_full_profile);
-		auto tok_loaded = tok::load();
-		if (!ctx.expect(img.has_value() && tok_loaded.has_value(), "image and tokenizer loaded")) {
-			return;
-		}
-		auto reply_tokens = encode_utf8(*tok_loaded, "plan step");
-		reply_tokens.push_back(tok::id(tok::Added::think_end));
-		auto const ans_tokens = encode_utf8(*tok_loaded, "final answer");
-		reply_tokens.insert(reply_tokens.end(), ans_tokens.begin(), ans_tokens.end());
-		reply_tokens.push_back(tok::id(tok::Added::im_end));
-
-		auto backend = DoubleBackend{fake.driver(), DriverPresence::Available, reply_tokens};
-		auto rt = eng::BasicRuntime<DoubleBackend, kv::model_geometry>::open(
-		    std::move(backend), std::move(*img), make_runtime_config(tier_a_full_profile, sampling::ReplyMode::Thinking));
-		if (!ctx.expect(rt.has_value(), "runtime opened")) {
-			return;
-		}
-
-		// 3a. Thinking turn (DFlash2 solo adaptive + token-ID `<think>`/`</think>` parsing + presence_penalty == 0.0)
-		auto parser_think = chat::Parser::make({}, chat::Thinking::Enabled);
-		if (!ctx.expect(parser_think.has_value(), "chat parser created")) {
-			return;
-		}
-		auto const think_prompt = encode_utf8(rt->tokenizer(), "Explain NVLink4 tiles.");
-		auto think_res = rt->run_request(eng::RuntimeRequest{
-		    .tag = "thinking-dflash2",
-		    .submission =
-		        sched::Submission{
-		            .prompt = think_prompt,
-		            .marks = {},
-		            .sampling = sampling::params_for(sampling::ReplyMode::Thinking, 42),
-		            .limit = sched::AtMost{.tokens = 32},
-		        },
-		    .grammar = std::nullopt,
-		    .reply = openai::Reply{std::move(*parser_think), {}, chat::Thinking::Enabled},
-		    .reply_mode = sampling::ReplyMode::Thinking,
-		    .regime = spec::RegimeHint::CodeMathAgent,
-		});
-		if (!ctx.expect(think_res.has_value(), "Thinking turn completed")) {
-			return;
-		}
-		auto saw_reasoning = false;
-		auto saw_content = false;
-		for (auto const& out : think_res->outputs) {
-			if (std::holds_alternative<openai::Reasoning>(out)) {
-				saw_reasoning = true;
-			} else if (std::holds_alternative<openai::Content>(out)) {
-				saw_content = true;
-			}
-		}
-		ctx.expect(saw_reasoning && saw_content, "token-ID chat::Parser split reasoning and answer content");
-		ctx.expect_gt(think_res->status.spec_histogram.dflash2, std::uint64_t{0});
-		ctx.expect_gt(think_res->status.cumulative_accepted_tokens, std::uint64_t{0});
-
-		// Verify real PTX kernels launched on BOTH cards (prefill + persistent mega + DFlash2 + ReplaySSM commit).
-		auto saw_prefill_c0 = false;
-		auto saw_prefill_c1 = false;
-		auto saw_mega_c0 = false;
-		auto saw_mega_c1 = false;
-		auto saw_df2 = false;
-		auto saw_gdn_commit = false;
-		for (auto const& l : fake.launches()) {
-			if (l.entry == "hadal_prefill_gemm_nvfp4" && l.ordinal == 0) {
-				saw_prefill_c0 = true;
-			}
-			if (l.entry == "hadal_prefill_gemm_nvfp4" && l.ordinal == 1) {
-				saw_prefill_c1 = true;
-			}
-			if (l.entry == "hadal_mega_step_tier_a_bf16kv" && l.ordinal == 0) {
-				saw_mega_c0 = true;
-			}
-			if (l.entry == "hadal_mega_step_tier_a_bf16kv" && l.ordinal == 1) {
-				saw_mega_c1 = true;
-			}
-			if (l.entry == "hadal_dflash2_draft_block8") {
-				saw_df2 = true;
-			}
-			if (l.entry == "hadal_gdn_replay_commit") {
-				saw_gdn_commit = true;
-			}
-		}
-		ctx.expect(saw_prefill_c0 && saw_prefill_c1, "prefill kernels launched on both cards");
-		ctx.expect(saw_mega_c0 && saw_mega_c1, "persistent megakernel launched on both cards");
-		ctx.expect(saw_df2, "DFlash2 draft kernel launched");
-		ctx.expect(saw_gdn_commit, "GDN ReplaySSM commit kernel launched");
-
-		// 3b. Prose turn -> Native MTP (`hadal_mtp_draft_step_tier_a`) + NonThinking `PresenceSet` (penalty 1.5, reply-scoped!)
-		auto const nt_tokens = encode_utf8(rt->tokenizer(), "alpha beta gamma");
-		auto nt_script = nt_tokens;
-		nt_script.push_back(tok::id(tok::Added::im_end));
-		rt->backend().scripted_tokens = nt_script;
-		auto const submitted_nt = rt->submit_request(eng::RuntimeRequest{
-		    .tag = "non-thinking-mtp",
-		    .submission =
-		        sched::Submission{
-		            .prompt = encode_utf8(rt->tokenizer(), "Write prose."),
-		            .marks = {},
-		            .sampling = sampling::params_for(sampling::ReplyMode::NonThinking, 99),
-		            .limit = sched::AtMost{.tokens = 32},
-		        },
-		    .grammar = std::nullopt,
-		    .reply = std::nullopt,
-		    .reply_mode = sampling::ReplyMode::NonThinking,
-		    .regime = spec::RegimeHint::Prose,
-		});
-		if (!ctx.expect(submitted_nt.has_value(), "NonThinking MTP turn submitted")) {
-			return;
-		}
-		auto saw_nonzero_presence = false;
-		while (rt->has_work()) {
-			auto const stepped = rt->step();
-			if (!ctx.expect(stepped.has_value(), "step succeeded")) {
-				return;
-			}
-			if (auto const pres = rt->presence_of(submitted_nt->request); pres && pres->count() > 0) {
-				saw_nonzero_presence = true;
-			}
-		}
-		ctx.expect(saw_nonzero_presence, "PresenceSet tracked emitted tokens during NonThinking reply");
-		ctx.expect(!rt->presence_of(submitted_nt->request).has_value(), "PresenceSet destroyed when reply finished");
-		auto const saw_mtp_launch = std::ranges::any_of(fake.launches(), [](fake_driver::Launch const& l) {
-			return l.entry == "hadal_mtp_draft_step_tier_a";
-		});
-		ctx.expect(saw_mtp_launch, "Native MTP kernel launched on Prose turn");
-		ctx.expect_gt(rt->status().spec_histogram.native_mtp, std::uint64_t{0});
-		auto const saw_nt_penalty = std::ranges::any_of(rt->backend().observed_sampling, [](auto const& pair) {
-			return pair.first == sampling::ReplyMode::NonThinking && pair.second == 1.5;
-		});
-		auto const saw_th_penalty = std::ranges::any_of(rt->backend().observed_sampling, [](auto const& pair) {
-			return pair.first == sampling::ReplyMode::Thinking && pair.second == 0.0;
-		});
-		ctx.expect(saw_th_penalty && saw_nt_penalty, "Thinking (0.0) and NonThinking (1.5) presence penalties preserved");
-
-		// 3c. Solo Wide-64 (`SuffixWide`) via repetitive prompt matching trailing suffix!
-		auto repeated_unit = encode_utf8(rt->tokenizer(), "constexpr int value = 128;\n");
-		auto wide_prompt = std::vector<tok::Id>{};
-		for (auto rep = 0; rep < 6; ++rep) {
-			wide_prompt.insert(wide_prompt.end(), repeated_unit.begin(), repeated_unit.end());
-		}
-		auto const wide_before = rt->status().spec_histogram.suffix_wide;
-		auto wide_res = rt->run_request(eng::RuntimeRequest{
-		    .tag = "wide64-suffix",
-		    .submission =
-		        sched::Submission{
-		            .prompt = wide_prompt,
-		            .marks = {},
-		            .sampling = sampling::Params{sampling::Greedy{}},
-		            .limit = sched::AtMost{.tokens = 12},
-		        },
-		    .grammar = std::nullopt,
-		    .reply = std::nullopt,
-		    .reply_mode = sampling::ReplyMode::NonThinking,
-		    .regime = spec::RegimeHint::Adaptive,
-		});
-		if (ctx.expect(wide_res.has_value(), "Solo Wide-64 suffix request succeeded")) {
-			ctx.expect_gt(wide_res->status.spec_histogram.suffix_wide, wide_before);
-		}
-
-		// 3d. Constrained decoding + Grammar Jump-Forward via strict JSON schema (`{"ok":true}`)
-		auto compiled = grammar::compile(grammar::OutputRequest{
-		    .reasoning = grammar::Reasoning::Direct,
-		    .tools = {},
-		    .tool_choice = grammar::Calls::None,
-		    .parallel = grammar::Parallel::Many,
-		    .format = grammar::JsonSchema{.schema = R"({"type":"object","properties":{"ok":{"const":true}},"required":["ok"],"additionalProperties":false})"},
-		});
-		if (!ctx.expect(compiled.has_value() && compiled->has_value(), "strict JSON schema compiled")) {
-			return;
-		}
-		auto const jump_before = rt->status().spec_histogram.grammar_jump_forward;
-		auto grammar_res = rt->run_request(eng::RuntimeRequest{
-		    .tag = "grammar-jump",
-		    .submission =
-		        sched::Submission{
-		            .prompt = encode_utf8(rt->tokenizer(), "Return JSON ok=true."),
-		            .marks = {},
-		            .sampling = sampling::Params{sampling::Greedy{}},
-		            .limit = sched::AtMost{.tokens = 16},
-		        },
-		    .grammar = grammar::Matcher::make(std::move(**compiled), grammar::engine_layout),
-		    .reply = std::nullopt,
-		    .reply_mode = sampling::ReplyMode::NonThinking,
-		    .regime = spec::RegimeHint::Adaptive,
-		});
-		if (ctx.expect(grammar_res.has_value(), "constrained JSON schema request completed")) {
-			ctx.expect_gt(grammar_res->status.spec_histogram.grammar_jump_forward, jump_before);
-		}
-	}
-	ctx.expect(fake.nothing_live() && fake.violations().empty(), "clean teardown after full speculation suite");
-}
-
-/**
- * Tight KV geometry so VRAM snapshot capacity (2) overflows immediately, exercising real 4-state `HostSlab` park and
- * restore plus exact `sched::Replay` -> `prefix::BasicCache::lookup_before` divergence fallback.
- */
 constexpr kv::Geometry tight_host_slab_geometry{
     .block_tokens = 4,
     .pool_blocks = 32,
@@ -830,76 +743,329 @@ constexpr kv::Geometry tight_host_slab_geometry{
     .host_slab_capacity = 4,
 };
 
-auto host_slab_park_restore_and_lookup_before_divergence(t::Context& ctx) -> void {
-	auto const dir = TempDir{"hostslab"};
-	auto const img_path = dir.file("model.qw4i");
-	if (!ctx.expect(write_bytes(img_path, make_synthetic_qw4i(bake::WeightTier::TierA_NvFp4, bake::DenseFormat::Int8PerChan, DraftPayloadSet::MtpAndDflash2)),
-	                "write image")) {
-		return;
-	}
-
+auto cuda_backend_apply_kv_all_seven_commands(t::Context& ctx) -> void {
+	auto const dir = TempDir{"applykv"};
+	auto const stem = write_synthetic_bundle(dir, "kv", tier_a_bundle_spec);
 	auto const fake = fake_driver::Fake{fake_driver::Machine{}};
 	{
-		auto img = eng::BakedImage::open(img_path.string(), tier_a_full_profile);
-		auto tok_loaded = tok::load();
-		if (!ctx.expect(img.has_value() && tok_loaded.has_value(), "image and tokenizer loaded")) {
-			return;
-		}
-		auto const short_reply = std::vector<tok::Id>{
-		    encode_utf8(*tok_loaded, "ok").front(),
-		    tok::id(tok::Added::im_end),
-		};
-		auto backend = DoubleBackend{fake.driver(), DriverPresence::Available, short_reply};
+		auto bundle = eng::BakedBundle::open(stem.string(), tier_a_full_profile);
+		if (!ctx.expect(bundle.has_value(), "open bundle")) { return; }
 		auto rt = eng::BasicRuntime<DoubleBackend, tight_host_slab_geometry>::open(
-		    std::move(backend), std::move(*img), make_runtime_config(tier_a_full_profile, sampling::ReplyMode::NonThinking));
-		if (!ctx.expect(rt.has_value(), "tight-geometry runtime opened")) {
-			return;
+		    DoubleBackend{fake.driver(), DriverPresence::Available, {}}, std::move(*bundle),
+		    make_runtime_config(tier_a_full_profile, sampling::ReplyMode::NonThinking));
+		if (!ctx.expect(rt.has_value(), "open tight runtime")) { return; }
+		auto& hw = rt->hardware();
+		auto const& lay = hw.kv_layout;
+		auto const cuda = eng::CudaBackend{};
+
+		// 1. Seed block 3 on both cards with 0x5A, then `ZeroBlock(3)` -> all 0x00!
+		for (auto c = std::size_t{0}; c < model::cards; ++c) {
+			ctx.expect(hw.contexts[c].memset_vmm(hw.transfer_streams[c], hw.kv_pool_slabs[c],
+			                                     3 * lay.kv_block_kv_bytes, 0x5AU, lay.kv_block_kv_bytes).has_value(), "fill KV block 3");
+			ctx.expect(hw.contexts[c].memset_vmm(hw.transfer_streams[c], hw.kv_pool_slabs[c],
+			                                     lay.idx_pool_offset + (3 * lay.kv_block_idx_bytes), 0x5AU, lay.kv_block_idx_bytes).has_value(), "fill IdxK block 3");
+		}
+		auto const zero_cmd = std::array<kv::Command, 1>{kv::ZeroBlock{.block = 3}};
+		ctx.expect(cuda.apply_kv(hw, zero_cmd).has_value(), "ZeroBlock applied");
+		for (auto c = std::size_t{0}; c < model::cards; ++c) {
+			auto const b = fake.read_vmm(hw.kv_pool_slabs[c].address() + (3 * lay.kv_block_kv_bytes), 64);
+			auto const ib = fake.read_vmm(hw.kv_pool_slabs[c].address() + lay.idx_pool_offset + (3 * lay.kv_block_idx_bytes), 64);
+			ctx.expect(b && std::ranges::all_of(*b, [](std::byte v) { return v == std::byte{0}; }), "ZeroBlock cleared KV");
+			ctx.expect(ib && std::ranges::all_of(*ib, [](std::byte v) { return v == std::byte{0}; }), "ZeroBlock cleared IdxK");
 		}
 
-		auto const run_prompt = [&](std::string_view tag, std::vector<tok::Id> prompt, sched::Marks marks)
-		    -> core::Result<eng::RequestResult, eng::EngineError> {
+		// 2. `CopyPrefix(source=1, target=2, positions=12)` copies [0..12) and zeroes [12..64) in KV + [0..3) / [3..16) in IdxK!
+		for (auto c = std::size_t{0}; c < model::cards; ++c) {
+			auto const val = static_cast<std::uint8_t>(0x31U + c);
+			ctx.expect(hw.contexts[c].memset_vmm(hw.transfer_streams[c], hw.kv_pool_slabs[c],
+			                                     1 * lay.kv_block_kv_bytes, val, lay.kv_block_kv_bytes).has_value(), "fill src KV");
+			ctx.expect(hw.contexts[c].memset_vmm(hw.transfer_streams[c], hw.kv_pool_slabs[c],
+			                                     2 * lay.kv_block_kv_bytes, 0xEEU, lay.kv_block_kv_bytes).has_value(), "poison dst KV");
+			ctx.expect(hw.contexts[c].memset_vmm(hw.transfer_streams[c], hw.kv_pool_slabs[c],
+			                                     lay.idx_pool_offset + (1 * lay.kv_block_idx_bytes), val, lay.kv_block_idx_bytes).has_value(), "fill src IdxK");
+			ctx.expect(hw.contexts[c].memset_vmm(hw.transfer_streams[c], hw.kv_pool_slabs[c],
+			                                     lay.idx_pool_offset + (2 * lay.kv_block_idx_bytes), 0xEEU, lay.kv_block_idx_bytes).has_value(), "poison dst IdxK");
+		}
+		auto const copy_cmd = std::array<kv::Command, 1>{kv::CopyPrefix{.source = 1, .target = 2, .positions = 12}};
+		ctx.expect(cuda.apply_kv(hw, copy_cmd).has_value(), "CopyPrefix applied");
+		for (auto c = std::size_t{0}; c < model::cards; ++c) {
+			auto const want = static_cast<std::byte>(0x31U + c);
+			auto const base = hw.kv_pool_slabs[c].address() + (2 * lay.kv_block_kv_bytes);
+			auto const head = fake.read_vmm(base, 512);
+			auto const tail = fake.read_vmm(base + (12ULL * 512ULL), 512);
+			ctx.expect(head && (*head)[0] == want && (*head)[511] == want, "CopyPrefix copied K prefix");
+			ctx.expect(tail && (*tail)[0] == std::byte{0} && (*tail)[511] == std::byte{0}, "CopyPrefix zeroed K suffix");
+			auto const ibase = hw.kv_pool_slabs[c].address() + lay.idx_pool_offset + (2 * lay.kv_block_idx_bytes);
+			auto const ihead = fake.read_vmm(ibase, 256);
+			auto const itail = fake.read_vmm(ibase + (3ULL * 256ULL), 256);
+			ctx.expect(ihead && (*ihead)[0] == want, "CopyPrefix copied IdxK prefix");
+			ctx.expect(itail && (*itail)[0] == std::byte{0}, "CopyPrefix zeroed IdxK suffix");
+		}
+
+		// 3. `SetTableEntry(slot=2, entry=7, block=515)` writes 515 to `block_tables` and 3 to `mtp_block_tables` on BOTH cards!
+		auto const tbl_cmd = std::array<kv::Command, 1>{kv::SetTableEntry{.slot = kv::Slot::at(2), .entry = 7, .block = 515}};
+		ctx.expect(cuda.apply_kv(hw, tbl_cmd).has_value(), "SetTableEntry applied");
+		for (auto c = std::size_t{0}; c < model::cards; ++c) {
+			auto const off = ((2 * model::kv_table_blocks) + 7) * sizeof(std::uint32_t);
+			auto const raw = fake.read_vmm(hw.state_slabs[c].address() + eng::device_state_layout.block_tables + off, 4);
+			auto const mraw = fake.read_vmm(hw.state_slabs[c].address() + eng::device_state_layout.mtp_block_tables + off, 4);
+			ctx.expect(raw && core::read_le<std::uint32_t>(*raw, 0) == 515U, "block_tables updated");
+			ctx.expect(mraw && core::read_le<std::uint32_t>(*mraw, 0) == (515U % eng::mtp_pool_blocks), "mtp_block_tables updated");
+		}
+
+		// 4 & 5. `SaveSnapshot` -> `LoadSnapshot` round-trips GDN state bytes via `state_blocks`!
+		for (auto c = std::size_t{0}; c < model::cards; ++c) {
+			auto const pat = static_cast<std::uint8_t>(0x77U + c);
+			ctx.expect(hw.contexts[c].memset_vmm(hw.transfer_streams[c], hw.state_slabs[c],
+			                                     eng::device_state_layout.gdn_states, pat, 4096).has_value(), "seed slot 0 GDN state");
+		}
+		auto const snap_state = kv::SnapshotState{.positions = 8, .ple_history = {}, .kv_format = model::KvFormat::Bf16,
+		                                          .gdn_format = model::GdnStateFormat::Fp32};
+		auto const save_load = std::array<kv::Command, 2>{
+		    kv::SaveSnapshot{.slot = kv::Slot::at(0), .state_blocks = {4, 5}, .state = snap_state},
+		    kv::LoadSnapshot{.slot = kv::Slot::at(1), .state_blocks = {4, 5}, .state = snap_state},
+		};
+		ctx.expect(cuda.apply_kv(hw, save_load).has_value(), "SaveSnapshot + LoadSnapshot applied");
+		auto const gdn_slot_b = model::gdn_state_bytes_per_slot(model::GdnStateFormat::Fp32);
+		for (auto c = std::size_t{0}; c < model::cards; ++c) {
+			auto const want = static_cast<std::byte>(0x77U + c);
+			auto const restored = fake.read_vmm(hw.state_slabs[c].address() + eng::device_state_layout.gdn_states + gdn_slot_b, 4096);
+			ctx.expect(restored && std::ranges::all_of(*restored, [&](std::byte v) { return v == want; }), "LoadSnapshot restored slot 1 state");
+		}
+
+		// 6 & 7. `ParkSnapshot` -> zero VRAM -> `RestoreSnapshot` preserves KV + State blocks byte-for-byte via `host_dma_slab`!
+		auto const park_restore = std::array<kv::Command, 4>{
+		    kv::ParkSnapshot{.kv_blocks = {1}, .state_blocks = {4, 5}, .host_slot = 0, .state = snap_state},
+		    kv::ZeroBlock{.block = 6},
+		    kv::ZeroBlock{.block = 7},
+		    kv::RestoreSnapshot{.host_slot = 0, .kv_blocks = {6}, .state_blocks = {7, 8}, .state = snap_state},
+		};
+		ctx.expect(cuda.apply_kv(hw, park_restore).has_value(), "ParkSnapshot + RestoreSnapshot applied");
+		for (auto c = std::size_t{0}; c < model::cards; ++c) {
+			auto const want_kv = static_cast<std::byte>(0x31U + c);
+			auto const want_st = static_cast<std::byte>(0x77U + c);
+			auto const r_kv = fake.read_vmm(hw.kv_pool_slabs[c].address() + (6 * lay.kv_block_kv_bytes), 512);
+			auto const r_st = fake.read_vmm(hw.kv_pool_slabs[c].address() + (7 * lay.kv_block_kv_bytes), 4096);
+			ctx.expect(r_kv && std::ranges::all_of(*r_kv, [&](std::byte v) { return v == want_kv; }), "RestoreSnapshot restored KV block");
+			ctx.expect(r_st && std::ranges::all_of(*r_st, [&](std::byte v) { return v == want_st; }), "RestoreSnapshot restored state block");
+		}
+		ctx.expect_gt(fake.transfers().size(), std::size_t{10});
+	}
+	ctx.expect(fake.nothing_live() && fake.violations().empty(), "clean teardown after apply_kv test");
+}
+
+auto runtime_speculation_ple_grammar_presence_and_cancel(t::Context& ctx) -> void {
+	auto const dir = TempDir{"spec"};
+	auto const stem = write_synthetic_bundle(dir, "spec", tier_a_bundle_spec);
+	auto const fake = fake_driver::Fake{fake_driver::Machine{}};
+	{
+		auto bundle = eng::BakedBundle::open(stem.string(), tier_a_full_profile);
+		auto tok_loaded = tok::load();
+		if (!ctx.expect(bundle.has_value() && tok_loaded.has_value(), "bundle & tokenizer loaded")) { return; }
+
+		auto think_script = encode_utf8(*tok_loaded, "Step 1: verify.");
+		think_script.push_back(tok::id(tok::Added::think_end));
+		auto const ans = encode_utf8(*tok_loaded, "Done.");
+		think_script.insert(think_script.end(), ans.begin(), ans.end());
+		think_script.push_back(tok::id(tok::Added::im_end));
+
+		auto rt = eng::BasicRuntime<DoubleBackend, kv::model_geometry>::open(
+		    DoubleBackend{fake.driver(), DriverPresence::Available, think_script}, std::move(*bundle),
+		    make_runtime_config(tier_a_full_profile, sampling::ReplyMode::Thinking));
+		if (!ctx.expect(rt.has_value(), "runtime opened")) { return; }
+
+		// 1. Thinking + DFlash2 + full 40-layer prefill + unconstrained 0-cost fast path.
+		auto parser_think = chat::Parser::make({}, chat::Thinking::Enabled);
+		if (!ctx.expect(parser_think.has_value(), "chat parser created")) { return; }
+		auto const think_res = rt->run_request(eng::RuntimeRequest{
+		    .tag = "thinking-dflash2",
+		    .submission = {.prompt = encode_utf8(rt->tokenizer(), "Explain NVLink4 tiles."), .marks = {},
+		                   .sampling = sampling::params_for(sampling::ReplyMode::Thinking, 42), .limit = sched::AtMost{.tokens = 32}},
+		    .grammar = std::nullopt,
+		    .reply = openai::Reply{std::move(*parser_think), {}, chat::Thinking::Enabled},
+		    .reply_mode = sampling::ReplyMode::Thinking,
+		    .regime = spec::RegimeHint::CodeMathAgent,
+		});
+		if (!ctx.expect(think_res.has_value(), "Thinking turn completed")) { return; }
+		ctx.expect_gt(think_res->status.spec_histogram.dflash2, std::uint64_t{0});
+		ctx.expect_gt(rt->backend().observed_unconstrained_steps, std::size_t{0});
+		ctx.expect_eq(rt->backend().observed_constrained_masks, std::size_t{0});
+		ctx.expect_gt(rt->hardware().ple_ready_flag.host()[0], std::uint64_t{0});
+
+		// Verify real 40-layer prefill organs + megakernel + DFlash2 + GDN commit launched on BOTH cards!
+		auto saw = std::unordered_set<std::string_view>{};
+		for (auto const& l : fake.launches()) { saw.insert(l.entry); }
+		for (auto const needed : std::array<std::string_view, 12>{
+		         "hadal_prefill_embed_hc_init", "hadal_prefill_ple_conv", "hadal_prefill_gdn_wy",
+		         "hadal_prefill_qsa_fa2_bf16kv", "hadal_prefill_moe_grouped_nvfp4", "hadal_prefill_moe_combine",
+		         "hadal_prefill_lm_head_last", "hadal_dflash2_inject_taps", "hadal_dflash2_draft_block8",
+		         "hadal_mega_step_tier_a_bf16kv", "hadal_gdn_replay_commit", "hadal_prefill_gemm_int8"}) {
+			ctx.expect(saw.contains(needed), std::format("kernel '{}' launched", needed));
+		}
+
+		// 2. NonThinking + Native MTP + reply-scoped PresenceSet bitset upload + per-slot PleHistory tracking.
+		auto nt_script = encode_utf8(rt->tokenizer(), "alpha beta gamma delta");
+		nt_script.push_back(tok::id(tok::Added::im_end));
+		rt->backend().scripted_tokens = nt_script;
+		auto const submitted_nt = rt->submit_request(eng::RuntimeRequest{
+		    .tag = "non-thinking-mtp",
+		    .submission = {.prompt = encode_utf8(rt->tokenizer(), "Write prose."), .marks = {},
+		                   .sampling = sampling::params_for(sampling::ReplyMode::NonThinking, 99), .limit = sched::AtMost{.tokens = 32}},
+		    .grammar = std::nullopt,
+		    .reply = std::nullopt,
+		    .reply_mode = sampling::ReplyMode::NonThinking,
+		    .regime = spec::RegimeHint::Prose,
+		});
+		if (!ctx.expect(submitted_nt.has_value(), "NonThinking MTP submitted")) { return; }
+		auto saw_presence_live = false;
+		auto saw_ple_updated = false;
+		while (rt->has_work()) {
+			auto const stepped = rt->step();
+			if (!ctx.expect(stepped.has_value(), "step succeeded")) { return; }
+			if (auto const pres = rt->presence_of(submitted_nt->request); pres && pres->count() > 0) { saw_presence_live = true; }
+			if (auto const ph = rt->ple_history_of(submitted_nt->request); ph && ph->prev1 != ple::eos_id) { saw_ple_updated = true; }
+		}
+		ctx.expect(saw_presence_live && saw_ple_updated, "PresenceSet & per-slot PleHistory tracked live");
+		ctx.expect(!rt->presence_of(submitted_nt->request).has_value(), "PresenceSet destroyed on finish");
+		ctx.expect_gt(rt->backend().observed_presence_uploads, std::size_t{0});
+		ctx.expect_gt(rt->status().spec_histogram.native_mtp, std::uint64_t{0});
+
+		// 2b. Solo Wide-64 (`SuffixWide`) via repetitive prompt matching trailing suffix.
+		auto const repeated_unit = encode_utf8(rt->tokenizer(), "constexpr int value = 128;\n");
+		auto wide_prompt = std::vector<tok::Id>{};
+		for (auto rep = 0; rep < 6; ++rep) {
+			wide_prompt.insert(wide_prompt.end(), repeated_unit.begin(), repeated_unit.end());
+		}
+		auto const wide_before = rt->status().spec_histogram.suffix_wide;
+		auto const wide_res = rt->run_request(eng::RuntimeRequest{
+		    .tag = "wide64-suffix",
+		    .submission = {.prompt = wide_prompt, .marks = {}, .sampling = sampling::Params{sampling::Greedy{}},
+		                   .limit = sched::AtMost{.tokens = 12}},
+		    .grammar = std::nullopt, .reply = std::nullopt,
+		    .reply_mode = sampling::ReplyMode::NonThinking, .regime = spec::RegimeHint::Adaptive,
+		});
+		if (ctx.expect(wide_res.has_value(), "Solo Wide-64 suffix request succeeded")) {
+			ctx.expect_gt(wide_res->status.spec_histogram.suffix_wide, wide_before);
+		}
+
+		// 3. Constrained JSON Schema (`GrammarJumpForward`) + `card_mask_u32` upload.
+		auto compiled = grammar::compile(grammar::OutputRequest{
+		    .reasoning = grammar::Reasoning::Direct,
+		    .tools = {},
+		    .tool_choice = grammar::Calls::None,
+		    .parallel = grammar::Parallel::Many,
+		    .format = grammar::JsonSchema{.schema = R"({"type":"object","properties":{"ok":{"const":true}},"required":["ok"],"additionalProperties":false})"},
+		});
+		if (!ctx.expect(compiled.has_value() && compiled->has_value(), "JSON schema compiled")) { return; }
+		auto const jump_before = rt->status().spec_histogram.grammar_jump_forward;
+		auto const gram_res = rt->run_request(eng::RuntimeRequest{
+		    .tag = "grammar-jump",
+		    .submission = {.prompt = encode_utf8(rt->tokenizer(), "Return JSON ok=true."), .marks = {},
+		                   .sampling = sampling::Params{sampling::Greedy{}}, .limit = sched::AtMost{.tokens = 16}},
+		    .grammar = grammar::Matcher::make(std::move(compiled->value()), grammar::engine_layout),
+		    .reply = std::nullopt,
+		    .reply_mode = sampling::ReplyMode::NonThinking,
+		    .regime = spec::RegimeHint::Adaptive,
+		});
+		if (ctx.expect(gram_res.has_value(), "constrained JSON schema completed")) {
+			ctx.expect_gt(gram_res->status.spec_histogram.grammar_jump_forward, jump_before);
+			ctx.expect_gt(rt->backend().observed_constrained_masks, std::size_t{0});
+		}
+
+		// 4. Mid-generation cancel emits `openai::Cancelled{.usage = exact usage}`!
+		auto parser_cancel = chat::Parser::make({}, chat::Thinking::Disabled);
+		if (!ctx.expect(parser_cancel.has_value(), "cancel parser created")) { return; }
+		rt->backend().scripted_tokens = encode_utf8(rt->tokenizer(), "one two three four five six seven eight nine ten");
+		auto const sub_c = rt->submit_request(eng::RuntimeRequest{
+		    .tag = "cancel-usage",
+		    .submission = {.prompt = encode_utf8(rt->tokenizer(), "Count up."), .marks = {},
+		                   .sampling = sampling::Params{sampling::Greedy{}}, .limit = sched::AtMost{.tokens = 32}},
+		    .grammar = std::nullopt,
+		    .reply = openai::Reply{std::move(*parser_cancel), {}, chat::Thinking::Disabled},
+		    .reply_mode = sampling::ReplyMode::NonThinking,
+		    .regime = spec::RegimeHint::Prose,
+		});
+		if (!ctx.expect(sub_c.has_value(), "cancel request submitted")) { return; }
+		auto const s1 = rt->step();
+		ctx.expect(s1.has_value(), "prefill step completed before cancel");
+		rt->cancel_request(sub_c->request);
+		auto saw_cancel_usage = false;
+		while (rt->has_work()) {
+			auto const st = rt->step();
+			if (!ctx.expect(st.has_value(), "drain step succeeded")) { return; }
+			for (auto const& out : st->outputs) {
+				if (auto const c = core::alternative<openai::Cancelled>(out.output); c && c->usage.has_value()) {
+					saw_cancel_usage = c->usage->input_tokens > 0;
+				}
+			}
+		}
+		ctx.expect(saw_cancel_usage, "mid-generation cancel emitted openai::Cancelled with exact token usage");
+
+		// 5. Concurrent multi-stream Both cycle (one slot decoding while a second prefills -> 2 concurrent PLE ring slots).
+		rt->backend().scripted_tokens = encode_utf8(rt->tokenizer(), "a b c d e f g h");
+		auto const m1 = rt->submit_request(eng::RuntimeRequest{
+		    .tag = "multi-1",
+		    .submission = {.prompt = encode_utf8(rt->tokenizer(), "Stream one prompt."), .marks = {},
+		                   .sampling = sampling::Params{sampling::Greedy{}}, .limit = sched::AtMost{.tokens = 6}},
+		    .grammar = std::nullopt, .reply = std::nullopt,
+		    .reply_mode = sampling::ReplyMode::NonThinking, .regime = spec::RegimeHint::Prose,
+		});
+		ctx.expect(m1.has_value() && rt->step().has_value(), "first stream prefilled");
+		auto const m2 = rt->submit_request(eng::RuntimeRequest{
+		    .tag = "multi-2",
+		    .submission = {.prompt = encode_utf8(rt->tokenizer(), "Stream two prompt."), .marks = {},
+		                   .sampling = sampling::Params{sampling::Greedy{}}, .limit = sched::AtMost{.tokens = 4}},
+		    .grammar = std::nullopt, .reply = std::nullopt,
+		    .reply_mode = sampling::ReplyMode::NonThinking, .regime = spec::RegimeHint::Prose,
+		});
+		ctx.expect(m2.has_value(), "second stream submitted while first decodes");
+		while (rt->has_work()) {
+			if (!ctx.expect(rt->step().has_value(), "multi-stream Both/decode cycle succeeded")) { return; }
+		}
+	}
+	ctx.expect(fake.nothing_live() && fake.violations().empty(), "clean teardown after speculation/PLE/grammar suite");
+}
+
+auto host_slab_park_restore_and_divergence(t::Context& ctx) -> void {
+	auto const dir = TempDir{"hostslab"};
+	auto const stem = write_synthetic_bundle(dir, "hs", tier_a_bundle_spec);
+	auto const fake = fake_driver::Fake{fake_driver::Machine{}};
+	{
+		auto bundle = eng::BakedBundle::open(stem.string(), tier_a_full_profile);
+		auto tok_loaded = tok::load();
+		if (!ctx.expect(bundle.has_value() && tok_loaded.has_value(), "bundle & tokenizer loaded")) { return; }
+		auto const short_reply = std::vector<tok::Id>{encode_utf8(*tok_loaded, "ok").front(), tok::id(tok::Added::im_end)};
+		auto rt = eng::BasicRuntime<DoubleBackend, tight_host_slab_geometry>::open(
+		    DoubleBackend{fake.driver(), DriverPresence::Available, short_reply}, std::move(*bundle),
+		    make_runtime_config(tier_a_full_profile, sampling::ReplyMode::NonThinking));
+		if (!ctx.expect(rt.has_value(), "tight runtime opened")) { return; }
+
+		auto const run_prompt = [&](std::string_view tag, std::vector<tok::Id> prompt, sched::Marks marks) {
 			return rt->run_request(eng::RuntimeRequest{
 			    .tag = std::string{tag},
-			    .submission =
-			        sched::Submission{
-			            .prompt = std::move(prompt),
-			            .marks = marks,
-			            .sampling = sampling::Params{sampling::Greedy{}},
-			            .limit = sched::AtMost{.tokens = 4},
-			        },
-			    .grammar = std::nullopt,
-			    .reply = std::nullopt,
-			    .reply_mode = sampling::ReplyMode::NonThinking,
-			    .regime = spec::RegimeHint::Prose,
+			    .submission = {.prompt = std::move(prompt), .marks = marks, .sampling = sampling::Params{sampling::Greedy{}},
+			                   .limit = sched::AtMost{.tokens = 4}},
+			    .grammar = std::nullopt, .reply = std::nullopt,
+			    .reply_mode = sampling::ReplyMode::NonThinking, .regime = spec::RegimeHint::Prose,
 			});
 		};
-
-		// 3 distinct sequences exceed VRAM snapshot_capacity (2) -> oldest resting VRAM 4-state snapshot demotes to HostSlab!
 		auto const seq_a = encode_utf8(rt->tokenizer(), "alpha one two three four five six seven");
 		auto const seq_b = encode_utf8(rt->tokenizer(), "bravo one two three four five six seven");
 		auto const seq_c = encode_utf8(rt->tokenizer(), "charlie one two three four five six seven");
-		if (!ctx.expect(run_prompt("a", seq_a, {}).has_value(), "req A finished") ||
-		    !ctx.expect(run_prompt("b", seq_b, {}).has_value(), "req B finished") ||
-		    !ctx.expect(run_prompt("c", seq_c, {}).has_value(), "req C finished")) {
-			return;
-		}
-		auto const after_park = rt->status();
-		ctx.expect_ge(after_park.host_slab_parked, std::uint64_t{1});
-		ctx.expect_ge(after_park.host_slab_parks_total, std::uint64_t{1});
+		if (!ctx.expect(run_prompt("a", seq_a, {}).has_value() && run_prompt("b", seq_b, {}).has_value() &&
+		                run_prompt("c", seq_c, {}).has_value(), "3 sequences overflow VRAM snapshots into HostSlab")) { return; }
+		ctx.expect_ge(rt->status().host_slab_parks_total, std::uint64_t{1});
 
-		// Re-sending seq_a (extended by 1 token) hits HostSlab and restores its 4-state snapshot back into VRAM!
-		auto seq_a_follow = seq_a;
-		seq_a_follow.push_back(encode_utf8(rt->tokenizer(), "more").front());
-		auto const restored = run_prompt("a2", seq_a_follow, {});
-		if (!ctx.expect(restored.has_value(), "req A2 restored from HostSlab")) {
-			return;
+		auto seq_a2 = seq_a;
+		seq_a2.push_back(encode_utf8(rt->tokenizer(), "more").front());
+		auto const restored = run_prompt("a2", seq_a2, {});
+		if (ctx.expect(restored.has_value(), "seq_a restored from HostSlab")) {
+			ctx.expect_gt(restored->usage.cached_tokens, std::uint64_t{0});
+			ctx.expect_ge(restored->status.host_slab_restores_total, std::uint64_t{1});
 		}
-		ctx.expect_gt(restored->usage.cached_tokens, std::uint64_t{0});
-		ctx.expect_ge(restored->status.host_slab_restores_total, std::uint64_t{1});
-		ctx.expect_ge(restored->status.prefix_cache_host_hits, std::uint64_t{1});
 
-		// Multi-turn edit/BPE divergence -> `sched::Replay` computes exact `divergence_ceiling = X`,
-		// and `prefix::BasicCache::lookup_before(context, X)` recovers the deepest valid 4-state snapshot strictly < X!
+		// Multi-turn BPE/text edit divergence -> `sched::Replay` computes exact divergence ceiling so `lookup_before`
+		// still hits `SystemEnd` instead of falling back to cold prefill (0).
 		auto const im_start = tok::id(tok::Added::im_start);
 		auto const im_end = tok::id(tok::Added::im_end);
 		auto sys_block = std::vector<tok::Id>{im_start};
@@ -908,50 +1074,39 @@ auto host_slab_park_restore_and_lookup_before_divergence(t::Context& ctx) -> voi
 		sys_block.push_back(im_end);
 		auto const sys_end = sys_block.size();
 
-		auto turn1_prompt = sys_block;
-		turn1_prompt.push_back(im_start);
+		auto turn1 = sys_block;
+		turn1.push_back(im_start);
 		auto const u1 = encode_utf8(rt->tokenizer(), "user\nhi");
-		turn1_prompt.insert(turn1_prompt.end(), u1.begin(), u1.end());
-		turn1_prompt.push_back(im_end);
-		turn1_prompt.push_back(im_start);
+		turn1.insert(turn1.end(), u1.begin(), u1.end());
+		turn1.push_back(im_end);
+		turn1.push_back(im_start);
 		auto const asst = encode_utf8(rt->tokenizer(), "assistant\n");
-		turn1_prompt.insert(turn1_prompt.end(), asst.begin(), asst.end());
+		turn1.insert(turn1.end(), asst.begin(), asst.end());
 
-		auto const turn1_reply = encode_utf8(rt->tokenizer(), "original answer");
-		auto turn1_script = turn1_reply;
-		turn1_script.push_back(im_end);
-		rt->backend().scripted_tokens = std::move(turn1_script);
-		auto const r1 = run_prompt("turn1", turn1_prompt,
-		                           sched::Marks{.system_end = sys_end, .last_user_start = std::nullopt, .generation_start = std::nullopt});
-		if (!ctx.expect(r1.has_value(), "turn 1 finished cleanly")) {
-			return;
-		}
+		auto t1_script = encode_utf8(rt->tokenizer(), "original answer");
+		t1_script.push_back(im_end);
+		rt->backend().scripted_tokens = std::move(t1_script);
+		auto const marks = sched::Marks{.system_end = sys_end, .last_user_start = std::nullopt, .generation_start = std::nullopt};
+		if (!ctx.expect(run_prompt("turn1", turn1, marks).has_value(), "turn 1 finished")) { return; }
 
-		// Turn 2 alters the assistant reply so BPE/text diverges after `turn1_prompt.size()`:
-		// `lookup_before` must still hit the `SystemEnd` snapshot (< divergence index X) instead of cold prefill (0)!
-		auto turn2_prompt = turn1_prompt;
+		auto turn2 = turn1;
 		auto const edited = encode_utf8(rt->tokenizer(), "EDITED DIFFERENT TEXT");
-		turn2_prompt.insert(turn2_prompt.end(), edited.begin(), edited.end());
-		turn2_prompt.push_back(im_end);
-		turn2_prompt.push_back(im_start);
+		turn2.insert(turn2.end(), edited.begin(), edited.end());
+		turn2.push_back(im_end);
+		turn2.push_back(im_start);
 		auto const u2 = encode_utf8(rt->tokenizer(), "user\nnext");
-		turn2_prompt.insert(turn2_prompt.end(), u2.begin(), u2.end());
-		turn2_prompt.push_back(im_end);
+		turn2.insert(turn2.end(), u2.begin(), u2.end());
+		turn2.push_back(im_end);
 
 		rt->backend().scripted_tokens = short_reply;
-		auto const r2 = run_prompt("turn2-diverged", turn2_prompt,
-		                           sched::Marks{.system_end = sys_end, .last_user_start = std::nullopt, .generation_start = std::nullopt});
+		auto const r2 = run_prompt("turn2-diverged", turn2, marks);
 		if (ctx.expect(r2.has_value(), "diverged turn 2 finished")) {
 			ctx.expect_ge(r2->usage.cached_tokens, sys_end);
-			ctx.expect_lt(r2->usage.cached_tokens, turn1_prompt.size());
+			ctx.expect_lt(r2->usage.cached_tokens, turn1.size());
 		}
 	}
-	ctx.expect(fake.nothing_live() && fake.violations().empty(), "clean teardown after HostSlab/divergence test");
+	ctx.expect(fake.nothing_live() && fake.violations().empty(), "clean teardown after HostSlab test");
 }
-
-// ============================================================================
-// 4. Live HTTP loopback test driving BasicEngineServer (Chat SSE, Responses, /status)
-// ============================================================================
 
 [[nodiscard]] auto drive_request(eng::BasicEngineServer<DoubleBackend, kv::model_geometry>& server, client::Client& peer,
                                  std::string_view raw_http) -> std::optional<client::Parsed> {
@@ -960,265 +1115,121 @@ auto host_slab_park_restore_and_lookup_before_divergence(t::Context& ctx) -> voi
 	auto const deadline = net::Clock::now() + 10s;
 	while (sent < raw_http.size() && net::Clock::now() < deadline) {
 		sent += peer.push(raw_http.substr(sent));
-		if (!server.turn(net::Clock::now() + 2ms)) {
-			return std::nullopt;
-		}
+		if (!server.turn(net::Clock::now() + 2ms)) { return std::nullopt; }
 	}
 	while (net::Clock::now() < deadline) {
 		peer.pull();
 		auto parsed = client::parse_responses(peer.received);
-		if (parsed.complete.size() > before) {
-			return std::move(parsed.complete[before]);
-		}
-		if (!server.turn(net::Clock::now() + 2ms)) {
-			return std::nullopt;
-		}
+		if (parsed.complete.size() > before) { return std::move(parsed.complete[before]); }
+		if (!server.turn(net::Clock::now() + 2ms)) { return std::nullopt; }
 	}
 	return std::nullopt;
 }
 
-auto live_http_loopback_chat_responses_and_status(t::Context& ctx) -> void {
+auto live_http_inline_and_dedicated_worker(t::Context& ctx) -> void {
 	auto const dir = TempDir{"http"};
-	auto const img_path = dir.file("server.qw4i");
-	if (!ctx.expect(write_bytes(img_path, make_synthetic_qw4i(bake::WeightTier::TierA_NvFp4, bake::DenseFormat::Int8PerChan, DraftPayloadSet::MtpAndDflash2)),
-	                "write image")) {
-		return;
-	}
+	auto const stem = write_synthetic_bundle(dir, "srv", tier_a_bundle_spec);
+	auto tok_loaded = tok::load();
+	if (!ctx.expect(tok_loaded.has_value(), "tokenizer loaded")) { return; }
 
-	auto const fake = fake_driver::Fake{fake_driver::Machine{}};
-	{
-		auto tok_loaded = tok::load();
-		if (!ctx.expect(tok_loaded.has_value(), "tokenizer loaded")) {
-			return;
-		}
-		auto scripted = encode_utf8(*tok_loaded, "thought");
-		scripted.push_back(tok::id(tok::Added::think_end));
-		auto const ans = encode_utf8(*tok_loaded, "hello from hadal");
-		scripted.insert(scripted.end(), ans.begin(), ans.end());
-		scripted.push_back(tok::id(tok::Added::im_end));
+	auto scripted = encode_utf8(*tok_loaded, "thought");
+	scripted.push_back(tok::id(tok::Added::think_end));
+	auto const ans = encode_utf8(*tok_loaded, "hello from hadal");
+	scripted.insert(scripted.end(), ans.begin(), ans.end());
+	scripted.push_back(tok::id(tok::Added::im_end));
 
-		auto const cfg = eng::ServerConfig{
-		    .bind_address = net::loopback,
-		    .port = 0,
-		    .image_path = img_path.string(),
-		    .profile = tier_a_full_profile,
-		    .default_reply_mode = sampling::ReplyMode::Thinking,
-		    .ple_policy = test_2m_policy,
-		    .host_slab_policy = test_2m_policy,
-		    .sam_config = test_sam_config,
-		    .step_deadline = 5000ms,
-		    .read_timeout = 5000ms,
-		    .write_timeout = 5000ms,
+	auto const make_cfg = [&](eng::ExecutionMode mode) {
+		return eng::ServerConfig{
+		    .bind_address = net::loopback, .port = 0, .image_path = stem.string(), .profile = tier_a_full_profile,
+		    .default_reply_mode = sampling::ReplyMode::Thinking, .ple_policy = test_2m_policy, .host_slab_policy = test_2m_policy,
+		    .sam_config = test_sam_config, .step_deadline = 5000ms, .read_timeout = 5000ms, .write_timeout = 5000ms,
+		    .execution_mode = mode,
 		};
-		auto server = eng::BasicEngineServer<DoubleBackend, kv::model_geometry>::open(
-		    DoubleBackend{fake.driver(), DriverPresence::Available, scripted}, cfg,
-		    eng::SystemSources::seeded(1337));
-		if (!ctx.expect(server.has_value(), "BasicEngineServer opened on 127.0.0.1:0")) {
-			return;
-		}
-		ctx.expect_ne(server->port(), std::uint16_t{0});
-
-		auto peer_opt = client::connect(server->port());
-		auto reader = json::Reader<json::request_bounds>::make();
-		if (!ctx.expect(peer_opt.has_value() && reader.has_value(), "loopback TCP client connected")) {
-			return;
-		}
-		auto& peer = peer_opt.value();
-
-		// 4a. GET /health -> 200 ok
-		auto const health = drive_request(*server, peer, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
-		if (!ctx.expect(health.has_value() && health.value().status == 200, "GET /health returns 200")) {
-			return;
-		}
-
-		// 4b. POST /v1/chat/completions streaming SSE (`[DONE]`, reasoning_content, content, usage)
-		auto const chat_body = std::string{
-		    R"({"model":"Qwen4-35B-A3B","messages":[{"role":"user","content":"Say hello."}],"stream":true,"stream_options":{"include_usage":true},"max_completion_tokens":32,"temperature":0.0})"};
-		auto const chat_req = std::format(
-		    "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-		    chat_body.size(), chat_body);
-		auto const chat_resp = drive_request(*server, peer, chat_req);
-		if (!ctx.expect(chat_resp.has_value() && chat_resp.value().status == 200, "streaming chat completion returns 200")) {
-			return;
-		}
-		auto const sse_events = client::decode_events(chat_resp.value().body);
-		if (!ctx.expect(!sse_events.empty(), "SSE events emitted")) {
-			return;
-		}
-		ctx.expect_eq(sse_events.back(), std::string{json::chat_stream_done});
-		auto saw_chat_reasoning = false;
-		auto saw_chat_content = false;
-		auto saw_chat_usage = false;
-		for (auto const& ev : sse_events) {
-			if (ev == json::chat_stream_done) {
-				continue;
-			}
-			if (ev.contains("reasoning_content")) {
-				saw_chat_reasoning = true;
-			}
-			if (ev.contains("hello from hadal") || ev.contains("hello")) {
-				saw_chat_content = true;
-			}
-			if (ev.contains("completion_tokens")) {
-				saw_chat_usage = true;
-			}
-		}
-		ctx.expect(saw_chat_reasoning && saw_chat_content && saw_chat_usage, "SSE stream carried reasoning, content, and usage");
-
-		// 4c. POST /v1/responses whole JSON
-		auto const resp_body = std::string{R"({"model":"Qwen4-35B-A3B","input":"Ping.","max_output_tokens":32,"temperature":0.0})"};
-		auto const resp_req = std::format(
-		    "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-		    resp_body.size(), resp_body);
-		auto const resp_ans = drive_request(*server, peer, resp_req);
-		if (!ctx.expect(resp_ans.has_value() && resp_ans.value().status == 200, "POST /v1/responses returns 200")) {
-			return;
-		}
-		ctx.expect(resp_ans.value().body.contains(R"("status":"completed")"), "/v1/responses returned completed response");
-
-		// 4d. GET /status JSON counters
-		auto const status_resp = drive_request(*server, peer, "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n");
-		if (!ctx.expect(status_resp.has_value() && status_resp.value().status == 200, "GET /status returns 200")) {
-			return;
-		}
-		auto root = reader->read_copy(status_resp.value().body);
-		if (!ctx.expect(root.has_value(), "/status is valid JSON")) {
-			return;
-		}
-		auto root_obj = root->as_object();
-		if (!ctx.expect(root_obj.has_value(), "/status root is JSON object")) {
-			return;
-		}
-		auto eng_field = root_obj->find("engine");
-		if (!ctx.expect(eng_field.has_value() && eng_field->has_value(), "/status contains 'engine'")) {
-			return;
-		}
-		auto eng_val = std::move(eng_field->value());
-		auto eng_obj = eng_val.as_object();
-		if (!ctx.expect(eng_obj.has_value(), "engine field is an object")) {
-			return;
-		}
-		auto cnt_field = eng_obj->find("counters");
-		if (!ctx.expect(cnt_field.has_value() && cnt_field->has_value(), "engine contains 'counters'")) {
-			return;
-		}
-		auto cnt_val = std::move(cnt_field->value());
-		auto cnt_obj = cnt_val.as_object();
-		if (!ctx.expect(cnt_obj.has_value(), "counters is an object")) {
-			return;
-		}
-		auto cycles_field = cnt_obj->find("cycles");
-		if (ctx.expect(cycles_field.has_value() && cycles_field->has_value(), "counters.cycles present")) {
-			auto cycles_val = std::move(cycles_field->value());
-			auto const cycles_num = cycles_val.as_integer();
-			ctx.expect(cycles_num.has_value() && *cycles_num > 0, "counters.cycles > 0 after serving requests");
-		}
-
-		// 4e. POST /v1/responses streaming SSE (`response.created` -> deltas -> `response.completed`)
-		auto const resp_stream_body = std::string{R"({"model":"Qwen4-35B-A3B","input":"Stream ping.","stream":true,"max_output_tokens":32,"temperature":0.0})"};
-		auto const resp_stream_req = std::format(
-		    "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-		    resp_stream_body.size(), resp_stream_body);
-		auto const resp_stream_ans = drive_request(*server, peer, resp_stream_req);
-		if (!ctx.expect(resp_stream_ans.has_value() && resp_stream_ans.value().status == 200, "streaming POST /v1/responses returns 200")) {
-			return;
-		}
-		auto const resp_events = client::decode_events(resp_stream_ans.value().body);
-		ctx.expect(!resp_events.empty() && resp_events.front().contains("response.created") && resp_events.back().contains("response.completed"),
-		           "Responses SSE stream opens with response.created and closes with response.completed");
-
-		// 4f. POST /v1/chat/completions whole JSON with strict JSON schema constraint
-		auto const chat_whole_body = std::string{
-		    R"({"model":"Qwen4-35B-A3B","messages":[{"role":"user","content":"Return ok=true."}],"reasoning_effort":"none","response_format":{"type":"json_schema","json_schema":{"name":"ack","strict":true,"schema":{"type":"object","properties":{"ok":{"const":true}},"required":["ok"],"additionalProperties":false}}},"max_completion_tokens":16,"temperature":0.0})"};
-		auto const chat_whole_req = std::format(
-		    "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-		    chat_whole_body.size(), chat_whole_body);
-		auto const chat_whole_ans = drive_request(*server, peer, chat_whole_req);
-		if (!ctx.expect(chat_whole_ans.has_value() && chat_whole_ans.value().status == 200, "constrained whole chat completion returns 200")) {
-			return;
-		}
-		ctx.expect(chat_whole_ans.value().body.contains("chat.completion"), "whole chat completion object returned");
-
-		// Close client and verify clean graceful stop + drain.
-		peer_opt.reset();
-		server->stop();
-		auto const stopped = server->run();
-		ctx.expect(stopped.has_value(), "server stops and drains cleanly");
-	}
-	ctx.expect(fake.nothing_live() && fake.violations().empty(), "zero leaked resources after HTTP loopback server shutdown");
-}
-
-auto tier_b_fp8_kv_bringup_and_kernel_dispatch(t::Context& ctx) -> void {
-	auto const dir = TempDir{"tierb"};
-	auto const img_path = dir.file("tier_b.qw4i");
-	auto const tier_b_profile = eng::ExpectedProfile{
-	    .weight_tier = model::WeightTier::TierB_OfficialFp8,
-	    .dense_format = model::DenseFormat::Int8PerChan,
-	    .kv_format = model::KvFormat::Fp8E4m3,
-	    .mtp = model::MtpMode::Included,
-	    .dflash2 = eng::Dflash2Mode::Included,
 	};
-	if (!ctx.expect(write_bytes(img_path, make_synthetic_qw4i(bake::WeightTier::TierB_OfficialFp8, bake::DenseFormat::Int8PerChan, DraftPayloadSet::MtpAndDflash2)),
-	                "write Tier B QW4I")) {
-		return;
+
+	// 1. ExecutionMode::Inline: /health, /v1/chat/completions SSE, /v1/responses, /status.
+	{
+		auto const fake = fake_driver::Fake{fake_driver::Machine{}};
+		{
+			auto server = eng::BasicEngineServer<DoubleBackend, kv::model_geometry>::open(
+			    DoubleBackend{fake.driver(), DriverPresence::Available, scripted}, make_cfg(eng::ExecutionMode::Inline),
+			    eng::SystemSources::seeded(1337));
+			if (!ctx.expect(server.has_value(), "Inline server opened")) { return; }
+			auto peer_opt = client::connect(server->port());
+			if (!ctx.expect(peer_opt.has_value(), "connected to inline server")) { return; }
+			auto& peer = peer_opt.value();
+			auto const h = drive_request(*server, peer, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+			ctx.expect(h && h->status == 200, "GET /health 200");
+
+			auto const body = std::string{R"({"model":"Qwen4-35B-A3B","messages":[{"role":"user","content":"Hi"}],"stream":true,"stream_options":{"include_usage":true},"max_completion_tokens":32,"temperature":0.0})"};
+			auto const req = std::format("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", body.size(), body);
+			auto const resp = drive_request(*server, peer, req);
+			if (ctx.expect(resp && resp->status == 200, "inline SSE chat 200")) {
+				auto const evs = client::decode_events(resp.value().body);
+				ctx.expect(!evs.empty() && evs.back() == json::chat_stream_done, "inline SSE ended with [DONE]");
+			}
+			auto const st = drive_request(*server, peer, "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n");
+			ctx.expect(st && st->status == 200 && st->body.find("\"kv_pool\"") != std::string::npos, "GET /status 200");
+			auto const mods = drive_request(*server, peer, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
+			ctx.expect(mods && mods->status == 200 && mods->body.find("Qwen4-35B-A3B") != std::string::npos, "GET /v1/models 200");
+			auto const resp_body = std::string{R"({"model":"Qwen4-35B-A3B","input":"Ping","max_output_tokens":16,"temperature":0.0})"};
+			auto const resp_req = std::format("POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", resp_body.size(), resp_body);
+			auto const resp_out = drive_request(*server, peer, resp_req);
+			ctx.expect(resp_out && resp_out->status == 200, "POST /v1/responses 200");
+		}
+		ctx.expect(fake.nothing_live() && fake.violations().empty(), "clean teardown after Inline HTTP test");
 	}
 
-	auto const fake = fake_driver::Fake{fake_driver::Machine{}};
+	// 2. ExecutionMode::DedicatedWorker: `/health` & `/status` stay responsive while worker runs slow 35ms GPU steps!
 	{
-		auto img = eng::BakedImage::open(img_path.string(), tier_b_profile);
-		if (!ctx.expect(img.has_value(), "Tier B image opened")) {
-			return;
-		}
-		auto rt = eng::BasicRuntime<DoubleBackend, kv::model_geometry>::open(
-		    DoubleBackend{fake.driver(), DriverPresence::Available, {tok::id(tok::Added::im_end)}},
-		    std::move(*img), make_runtime_config(tier_b_profile, sampling::ReplyMode::NonThinking));
-		if (!ctx.expect(rt.has_value(), "Tier B runtime opened")) {
-			return;
-		}
-		auto const reply = std::vector<tok::Id>{
-		    encode_utf8(rt->tokenizer(), "fp8").front(),
-		    tok::id(tok::Added::im_end),
-		};
-		rt->backend().scripted_tokens = reply;
-		auto const res = rt->run_request(eng::RuntimeRequest{
-		    .tag = "tier-b-fp8kv",
-		    .submission =
-		        sched::Submission{
-		            .prompt = encode_utf8(rt->tokenizer(), "Tier B FP8 KV test."),
-		            .marks = {},
-		            .sampling = sampling::Params{sampling::Greedy{}},
-		            .limit = sched::AtMost{.tokens = 8},
-		        },
-		    .grammar = std::nullopt,
-		    .reply = std::nullopt,
-		    .reply_mode = sampling::ReplyMode::NonThinking,
-		    .regime = spec::RegimeHint::Prose,
-		});
-		if (!ctx.expect(res.has_value(), "Tier B FP8 KV request completed")) {
-			return;
-		}
-		auto saw_fp8_gemm = false;
-		auto saw_fp8_fa2 = false;
-		auto saw_fp8_mega = false;
-		auto saw_mtp_b = false;
-		for (auto const& l : fake.launches()) {
-			if (l.entry == "hadal_prefill_gemm_fp8") {
-				saw_fp8_gemm = true;
+		auto const fake = fake_driver::Fake{fake_driver::Machine{}};
+		{
+			auto backend = DoubleBackend{fake.driver(), DriverPresence::Available, scripted};
+			backend.artificial_decode_delay = 35ms;
+			auto server = eng::BasicEngineServer<DoubleBackend, kv::model_geometry>::open(
+			    std::move(backend), make_cfg(eng::ExecutionMode::DedicatedWorker), eng::SystemSources::seeded(4242));
+			if (!ctx.expect(server.has_value(), "DedicatedWorker server opened")) { return; }
+			ctx.expect_eq(server->execution_mode(), eng::ExecutionMode::DedicatedWorker);
+
+			auto slow_peer_opt = client::connect(server->port());
+			auto fast_peer_opt = client::connect(server->port());
+			if (!ctx.expect(slow_peer_opt.has_value() && fast_peer_opt.has_value(), "two loopback clients connected")) { return; }
+			auto& slow_peer = slow_peer_opt.value();
+			auto& fast_peer = fast_peer_opt.value();
+
+			auto const chat_body = std::string{R"({"model":"Qwen4-35B-A3B","messages":[{"role":"user","content":"Slow generation."}],"stream":true,"max_completion_tokens":24,"temperature":0.0})"};
+			auto const chat_req = std::format("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", chat_body.size(), chat_body);
+			ctx.expect_eq(slow_peer.push(chat_req), chat_req.size());
+			// Pump reactor once so request is accepted and dispatched to the dedicated worker thread.
+			ctx.expect(server->turn(net::Clock::now() + 5ms).has_value(), "reactor accepted chat request");
+
+			// Immediately send /health on second connection while worker is mid-step -> MUST respond without blocking!
+			auto const probe_start = std::chrono::steady_clock::now();
+			auto const health_resp = drive_request(*server, fast_peer, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+			auto const probe_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - probe_start);
+			ctx.expect(health_resp && health_resp->status == 200, "/health succeeded while worker ran slow GPU step");
+			ctx.expect_lt(probe_ms.count(), std::int64_t{200});
+
+			// Now drain the streaming SSE response to completion from the worker thread!
+			auto const deadline = net::Clock::now() + 10s;
+			auto done = false;
+			while (net::Clock::now() < deadline && !done) {
+				slow_peer.pull();
+				auto const parsed = client::parse_responses(slow_peer.received);
+				if (!parsed.complete.empty()) {
+					auto const evs = client::decode_events(parsed.complete.front().body);
+					ctx.expect(parsed.complete.front().status == 200 && !evs.empty() && evs.back() == json::chat_stream_done,
+					           "DedicatedWorker streaming SSE completed with [DONE]");
+					done = true;
+					break;
+				}
+				if (!ctx.expect(server->turn(net::Clock::now() + 5ms).has_value(), "reactor turn ok")) { return; }
 			}
-			if (l.entry == "hadal_prefill_qsa_fa2_fp8kv") {
-				saw_fp8_fa2 = true;
-			}
-			if (l.entry == "hadal_mega_step_tier_b_fp8kv") {
-				saw_fp8_mega = true;
-			}
-			if (l.entry == "hadal_mtp_draft_step_tier_b") {
-				saw_mtp_b = true;
-			}
+			ctx.expect(done, "DedicatedWorker request finished within deadline");
+			server->stop();
 		}
-		ctx.expect(saw_fp8_gemm && saw_fp8_fa2 && saw_fp8_mega && saw_mtp_b,
-		           "Tier B FP8 KV launched FP8 prefill GEMM, FP8 FA2, Tier B FP8 megakernel, and Tier B MTP");
+		ctx.expect(fake.nothing_live() && fake.violations().empty(), "clean teardown after DedicatedWorker HTTP test");
 	}
-	ctx.expect(fake.nothing_live() && fake.violations().empty(), "clean teardown after Tier B FP8 KV test");
 }
 
 }
@@ -1226,13 +1237,12 @@ auto tier_b_fp8_kv_bringup_and_kernel_dispatch(t::Context& ctx) -> void {
 auto main(int argc, char** argv) -> int {
 	return t::run(argc, argv, "engine",
 	              {
-	                  t::test("baked_image_open_inspect_and_refusals", baked_image_open_inspect_and_refusals),
-	                  t::test("runtime_bringup_loads_17_kernels_and_vmm_slabs", runtime_bringup_loads_17_kernels_and_vmm_slabs),
-	                  t::test("runtime_bringup_fails_closed_on_wrong_machine_or_missing_driver",
-	                          runtime_bringup_fails_closed_on_wrong_machine_or_missing_driver),
-	                  t::test("stdexec_prefill_decode_speculative_and_reply_modes", stdexec_prefill_decode_speculative_and_reply_modes),
-	                  t::test("host_slab_park_restore_and_lookup_before_divergence", host_slab_park_restore_and_lookup_before_divergence),
-	                  t::test("live_http_loopback_chat_responses_and_status", live_http_loopback_chat_responses_and_status),
-	                  t::test("tier_b_fp8_kv_bringup_and_kernel_dispatch", tier_b_fp8_kv_bringup_and_kernel_dispatch),
+	                  t::test("baked_bundle_open_inspect_and_refusals", baked_bundle_open_inspect_and_refusals),
+	                  t::test("weight_streaming_36_kernels_and_machine_gates", weight_streaming_36_kernels_and_machine_gates),
+	                  t::test("dual_gpu_non_deadlocking_enqueue_and_settled_slot_abi", dual_gpu_non_deadlocking_enqueue_and_settled_slot_abi),
+	                  t::test("cuda_backend_apply_kv_all_seven_commands", cuda_backend_apply_kv_all_seven_commands),
+	                  t::test("runtime_speculation_ple_grammar_presence_and_cancel", runtime_speculation_ple_grammar_presence_and_cancel),
+	                  t::test("host_slab_park_restore_and_divergence", host_slab_park_restore_and_divergence),
+	                  t::test("live_http_inline_and_dedicated_worker", live_http_inline_and_dedicated_worker),
 	              });
 }

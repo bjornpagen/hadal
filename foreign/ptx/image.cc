@@ -22,6 +22,12 @@ export struct Header {
 export struct Image {
 	std::span<char const> text;
 	Header header;
+
+	/** The ptx text without its trailing NUL terminator. */
+	[[nodiscard]] constexpr auto body() const -> std::string_view {
+		core::invariant(!text.empty() && text.back() == '\0');
+		return std::string_view{text}.substr(0, text.size() - 1);
+	}
 };
 
 [[nodiscard]] constexpr auto parse_decimal(std::string_view digits) -> std::optional<int> {
@@ -75,10 +81,11 @@ export [[nodiscard]] constexpr auto parse_header(std::string_view text) -> std::
  * build.
  */
 export [[nodiscard]] consteval auto image(std::span<char const> text) -> Image {
-	core::invariant(!text.empty() && text.back() == '\0');
-	auto const body = std::string_view{text.data(), text.size() - 1};
+	auto out = Image{.text = text, .header = {}};
+	auto const body = out.body();
 	core::invariant(body.find('\0') == std::string_view::npos);
-	return Image{.text = text, .header = parse_header(body).value()};
+	out.header = parse_header(body).value();
+	return out;
 }
 
 }

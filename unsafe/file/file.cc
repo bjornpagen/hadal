@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 module;
 
-// The posix file and mapping calls the one read path needs.
+// POSIX file and mapping calls for whole-file mmaps and bounded small-file reads.
 #include <cerrno>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -12,24 +12,18 @@ export module engine.file;
 
 import std;
 import engine.core;
+import engine.posix;
 
 namespace engine::file {
 
-/** Why a file could not be mapped. Each kind is a different decision for the caller. */
+/** Why a file could not be mapped or read. */
 export enum class Failure : std::uint8_t {
-	/** No file at the path, or a path component is not a directory. */
 	NotFound,
-	/** The process may not read the file. */
 	Permission,
-	/** The path names a directory, device, fifo or socket: only regular files have stable contents to map. */
 	NotRegular,
-	/** The file has no bytes: there is nothing to map, and an empty input is never a valid file for its readers. */
 	Empty,
-	/** The process ran out of descriptors or address space: retrying later may succeed. */
 	Exhausted,
-	/** The kernel refused to map a regular, readable file. */
 	MapFailed,
-	/** Any other refusal to open or inspect the file (an i/o error, a symlink loop, an overlong name). */
 	Unreadable,
 };
 
@@ -48,31 +42,30 @@ export struct [[nodiscard]] FileError {
 		case Failure::Unreadable:
 			return core::Retry::Permanent;
 		}
-		return core::Retry::Permanent;
+		std::unreachable();
 	}
 
 	[[nodiscard]] constexpr auto operator==(FileError const&) const -> bool = default;
 };
 
-/** One clause for an operator: why the file could not be mapped. Each failure reads differently. */
+constexpr auto descriptions = std::array<std::string_view, 7>{
+    "no file exists at its path, or a component of the path is not a directory",
+    "the process may not read the file",
+    "the path names a directory, device, fifo or socket, not a regular file",
+    "the file is empty",
+    "the process ran out of descriptors or address space mapping the file (retrying later may succeed)",
+    "the kernel refused to map the file",
+    "the file cannot be opened or inspected (an i/o error, a symlink loop or an overlong name)",
+};
+static_assert(std::to_underlying(Failure::Unreadable) + 1 == descriptions.size());
+
+/** Operator-facing clause for why a file could not be mapped or read. */
 export [[nodiscard]] auto describe(FileError const& error) -> std::string {
-	switch (error.failure) {
-	case Failure::NotFound:
-		return "no file exists at its path, or a component of the path is not a directory";
-	case Failure::Permission:
-		return "the process may not read the file";
-	case Failure::NotRegular:
-		return "the path names a directory, device, fifo or socket, not a regular file";
-	case Failure::Empty:
-		return "the file is empty";
-	case Failure::Exhausted:
-		return "the process ran out of descriptors or address space mapping the file (retrying later may succeed)";
-	case Failure::MapFailed:
-		return "the kernel refused to map the file";
-	case Failure::Unreadable:
-		return "the file cannot be opened or inspected (an i/o error, a symlink loop or an overlong name)";
-	}
-	std::unreachable();
+	return std::string{descriptions.at(std::to_underlying(error.failure))};
+}
+
+[[nodiscard]] constexpr auto fail(Failure failure) -> std::unexpected<FileError> {
+	return std::unexpected(FileError{.failure = failure});
 }
 
 [[nodiscard]] auto open_failure(int error) -> Failure {
@@ -94,105 +87,98 @@ export [[nodiscard]] auto describe(FileError const& error) -> std::string {
 	}
 }
 
-/** Owns one open descriptor for the span of a mapping call; the mapping outlives it. */
-class Descriptor {
-public:
-	explicit Descriptor(int fd) : fd_{fd} {}
-
-	Descriptor(Descriptor const&) = delete;
-	auto operator=(Descriptor const&) -> Descriptor& = delete;
-	Descriptor(Descriptor&&) = delete;
-	auto operator=(Descriptor&&) -> Descriptor& = delete;
-
-	~Descriptor() {
-		std::ignore = ::close(fd_);
-	}
-
-	[[nodiscard]] auto get() const -> int {
-		return fd_;
-	}
-
-private:
-	int fd_;
+struct OpenRegular {
+	posix::OwnedFd fd;
+	::off_t size;
 };
 
+[[nodiscard]] auto open_regular(std::filesystem::path const& path) -> core::Result<OpenRegular, FileError> {
+	// O_NONBLOCK keeps opening a fifo from blocking for a writer before the regular-file check refuses it.
+	auto fd = posix::OwnedFd{::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK)};
+	if (!fd.valid()) {
+		return fail(open_failure(errno));
+	}
+	struct stat status{};
+	if (::fstat(fd.get(), &status) != 0) {
+		return fail(open_failure(errno));
+	}
+	if (!S_ISREG(status.st_mode)) {
+		return fail(Failure::NotRegular);
+	}
+	return OpenRegular{.fd = std::move(fd), .size = status.st_size};
+}
+
 /**
- * A whole regular file mapped read-only, private to this process. The bytes stay valid exactly as long as the
- * mapping lives; a moved-from mapping holds no bytes. Mapping instead of reading keeps a 29 GB checkpoint out of
- * the heap: pages are faulted in as they are touched and dropped by the kernel under pressure.
- *
- * The file must not be truncated by another process while mapped: touching a page past the new end raises SIGBUS.
- * The engine maps only its own inputs (checkpoint, baked image), which nothing rewrites while it runs.
+ * Whole regular file mapped read-only (`MAP_PRIVATE`). Keeps multi-GB checkpoints out of the heap; the file must not
+ * be truncated concurrently while mapped (which would raise SIGBUS).
  */
 export class Mapping {
 public:
-	/** Maps the whole file at `path`. On failure nothing is left open or mapped. */
 	[[nodiscard]] static auto open(std::filesystem::path const& path) -> core::Result<Mapping, FileError> {
-		// O_NONBLOCK keeps opening a fifo from waiting for a writer; the regular-file check below then refuses it.
-		auto const fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-		if (fd < 0) {
-			return std::unexpected(FileError{.failure = open_failure(errno)});
+		auto opened = open_regular(path);
+		if (!opened) {
+			return std::unexpected(opened.error());
 		}
-		auto const descriptor = Descriptor{fd};
-		struct stat status{};
-		if (::fstat(descriptor.get(), &status) != 0) {
-			return std::unexpected(FileError{.failure = open_failure(errno)});
+		if (opened->size <= 0) {
+			return fail(Failure::Empty);
 		}
-		if (!S_ISREG(status.st_mode)) {
-			return std::unexpected(FileError{.failure = Failure::NotRegular});
-		}
-		if (status.st_size <= 0) {
-			return std::unexpected(FileError{.failure = Failure::Empty});
-		}
-		auto const size = core::try_narrow<std::size_t>(status.st_size);
-		if (!size) {
-			return std::unexpected(FileError{.failure = Failure::Exhausted});
-		}
-		auto* const base = ::mmap(nullptr, *size, PROT_READ, MAP_PRIVATE, descriptor.get(), 0);
+		auto const size = core::narrow<std::size_t>(opened->size);
+		auto* const base = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, opened->fd.get(), 0);
 		if (base == MAP_FAILED) {
-			return std::unexpected(FileError{.failure = errno == ENOMEM ? Failure::Exhausted : Failure::MapFailed});
+			return fail(errno == ENOMEM ? Failure::Exhausted : Failure::MapFailed);
 		}
-		return Mapping{base, *size};
+		return Mapping{posix::Mmap::adopt(base, size)};
 	}
 
 	Mapping(Mapping const&) = delete;
 	auto operator=(Mapping const&) -> Mapping& = delete;
+	Mapping(Mapping&&) noexcept = default;
+	auto operator=(Mapping&&) noexcept -> Mapping& = default;
+	~Mapping() = default;
 
-	Mapping(Mapping&& other) noexcept : base_{std::exchange(other.base_, nullptr)}, size_{std::exchange(other.size_, 0)} {}
-
-	auto operator=(Mapping&& other) noexcept -> Mapping& {
-		if (this != &other) {
-			release();
-			base_ = std::exchange(other.base_, nullptr);
-			size_ = std::exchange(other.size_, 0);
-		}
-		return *this;
-	}
-
-	~Mapping() {
-		release();
-	}
-
-	/** The file's bytes, valid while this mapping lives and is not moved from. */
 	[[nodiscard]] auto bytes() const -> std::span<std::byte const> {
-		if (base_ == nullptr) {
-			return {};
-		}
-		/* SAFETY: base_ is a live PROT_READ mapping of exactly size_ bytes, owned by this object. */
-		return {static_cast<std::byte const*>(base_), size_};
+		return mapping_.bytes();
 	}
 
 private:
-	Mapping(void* base, std::size_t size) : base_{base}, size_{size} {}
+	explicit Mapping(posix::Mmap mapping) noexcept : mapping_{std::move(mapping)} {}
 
-	auto release() -> void {
-		if (base_ != nullptr) {
-			std::ignore = ::munmap(base_, size_);
-		}
-	}
-
-	void* base_;
-	std::size_t size_;
+	posix::Mmap mapping_;
 };
+
+/**
+ * Reads up to `max_bytes` via `open`/`read`/`close` (`O_CLOEXEC`), for small files and Linux sysfs/procfs attributes
+ * whose virtual files reject `mmap(2)` with `ENODEV`. Refuses empty files and files exceeding `max_bytes`.
+ */
+export [[nodiscard]] auto read_small_file(std::filesystem::path const& path, std::size_t max_bytes)
+    -> core::Result<std::string, FileError> {
+	auto opened = open_regular(path);
+	if (!opened) {
+		return std::unexpected(opened.error());
+	}
+	auto out = std::string{};
+	auto chunk = std::array<char, 4096>{};
+	for (;;) {
+		// Read one byte past `max_bytes` when near the cap so an oversized file is refused rather than truncated.
+		auto const remaining = max_bytes - out.size();
+		auto const want = remaining >= chunk.size() ? chunk.size() : remaining + 1;
+		auto const got = ::read(opened->fd.get(), chunk.data(), want);
+		if (got < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			return fail(open_failure(errno));
+		}
+		if (got == 0) {
+			break;
+		}
+		auto const count = core::narrow<std::size_t>(got);
+		if (count > remaining) {
+			return fail(Failure::Unreadable);
+		}
+		out.append(chunk.data(), count);
+	}
+	return out.empty() ? fail(Failure::Empty) : core::Result<std::string, FileError>{std::move(out)};
+}
 
 }

@@ -1,67 +1,47 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import std;
+import engine.cli;
 import engine.core;
-import engine.file;
-import engine.file_write;
 import engine.hadal;
 import engine.model;
 import engine.net;
-import engine.simdjson;
 
 namespace {
 
-namespace h = engine::hadal;
+namespace cli = engine::cli;
 namespace core = engine::core;
+namespace h = engine::hadal;
 namespace net = engine::net;
 
-struct UsageRequested {};
-
-struct CliError {
-	std::string message;
-};
-
-using CliOutcome = std::variant<UsageRequested, CliError, h::BenchConfig>;
+using CliOutcome = std::variant<cli::HelpRequested, cli::CliError, h::BenchConfig>;
 
 [[nodiscard]] auto format_help() -> std::string {
 	return std::format(
-	    "hadal-bench — Qwen4-35B-A3B C++26 HTTP/SSE Verification & Load Benchmark Client\n"
-	    "\n"
+	    "hadal-bench — Qwen4-35B-A3B C++26 HTTP/SSE Verification & Load Benchmark Client\n\n"
 	    "Usage:\n"
 	    "  hadal-bench --server <ip:port|localhost:port> --preset <preset> [overrides...]\n"
-	    "  hadal-bench --server <ip:port|localhost:port> --mode <mode> [required mode flags...]\n"
-	    "\n"
-	    "Required:\n"
-	    "  --server <addr:port>       Target server IPv4:port or localhost:port.\n"
-	    "  --mode <mode>              One of: prefill, prefix-cache, decode, repeat-check.\n"
-	    "                             (May be omitted when --preset selects the mode.)\n"
-	    "\n"
-	    "Named Protocol Presets (--preset):\n"
-	    "  plan-m5-prefill            Cold prefill ladder: 1024,10240,65536,131072,524288,1048576 toks (PLAN.md).\n"
-	    "  plan-m5-decode             Concurrency ladder c=1,2,4,16,64 on code workload, T=0 (PLAN.md).\n"
-	    "  plan-m5-prefix-cache       Warm multi-turn coding-agent TTFT at 65536 base ctx, 5 warm turns (PLAN.md).\n"
-	    "  plan-m5-repeat-check       Deterministic T=0 replay across 24,1024,16384,131072,1048576 toks (PLAN.md).\n"
-	    "  lmx-c1                     LMX C1 single-stream code decode, c=1, T=0.\n"
-	    "  lmx-r1                     LMX R1 single-stream reasoning/prose decode, c=1, effort=high, T=0.\n"
-	    "  lmx-c4                     LMX C4 four-stream concurrent code decode, c=4, T=0.\n"
-	    "  humaneval-plus             HumanEval+ single-stream code decode, c=1, T=0.\n"
-	    "\n"
+	    "  hadal-bench --server <ip:port|localhost:port> --mode <mode> [required mode flags...]\n\n"
+	    "Presets (--preset): plan-m5-prefill | plan-m5-decode | plan-m5-prefix-cache | plan-m5-repeat-check |\n"
+	    "                    lmx-c1 | lmx-r1 | lmx-c4 | humaneval-plus\n\n"
 	    "Options:\n"
+	    "  --server <addr:port>       Target server IPv4:port or localhost:port (required).\n"
+	    "  --mode <mode>              prefill | prefix-cache | decode | repeat-check (optional with --preset).\n"
 	    "  --api <chat|responses>     Endpoint: chat (/v1/chat/completions, default) or responses (/v1/responses).\n"
-	    "  --model <name>             Model id sent in request JSON (default: {}).\n"
+	    "  --model <name>             Model id (default: {}).\n"
 	    "  --workload <kind>          plain | prose | code | wide64 | grammar-json | grammar-tool.\n"
-	    "  --prompt-file <path>       Load a custom UTF-8 prompt file (overrides --workload).\n"
-	    "  --concurrency <csv>        Comma-separated concurrency counts in [1, {}] (decode mode).\n"
+	    "  --prompt-file <path>       UTF-8 prompt file (overrides --workload).\n"
+	    "  --concurrency <csv>        Comma-separated concurrency counts in [1, {}] (decode).\n"
 	    "  --prompt-tokens <csv>      Comma-separated prompt lengths in [1, {}] (prefill / repeat-check).\n"
-	    "  --context-tokens <n>       Base repository context tokens in [1, {}] (prefix-cache).\n"
+	    "  --context-tokens <n>       Base context tokens in [1, {}] (prefix-cache).\n"
 	    "  --turns <n>                Warm follow-up turns in [1, {}] (prefix-cache).\n"
-	    "  --max-tokens <n>           Output token cap per request in [1, {}].\n"
+	    "  --max-tokens <n>           Output token cap in [1, {}].\n"
 	    "  --runs <n>                 Measured runs per point in [1, {}] (decode / prefill).\n"
 	    "  --repeats <n>              Identical T=0 replays per length in [2, {}] (repeat-check).\n"
-	    "  --timeout-ms <ms>          Per-stream inactivity timeout in milliseconds (> 0).\n"
+	    "  --timeout-ms <ms>          Per-stream inactivity timeout in ms (> 0).\n"
 	    "  --temperature <float>      Sampling temperature >= 0.0 (default: 0.0; must be 0.0 for repeat-check).\n"
-	    "  --seed <int64>             Fixed RNG seed sent in requests (default: 0).\n"
-	    "  --effort <level>           off | low | medium | high | xhigh (default: off; high for lmx-r1).\n"
-	    "  --no-status                Skip GET /status counter probing (for external OpenAI-compatible servers).\n"
+	    "  --seed <int64>             Fixed RNG seed (default: 0).\n"
+	    "  --effort <level>           off | low | high | xhigh (default: off; high for lmx-r1).\n"
+	    "  --no-status                Skip GET /status counter probing.\n"
 	    "  --out <path>               JSON ledger output path (default: out/bench/<UTC-stamp>.json).\n"
 	    "  -h, --help                 Show this help and exit 0.\n",
 	    h::default_model_id, h::max_concurrency, engine::model::max_positions, engine::model::max_positions, h::max_prefix_turns,
@@ -69,193 +49,51 @@ using CliOutcome = std::variant<UsageRequested, CliError, h::BenchConfig>;
 }
 
 template<std::unsigned_integral T>
-[[nodiscard]] auto parse_uint(std::string_view text) -> std::optional<T> {
-	if (text.empty()) {
-		return std::nullopt;
-	}
-	auto value = T{0};
-	auto const res = std::from_chars(text.data(), std::to_address(text.end()), value);
-	if (std::make_error_code(res.ec) || res.ptr != std::to_address(text.end())) {
-		return std::nullopt;
-	}
-	return value;
+[[nodiscard]] auto bounded_uint(T lo, T hi) {
+	return [lo, hi](std::string_view raw) -> std::optional<T> {
+		auto const v = cli::parse_uint<T>(raw);
+		return v && *v >= lo && *v <= hi ? v : std::nullopt;
+	};
 }
 
-[[nodiscard]] auto parse_int64(std::string_view text) -> std::optional<std::int64_t> {
-	if (text.empty()) {
-		return std::nullopt;
-	}
-	auto value = std::int64_t{0};
-	auto const res = std::from_chars(text.data(), std::to_address(text.end()), value);
-	if (std::make_error_code(res.ec) || res.ptr != std::to_address(text.end())) {
-		return std::nullopt;
-	}
-	return value;
-}
-
-[[nodiscard]] auto parse_double(std::string_view text) -> std::optional<double> {
-	if (text.empty()) {
-		return std::nullopt;
-	}
-	auto value = 0.0;
-	auto const res = std::from_chars(text.data(), std::to_address(text.end()), value);
-	if (std::make_error_code(res.ec) || res.ptr != std::to_address(text.end()) || !std::isfinite(value)) {
-		return std::nullopt;
-	}
-	return value;
-}
-
-[[nodiscard]] auto parse_endpoint(std::string_view text) -> std::optional<net::Endpoint> {
-	auto const colon = text.rfind(':');
-	if (colon == std::string_view::npos) {
-		return std::nullopt;
-	}
-	auto const host = text.substr(0, colon);
-	auto const port = parse_uint<std::uint16_t>(text.substr(colon + 1));
-	if (!port || *port == 0) {
-		return std::nullopt;
-	}
-	if (host == "localhost") {
-		return net::Endpoint{.address = net::loopback, .port = *port};
-	}
-	auto addr = net::Address{};
-	auto idx = std::size_t{0};
-	for (auto const part : std::views::split(host, '.')) {
-		auto const octet = parse_uint<std::uint8_t>(std::string_view{part.begin(), part.end()});
-		if (!octet || idx == addr.size()) {
-			return std::nullopt;
+[[nodiscard]] auto bounded_csv(std::size_t lo, std::size_t hi) {
+	return [lo, hi](std::string_view text) -> std::optional<std::vector<std::size_t>> {
+		if (text.empty()) { return std::nullopt; }
+		auto out = std::vector<std::size_t>{};
+		for (auto const part : std::views::split(text, ',')) {
+			auto const v = cli::parse_uint<std::size_t>(std::string_view{part.begin(), part.end()});
+			if (!v || *v < lo || *v > hi || out.size() >= h::max_sweep_points) { return std::nullopt; }
+			out.push_back(*v);
 		}
-		addr.at(idx) = *octet;
-		++idx;
-	}
-	if (idx != addr.size()) {
-		return std::nullopt;
-	}
-	return net::Endpoint{.address = addr, .port = *port};
+		return out.empty() ? std::nullopt : std::optional{std::move(out)};
+	};
 }
 
-[[nodiscard]] auto parse_size_csv(std::string_view text, std::size_t min_val, std::size_t max_val)
-    -> std::optional<std::vector<std::size_t>> {
-	if (text.empty()) {
-		return std::nullopt;
-	}
-	auto out = std::vector<std::size_t>{};
-	for (auto const part : std::views::split(text, ',')) {
-		auto const parsed = parse_uint<std::size_t>(std::string_view{part.begin(), part.end()});
-		if (!parsed || *parsed < min_val || *parsed > max_val || out.size() >= h::max_sweep_points) {
-			return std::nullopt;
-		}
-		out.push_back(*parsed);
-	}
-	return out.empty() ? std::nullopt : std::optional<std::vector<std::size_t>>{std::move(out)};
+[[nodiscard]] auto parse_server(std::string_view text) -> std::optional<net::Endpoint> {
+	auto const ep = cli::parse_endpoint(text);
+	return ep && ep->path.empty() ? std::optional{ep->endpoint()} : std::nullopt;
 }
-
-[[nodiscard]] auto parse_mode(std::string_view text) -> std::optional<h::Mode> {
-	if (text == "prefill") {
-		return h::Mode::Prefill;
-	}
-	if (text == "prefix-cache") {
-		return h::Mode::PrefixCache;
-	}
-	if (text == "decode") {
-		return h::Mode::Decode;
-	}
-	if (text == "repeat-check") {
-		return h::Mode::RepeatCheck;
-	}
-	return std::nullopt;
+[[nodiscard]] auto parse_timeout_ms(std::string_view text) -> std::optional<std::chrono::milliseconds> {
+	auto const raw = cli::parse_uint<std::uint64_t>(text);
+	auto const narrowed = raw ? core::try_narrow<std::int64_t>(*raw) : std::unexpected(core::OutOfRange{});
+	return narrowed && *narrowed > 0 ? std::optional{std::chrono::milliseconds{*narrowed}} : std::nullopt;
 }
-
-[[nodiscard]] auto parse_api(std::string_view text) -> std::optional<h::ApiEndpoint> {
-	if (text == "chat") {
-		return h::ApiEndpoint::ChatCompletions;
-	}
-	if (text == "responses") {
-		return h::ApiEndpoint::Responses;
-	}
-	return std::nullopt;
-}
-
-[[nodiscard]] auto parse_workload(std::string_view text) -> std::optional<h::WorkloadKind> {
-	if (text == "plain") {
-		return h::WorkloadKind::Plain;
-	}
-	if (text == "prose") {
-		return h::WorkloadKind::Prose;
-	}
-	if (text == "code") {
-		return h::WorkloadKind::Code;
-	}
-	if (text == "wide64") {
-		return h::WorkloadKind::Wide64;
-	}
-	if (text == "grammar-json") {
-		return h::WorkloadKind::GrammarJson;
-	}
-	if (text == "grammar-tool") {
-		return h::WorkloadKind::GrammarTool;
-	}
-	return std::nullopt;
-}
-
-[[nodiscard]] auto parse_preset(std::string_view text) -> std::optional<h::PresetKind> {
-	if (text == "plan-m5-prefill") {
-		return h::PresetKind::PlanM5Prefill;
-	}
-	if (text == "plan-m5-decode") {
-		return h::PresetKind::PlanM5Decode;
-	}
-	if (text == "plan-m5-prefix-cache") {
-		return h::PresetKind::PlanM5PrefixCache;
-	}
-	if (text == "plan-m5-repeat-check") {
-		return h::PresetKind::PlanM5RepeatCheck;
-	}
-	if (text == "lmx-c1") {
-		return h::PresetKind::LmxC1;
-	}
-	if (text == "lmx-r1") {
-		return h::PresetKind::LmxR1;
-	}
-	if (text == "lmx-c4") {
-		return h::PresetKind::LmxC4;
-	}
-	if (text == "humaneval-plus") {
-		return h::PresetKind::HumanEvalPlus;
-	}
-	return std::nullopt;
-}
-
-[[nodiscard]] auto parse_effort(std::string_view text) -> std::optional<h::EffortKind> {
-	if (text == "off" || text == "none") {
-		return h::EffortKind::Off;
-	}
-	if (text == "low") {
-		return h::EffortKind::Low;
-	}
-	if (text == "medium") {
-		return h::EffortKind::Medium;
-	}
-	if (text == "high") {
-		return h::EffortKind::High;
-	}
-	if (text == "xhigh") {
-		return h::EffortKind::XHigh;
-	}
-	return std::nullopt;
+[[nodiscard]] auto parse_nonneg_double(std::string_view text) -> std::optional<double> {
+	auto const v = cli::parse_double(text);
+	return v && *v >= 0.0 ? v : std::nullopt;
 }
 
 struct DraftCli {
 	std::optional<net::Endpoint> server;
-	h::ApiEndpoint api = h::ApiEndpoint::ChatCompletions;
+	std::optional<h::ApiEndpoint> api;
 	std::optional<h::Mode> mode;
 	std::optional<h::PresetKind> preset;
 	std::optional<h::WorkloadKind> workload;
-	std::string model = std::string{h::default_model_id};
+	std::optional<std::string> model;
 	std::optional<h::EffortKind> effort;
 	h::StatusProbe status_probe = h::StatusProbe::Enabled;
-	double temperature = 0.0;
-	std::int64_t seed = 0;
+	std::optional<double> temperature;
+	std::optional<std::int64_t> seed;
 	std::optional<std::uint32_t> max_tokens;
 	std::optional<std::size_t> runs;
 	std::optional<std::chrono::milliseconds> timeout;
@@ -268,412 +106,169 @@ struct DraftCli {
 	std::optional<std::filesystem::path> output_path;
 };
 
-auto apply_preset_defaults(h::PresetKind preset, DraftCli& draft) -> void {
-	auto const set_default = []<class T>(std::optional<T>& slot, T value) {
-		if (!slot) {
-			slot = std::move(value);
-		}
-	};
-	set_default(draft.timeout, h::provisional_timeout);
-	switch (preset) {
-	case h::PresetKind::PlanM5Prefill:
-		set_default(draft.mode, h::Mode::Prefill);
-		set_default(draft.workload, h::WorkloadKind::Plain);
-		set_default(draft.effort, h::EffortKind::Off);
-		set_default(draft.max_tokens, h::provisional_prefill_output_tokens);
-		set_default(draft.runs, std::size_t{1});
-		set_default(draft.prompt_tokens,
-		            std::vector<std::size_t>{h::published_prefill_lengths.begin(), h::published_prefill_lengths.end()});
-		return;
-	case h::PresetKind::PlanM5Decode:
-		set_default(draft.mode, h::Mode::Decode);
-		set_default(draft.workload, h::WorkloadKind::Code);
-		set_default(draft.effort, h::EffortKind::Off);
-		set_default(draft.max_tokens, h::provisional_decode_tokens);
-		set_default(draft.runs, h::provisional_decode_runs);
-		set_default(draft.concurrency,
-		            std::vector<std::size_t>{h::published_concurrency_levels.begin(), h::published_concurrency_levels.end()});
-		return;
-	case h::PresetKind::PlanM5PrefixCache:
-		set_default(draft.mode, h::Mode::PrefixCache);
-		set_default(draft.workload, h::WorkloadKind::Code);
-		set_default(draft.effort, h::EffortKind::Off);
-		set_default(draft.context_tokens, h::provisional_prefix_context_tokens);
-		set_default(draft.turns, h::provisional_prefix_turns);
-		set_default(draft.max_tokens, h::provisional_prefix_output_tokens);
-		set_default(draft.runs, std::size_t{1});
-		return;
-	case h::PresetKind::PlanM5RepeatCheck:
-		set_default(draft.mode, h::Mode::RepeatCheck);
-		set_default(draft.workload, h::WorkloadKind::Plain);
-		set_default(draft.effort, h::EffortKind::Off);
-		set_default(draft.max_tokens, h::provisional_repeat_output_tokens);
-		set_default(draft.repeats, h::provisional_repeat_count);
-		set_default(draft.prompt_tokens,
-		            std::vector<std::size_t>{h::published_repeat_lengths.begin(), h::published_repeat_lengths.end()});
-		return;
-	case h::PresetKind::LmxC1:
-		set_default(draft.mode, h::Mode::Decode);
-		set_default(draft.workload, h::WorkloadKind::Code);
-		set_default(draft.effort, h::EffortKind::Off);
-		set_default(draft.max_tokens, h::provisional_decode_tokens);
-		set_default(draft.runs, h::provisional_decode_runs);
-		set_default(draft.concurrency, std::vector<std::size_t>{1});
-		return;
-	case h::PresetKind::LmxR1:
-		set_default(draft.mode, h::Mode::Decode);
-		set_default(draft.workload, h::WorkloadKind::Prose);
-		set_default(draft.effort, h::EffortKind::High);
-		set_default(draft.max_tokens, h::provisional_decode_tokens);
-		set_default(draft.runs, h::provisional_decode_runs);
-		set_default(draft.concurrency, std::vector<std::size_t>{1});
-		return;
-	case h::PresetKind::LmxC4:
-		set_default(draft.mode, h::Mode::Decode);
-		set_default(draft.workload, h::WorkloadKind::Code);
-		set_default(draft.effort, h::EffortKind::Off);
-		set_default(draft.max_tokens, h::provisional_decode_tokens);
-		set_default(draft.runs, h::provisional_decode_runs);
-		set_default(draft.concurrency, std::vector<std::size_t>{4});
-		return;
-	case h::PresetKind::HumanEvalPlus:
-		set_default(draft.mode, h::Mode::Decode);
-		set_default(draft.workload, h::WorkloadKind::Code);
-		set_default(draft.effort, h::EffortKind::Off);
-		set_default(draft.max_tokens, h::provisional_decode_tokens);
-		set_default(draft.runs, h::provisional_decode_runs);
-		set_default(draft.concurrency, std::vector<std::size_t>{1});
-		return;
-	}
-	std::unreachable();
-}
+struct PresetSpec {
+	h::Mode mode = h::Mode::Decode;
+	h::WorkloadKind workload = h::WorkloadKind::Code;
+	h::EffortKind effort = h::EffortKind::Off;
+	std::uint32_t max_tokens = h::provisional_decode_tokens;
+	std::optional<std::size_t> runs = h::provisional_decode_runs;
+	std::optional<std::size_t> repeats = std::nullopt;
+	std::optional<std::size_t> context_tokens = std::nullopt;
+	std::optional<std::size_t> turns = std::nullopt;
+	std::optional<std::span<std::size_t const>> concurrency = std::nullopt;
+	std::optional<std::span<std::size_t const>> prompt_tokens = std::nullopt;
+};
 
-[[nodiscard]] auto load_prompt_file(std::filesystem::path const& path) -> std::expected<std::string, std::string> {
-	auto const mapped = engine::file::Mapping::open(path);
-	if (!mapped) {
-		return std::unexpected(std::format("cannot open --prompt-file '{}': {}", path.string(), engine::file::describe(mapped.error())));
-	}
-	auto const bytes = mapped->bytes();
-	auto text = std::string{};
-	text.reserve(bytes.size());
-	for (auto const b : bytes) {
-		text.push_back(std::bit_cast<char>(b));
-	}
-	if (!engine::simdjson::valid_utf8(text)) {
-		return std::unexpected(std::format("--prompt-file '{}' is not valid UTF-8", path.string()));
-	}
-	return text;
+constexpr auto conc_one = std::array<std::size_t, 1>{1};
+constexpr auto conc_four = std::array<std::size_t, 1>{4};
+
+constexpr auto preset_specs = std::array<PresetSpec, 8>{{
+    {.mode = h::Mode::Prefill, .workload = h::WorkloadKind::Plain, .max_tokens = h::provisional_prefill_output_tokens,
+     .runs = 1, .prompt_tokens = h::published_prefill_lengths},
+    {.concurrency = h::published_concurrency_levels},
+    {.mode = h::Mode::PrefixCache, .max_tokens = h::provisional_prefix_output_tokens, .runs = 1,
+     .context_tokens = h::provisional_prefix_context_tokens, .turns = h::provisional_prefix_turns},
+    {.mode = h::Mode::RepeatCheck, .workload = h::WorkloadKind::Plain, .max_tokens = h::provisional_repeat_output_tokens,
+     .runs = std::nullopt, .repeats = h::provisional_repeat_count, .prompt_tokens = h::published_repeat_lengths},
+    {.concurrency = conc_one},
+    {.workload = h::WorkloadKind::Prose, .effort = h::EffortKind::High, .concurrency = conc_one},
+    {.concurrency = conc_four},
+    {.concurrency = conc_one},
+}};
+static_assert(std::to_underlying(h::PresetKind::HumanEvalPlus) + 1 == preset_specs.size());
+
+auto apply_preset_defaults(h::PresetKind preset, DraftCli& d) -> void {
+	auto const& s = preset_specs.at(std::to_underlying(preset));
+	auto const fill = []<class T>(std::optional<T>& slot, T val) { if (!slot) { slot = std::move(val); } };
+	auto const fill_opt = []<class T>(std::optional<T>& slot, std::optional<T> val) { if (!slot && val) { slot = std::move(*val); } };
+	auto const fill_vec = [](std::optional<std::vector<std::size_t>>& slot, std::optional<std::span<std::size_t const>> src) {
+		if (!slot && src) { slot = std::vector<std::size_t>{src->begin(), src->end()}; }
+	};
+	fill(d.timeout, h::provisional_timeout); fill(d.mode, s.mode); fill(d.workload, s.workload);
+	fill(d.effort, s.effort); fill(d.max_tokens, s.max_tokens);
+	fill_opt(d.runs, s.runs); fill_opt(d.repeats, s.repeats); fill_opt(d.context_tokens, s.context_tokens); fill_opt(d.turns, s.turns);
+	fill_vec(d.concurrency, s.concurrency); fill_vec(d.prompt_tokens, s.prompt_tokens);
 }
 
 [[nodiscard]] auto parse_cli(std::span<std::string_view const> args) -> CliOutcome {
-	if (args.empty()) {
-		return UsageRequested{};
-	}
-	auto draft = DraftCli{};
-	for (auto idx = std::size_t{0}; idx < args.size(); ++idx) {
-		auto const flag = args[idx];
-		if (flag == "-h" || flag == "--help") {
-			return UsageRequested{};
-		}
-		if (flag == "--no-status") {
-			draft.status_probe = h::StatusProbe::Disabled;
-			continue;
-		}
-		auto const take_value = [&](std::string_view name) -> std::optional<std::string_view> {
-			if (idx + 1 >= args.size()) {
-				return std::nullopt;
-			}
-			++idx;
-			std::ignore = name;
-			return args[idx];
+	if (args.empty()) { return cli::HelpRequested{}; }
+	auto d = DraftCli{};
+	auto cur = cli::ArgCursor{args};
+	constexpr auto over = cli::RepeatPolicy::Overwrite;
+	constexpr auto max_pos = engine::model::max_positions;
+	auto const fail = [](std::string msg) -> CliOutcome { return cli::CliError{.message = std::move(msg)}; };
+
+	while (!cur.done()) {
+		auto const flag = cur.next();
+		if (cli::is_help_flag(flag)) { return cli::HelpRequested{}; }
+		if (flag == "--no-status") { d.status_probe = h::StatusProbe::Disabled; continue; }
+		auto const opt = [&](auto& slot, auto const& parser, std::string_view desc) {
+			return cli::parse_flag_value(cur, flag, slot, over, parser, desc);
 		};
-
-		if (flag == "--server") {
-			auto const val = take_value(flag);
-			auto const ep = val ? parse_endpoint(*val) : std::nullopt;
-			if (!ep) {
-				return CliError{.message = "invalid or missing --server (expected a.b.c.d:port or localhost:port)"};
-			}
-			draft.server = *ep;
-		} else if (flag == "--api") {
-			auto const val = take_value(flag);
-			auto const api = val ? parse_api(*val) : std::nullopt;
-			if (!api) {
-				return CliError{.message = "invalid --api (expected 'chat' or 'responses')"};
-			}
-			draft.api = *api;
-		} else if (flag == "--mode") {
-			auto const val = take_value(flag);
-			auto const mode = val ? parse_mode(*val) : std::nullopt;
-			if (!mode) {
-				return CliError{.message = "invalid --mode (expected prefill, prefix-cache, decode, or repeat-check)"};
-			}
-			draft.mode = *mode;
-		} else if (flag == "--preset") {
-			auto const val = take_value(flag);
-			auto const preset = val ? parse_preset(*val) : std::nullopt;
-			if (!preset) {
-				return CliError{.message = "unknown --preset (run with --help to list supported protocol presets)"};
-			}
-			draft.preset = *preset;
-		} else if (flag == "--workload") {
-			auto const val = take_value(flag);
-			auto const wl = val ? parse_workload(*val) : std::nullopt;
-			if (!wl) {
-				return CliError{.message = "invalid --workload (expected plain, prose, code, wide64, grammar-json, or grammar-tool)"};
-			}
-			draft.workload = *wl;
-		} else if (flag == "--model") {
-			auto const val = take_value(flag);
-			if (!val || val->empty()) {
-				return CliError{.message = "--model requires a non-empty value"};
-			}
-			draft.model = std::string{*val};
-		} else if (flag == "--effort") {
-			auto const val = take_value(flag);
-			auto const eff = val ? parse_effort(*val) : std::nullopt;
-			if (!eff) {
-				return CliError{.message = "invalid --effort (expected off, low, medium, high, or xhigh)"};
-			}
-			draft.effort = *eff;
-		} else if (flag == "--concurrency") {
-			auto const val = take_value(flag);
-			auto const parsed = val ? parse_size_csv(*val, 1, h::max_concurrency) : std::nullopt;
-			if (!parsed) {
-				return CliError{
-				    .message = std::format("invalid --concurrency (expected comma-separated integers in [1, {}])", h::max_concurrency)};
-			}
-			draft.concurrency = *parsed;
-		} else if (flag == "--prompt-tokens") {
-			auto const val = take_value(flag);
-			auto const parsed = val ? parse_size_csv(*val, 1, engine::model::max_positions) : std::nullopt;
-			if (!parsed) {
-				return CliError{.message = std::format("invalid --prompt-tokens (expected comma-separated integers in [1, {}])",
-				                                       engine::model::max_positions)};
-			}
-			draft.prompt_tokens = *parsed;
-		} else if (flag == "--context-tokens") {
-			auto const val = take_value(flag);
-			auto const parsed = val ? parse_uint<std::size_t>(*val) : std::nullopt;
-			if (!parsed || *parsed == 0 || *parsed > engine::model::max_positions) {
-				return CliError{
-				    .message = std::format("invalid --context-tokens (expected integer in [1, {}])", engine::model::max_positions)};
-			}
-			draft.context_tokens = *parsed;
-		} else if (flag == "--turns") {
-			auto const val = take_value(flag);
-			auto const parsed = val ? parse_uint<std::size_t>(*val) : std::nullopt;
-			if (!parsed || *parsed == 0 || *parsed > h::max_prefix_turns) {
-				return CliError{.message = std::format("invalid --turns (expected integer in [1, {}])", h::max_prefix_turns)};
-			}
-			draft.turns = *parsed;
-		} else if (flag == "--max-tokens") {
-			auto const val = take_value(flag);
-			auto const parsed = val ? parse_uint<std::uint32_t>(*val) : std::nullopt;
-			if (!parsed || *parsed == 0 || *parsed > engine::model::max_positions) {
-				return CliError{.message = std::format("invalid --max-tokens (expected integer in [1, {}])", engine::model::max_positions)};
-			}
-			draft.max_tokens = *parsed;
-		} else if (flag == "--runs") {
-			auto const val = take_value(flag);
-			auto const parsed = val ? parse_uint<std::size_t>(*val) : std::nullopt;
-			if (!parsed || *parsed == 0 || *parsed > h::max_sweep_points) {
-				return CliError{.message = std::format("invalid --runs (expected integer in [1, {}])", h::max_sweep_points)};
-			}
-			draft.runs = *parsed;
-		} else if (flag == "--repeats") {
-			auto const val = take_value(flag);
-			auto const parsed = val ? parse_uint<std::size_t>(*val) : std::nullopt;
-			if (!parsed || *parsed < 2 || *parsed > h::max_repeats) {
-				return CliError{.message = std::format("invalid --repeats (expected integer in [2, {}])", h::max_repeats)};
-			}
-			draft.repeats = *parsed;
-		} else if (flag == "--timeout-ms") {
-			auto const val = take_value(flag);
-			auto const parsed = val ? parse_uint<std::uint64_t>(*val) : std::nullopt;
-			auto const narrowed = parsed ? core::try_narrow<std::int64_t>(*parsed) : std::unexpected(core::OutOfRange{});
-			if (!parsed || !narrowed || *narrowed <= 0) {
-				return CliError{.message = "invalid --timeout-ms (expected positive integer milliseconds)"};
-			}
-			draft.timeout = std::chrono::milliseconds{*narrowed};
-		} else if (flag == "--temperature") {
-			auto const val = take_value(flag);
-			auto const parsed = val ? parse_double(*val) : std::nullopt;
-			if (!parsed || *parsed < 0.0) {
-				return CliError{.message = "invalid --temperature (expected finite number >= 0.0)"};
-			}
-			draft.temperature = *parsed;
-		} else if (flag == "--seed") {
-			auto const val = take_value(flag);
-			auto const parsed = val ? parse_int64(*val) : std::nullopt;
-			if (!parsed) {
-				return CliError{.message = "invalid --seed (expected 64-bit integer)"};
-			}
-			draft.seed = *parsed;
-		} else if (flag == "--prompt-file") {
-			auto const val = take_value(flag);
-			if (!val || val->empty()) {
-				return CliError{.message = "--prompt-file requires a path"};
-			}
-			draft.prompt_file = std::filesystem::path{*val};
-		} else if (flag == "--out") {
-			auto const val = take_value(flag);
-			if (!val || val->empty()) {
-				return CliError{.message = "--out requires a file path"};
-			}
-			draft.output_path = std::filesystem::path{*val};
-		} else {
-			return CliError{.message = std::format("unknown argument '{}'", flag)};
-		}
+		auto const eopt = [&](auto const& map, auto& slot, std::string_view desc) {
+			return cli::parse_enum_flag(cur, flag, map, slot, over, desc);
+		};
+		auto res = core::Result<void, cli::CliError>{};
+		if (flag == "--server") { res = opt(d.server, parse_server, "a.b.c.d:port or localhost:port"); }
+		else if (flag == "--api") { res = eopt(h::api_names, d.api, "'chat' or 'responses'"); }
+		else if (flag == "--mode") { res = eopt(h::mode_names, d.mode, "prefill, prefix-cache, decode, or repeat-check"); }
+		else if (flag == "--preset") { res = eopt(h::preset_names, d.preset, "supported protocol preset"); }
+		else if (flag == "--workload") { res = eopt(h::workload_cli_names, d.workload, "plain, prose, code, wide64, grammar-json, or grammar-tool"); }
+		else if (flag == "--model") { res = opt(d.model, cli::parse_non_empty_string, "non-empty model id"); }
+		else if (flag == "--effort") { res = opt(d.effort, h::parse_effort, "off, low, high, or xhigh"); }
+		else if (flag == "--concurrency") { res = opt(d.concurrency, bounded_csv(1, h::max_concurrency), std::format("csv in [1, {}]", h::max_concurrency)); }
+		else if (flag == "--prompt-tokens") { res = opt(d.prompt_tokens, bounded_csv(1, max_pos), std::format("csv in [1, {}]", max_pos)); }
+		else if (flag == "--context-tokens") { res = opt(d.context_tokens, bounded_uint<std::size_t>(1, max_pos), std::format("integer in [1, {}]", max_pos)); }
+		else if (flag == "--turns") { res = opt(d.turns, bounded_uint<std::size_t>(1, h::max_prefix_turns), std::format("integer in [1, {}]", h::max_prefix_turns)); }
+		else if (flag == "--max-tokens") { res = opt(d.max_tokens, bounded_uint<std::uint32_t>(1, max_pos), std::format("integer in [1, {}]", max_pos)); }
+		else if (flag == "--runs") { res = opt(d.runs, bounded_uint<std::size_t>(1, h::max_sweep_points), std::format("integer in [1, {}]", h::max_sweep_points)); }
+		else if (flag == "--repeats") { res = opt(d.repeats, bounded_uint<std::size_t>(2, h::max_repeats), std::format("integer in [2, {}]", h::max_repeats)); }
+		else if (flag == "--timeout-ms") { res = opt(d.timeout, parse_timeout_ms, "positive integer milliseconds"); }
+		else if (flag == "--temperature") { res = opt(d.temperature, parse_nonneg_double, "finite number >= 0.0"); }
+		else if (flag == "--seed") { res = opt(d.seed, cli::parse_int<std::int64_t>, "64-bit integer"); }
+		else if (flag == "--prompt-file") { res = opt(d.prompt_file, cli::parse_non_empty_path, "file path"); }
+		else if (flag == "--out") { res = opt(d.output_path, cli::parse_non_empty_path, "file path"); }
+		else { return fail(std::format("unknown argument '{}'", flag)); }
+		if (!res) { return res.error(); }
 	}
 
-	if (draft.preset) {
-		apply_preset_defaults(*draft.preset, draft);
-	}
-	if (!draft.server) {
-		return CliError{.message = "missing required --server <ip:port|localhost:port>"};
-	}
-	if (!draft.mode) {
-		return CliError{.message = "missing required --mode <prefill|prefix-cache|decode|repeat-check> or --preset"};
-	}
-	if (!draft.max_tokens) {
-		return CliError{.message = "missing required --max-tokens <n> (or specify a --preset)"};
-	}
-	if (!draft.timeout) {
-		return CliError{.message = "missing required --timeout-ms <ms> (or specify a --preset)"};
-	}
+	if (d.preset) { apply_preset_defaults(*d.preset, d); }
+	if (!d.server) { return fail("missing required --server <ip:port|localhost:port>"); }
+	if (!d.mode) { return fail("missing required --mode <prefill|prefix-cache|decode|repeat-check> or --preset"); }
+	if (!d.max_tokens) { return fail("missing required --max-tokens <n> (or specify a --preset)"); }
+	if (!d.timeout) { return fail("missing required --timeout-ms <ms> (or specify a --preset)"); }
+	auto const server = d.server.value();
+	auto const mode = d.mode.value();
+	auto const max_tokens = d.max_tokens.value();
+	auto const timeout = d.timeout.value();
 
 	auto custom_prompt = std::optional<std::string>{};
-	if (draft.prompt_file) {
-		auto loaded = load_prompt_file(*draft.prompt_file);
-		if (!loaded) {
-			return CliError{.message = std::move(loaded.error())};
-		}
+	if (d.prompt_file) {
+		auto const& pf = *d.prompt_file;
+		auto loaded = cli::read_text_file(pf);
+		if (!loaded) { return loaded.error(); }
+		if (!core::utf8::valid(*loaded)) { return fail(std::format("--prompt-file '{}' is not valid UTF-8", pf.string())); }
 		custom_prompt = std::move(*loaded);
-		draft.workload = h::WorkloadKind::CustomPrompt;
+		d.workload = h::WorkloadKind::CustomPrompt;
 	}
 
-	auto const mode = *draft.mode;
-	if (mode == h::Mode::Prefill) {
-		if (!draft.prompt_tokens) {
-			return CliError{.message = "mode 'prefill' requires --prompt-tokens <csv> (or --preset plan-m5-prefill)"};
-		}
-		if (!draft.runs) {
-			return CliError{.message = "mode 'prefill' requires --runs <n> (or --preset plan-m5-prefill)"};
-		}
-	} else if (mode == h::Mode::PrefixCache) {
-		if (!draft.context_tokens || !draft.turns) {
-			return CliError{
-			    .message = "mode 'prefix-cache' requires --context-tokens <n> and --turns <n> (or --preset plan-m5-prefix-cache)"};
-		}
-	} else if (mode == h::Mode::Decode) {
-		if (!draft.workload) {
-			return CliError{.message = "mode 'decode' requires --workload <kind>, --prompt-file <path>, or a --preset"};
-		}
-		if (!draft.concurrency) {
-			return CliError{.message = "mode 'decode' requires --concurrency <csv> (or a --preset)"};
-		}
-		if (!draft.runs) {
-			return CliError{.message = "mode 'decode' requires --runs <n> (or a --preset)"};
-		}
-	} else if (mode == h::Mode::RepeatCheck) {
-		if (draft.temperature != 0.0) {
-			return CliError{.message = "mode 'repeat-check' requires --temperature 0.0 for deterministic verification"};
-		}
-		if (!draft.prompt_tokens || !draft.repeats) {
-			return CliError{
-			    .message = "mode 'repeat-check' requires --prompt-tokens <csv> and --repeats <n> (or --preset plan-m5-repeat-check)"};
+	auto const temp = d.temperature.value_or(0.0);
+	if (mode == h::Mode::Prefill && (!d.prompt_tokens || !d.runs)) {
+		return fail("mode 'prefill' requires --prompt-tokens <csv> and --runs <n> (or --preset plan-m5-prefill)");
+	}
+	if (mode == h::Mode::PrefixCache && (!d.context_tokens || !d.turns)) {
+		return fail("mode 'prefix-cache' requires --context-tokens <n> and --turns <n> (or --preset plan-m5-prefix-cache)");
+	}
+	if (mode == h::Mode::Decode && (!d.workload || !d.concurrency || !d.runs)) {
+		return fail("mode 'decode' requires --workload (or --prompt-file), --concurrency <csv>, and --runs <n> (or a --preset)");
+	}
+	if (mode == h::Mode::RepeatCheck) {
+		if (temp != 0.0) { return fail("mode 'repeat-check' requires --temperature 0.0 for deterministic verification"); }
+		if (!d.prompt_tokens || !d.repeats) {
+			return fail("mode 'repeat-check' requires --prompt-tokens <csv> and --repeats <n> (or --preset plan-m5-repeat-check)");
 		}
 	}
 
 	return h::BenchConfig{
-	    .server = *draft.server,
-	    .api = draft.api,
-	    .mode = mode,
-	    .preset = draft.preset,
-	    .workload = draft.workload.value_or(h::WorkloadKind::Plain),
-	    .model = std::move(draft.model),
-	    .effort = draft.effort.value_or(h::EffortKind::Off),
-	    .status_probe = draft.status_probe,
-	    .temperature = draft.temperature,
-	    .seed = draft.seed,
-	    .max_tokens = *draft.max_tokens,
-	    .runs = draft.runs.value_or(1),
-	    .timeout = *draft.timeout,
-	    .concurrency = std::move(draft.concurrency).value_or(std::vector<std::size_t>{1}),
-	    .prompt_tokens = std::move(draft.prompt_tokens).value_or(std::vector<std::size_t>{}),
-	    .context_tokens = draft.context_tokens.value_or(0),
-	    .turns = draft.turns.value_or(0),
-	    .repeats = draft.repeats.value_or(0),
-	    .custom_prompt = std::move(custom_prompt),
-	    .output_path = std::move(draft.output_path),
+	    .server = server, .api = d.api.value_or(h::ApiEndpoint::ChatCompletions), .mode = mode, .preset = d.preset,
+	    .workload = d.workload.value_or(h::WorkloadKind::Plain), .model = std::move(d.model).value_or(std::string{h::default_model_id}),
+	    .effort = d.effort.value_or(h::EffortKind::Off), .status_probe = d.status_probe, .temperature = temp,
+	    .seed = d.seed.value_or(0), .max_tokens = max_tokens, .runs = d.runs.value_or(1), .timeout = timeout,
+	    .concurrency = std::move(d.concurrency).value_or(std::vector<std::size_t>{1}),
+	    .prompt_tokens = std::move(d.prompt_tokens).value_or(std::vector<std::size_t>{}),
+	    .context_tokens = d.context_tokens.value_or(0), .turns = d.turns.value_or(0), .repeats = d.repeats.value_or(0),
+	    .custom_prompt = std::move(custom_prompt), .output_path = std::move(d.output_path),
 	};
 }
 
-[[nodiscard]] auto write_ledger_file(std::filesystem::path const& path, std::string_view json_text) -> std::optional<std::string> {
+[[nodiscard]] auto write_ledger_file(std::filesystem::path const& path, std::string_view text) -> core::Result<void, cli::CliError> {
 	auto const parent = path.has_parent_path() ? path.parent_path() : std::filesystem::path{"."};
 	auto ec = std::error_code{};
 	std::ignore = std::filesystem::create_directories(parent, ec);
-	if (ec) {
-		return std::format("failed creating ledger directory '{}': {}", parent.string(), ec.message());
-	}
-	auto out = engine::file_write::Output::create(path, json_text.size());
-	if (!out) {
-		return std::format("failed creating ledger file '{}'", path.string());
-	}
-	auto bytes = std::vector<std::byte>{};
-	bytes.reserve(json_text.size());
-	for (auto const ch : json_text) {
-		bytes.push_back(std::bit_cast<std::byte>(ch));
-	}
-	if (auto const written = out->write(0, bytes); !written) {
-		return std::format("failed writing ledger file '{}'", path.string());
-	}
-	if (auto const committed = std::move(*out).commit(); !committed) {
-		return std::format("failed committing ledger file '{}'", path.string());
-	}
-	return std::nullopt;
+	if (ec) { return std::unexpected(cli::CliError{.message = std::format("failed creating '{}': {}", parent.string(), ec.message())}); }
+	return cli::write_text_file(path, text);
 }
 
 }
 
 auto main(int argc, char** argv) -> int {
-	auto const arg_count = argc > 0 ? core::narrow<std::size_t>(argc) : std::size_t{0};
-	auto const raw_args = std::span{argv, arg_count};
-	auto args = std::vector<std::string_view>{};
-	if (arg_count > 1) {
-		args.reserve(arg_count - 1);
-		std::ranges::transform(raw_args.subspan(1), std::back_inserter(args), [](auto const entry) {
-			return entry != nullptr ? std::string_view{entry} : std::string_view{};
-		});
-	}
-
+	auto const args = cli::args_from(std::span{argv, argc > 0 ? core::narrow<std::size_t>(argc) : std::size_t{0}});
 	auto const parsed = parse_cli(args);
-	if (std::holds_alternative<UsageRequested>(parsed)) {
-		std::print("{}", format_help());
-		return 0;
-	}
-	if (auto const err = core::alternative<CliError>(parsed)) {
-		std::println("ERROR: {}", err->message);
-		std::println("Run `hadal-bench --help` for usage.");
+	if (std::holds_alternative<cli::HelpRequested>(parsed)) { std::print("{}", format_help()); return 0; }
+	if (auto const err = core::alternative<cli::CliError>(parsed)) {
+		std::println("ERROR: {}\nRun `hadal-bench --help` for usage.", err->message);
 		return 2;
 	}
-
 	auto const& config = std::get<h::BenchConfig>(parsed);
 	auto const result = h::run_benchmark(config);
-	if (!result) {
-		std::println("FAIL: {}", result.error().message);
-		return 1;
-	}
+	if (!result) { std::println("FAIL: {}", result.error().message); return 1; }
 
 	auto const& ledger = *result;
 	auto const ledger_path = config.output_path.value_or(std::filesystem::path{"out"} / "bench" / (ledger.timestamp_utc + ".json"));
-	auto const json_text = h::encode_ledger(ledger) + "\n";
-	if (auto const write_err = write_ledger_file(ledger_path, json_text)) {
-		std::println("FAIL: {}", *write_err);
+	if (auto const written = write_ledger_file(ledger_path, h::encode_ledger(ledger) + "\n"); !written) {
+		std::println("FAIL: {}", written.error().message);
 		return 1;
 	}
-
 	std::print("{}", h::format_summary_table(ledger));
 	std::println("Ledger written: {}", ledger_path.string());
 

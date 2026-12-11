@@ -8,6 +8,5 @@ export import :front;
 export import :validate;
 export import :assembly;
 export import :stream;
-export import :chat_session;
 export import :routes;
 export import :service;

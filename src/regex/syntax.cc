@@ -10,43 +10,27 @@ namespace engine::regex {
 
 /** Why a regular expression was refused: a malformed one, or a feature the engine does not implement exactly. */
 export enum class Fault : std::uint8_t {
-	/** The text ends inside a construct. */
 	UnexpectedEnd,
-	/** A `)` without its `(`, or a `(` never closed. */
 	UnbalancedGroup,
-	/** A quantifier with nothing before it to repeat. */
 	NothingToRepeat,
-	/** A `{` that is no well-formed repetition, or one whose minimum exceeds its maximum. */
 	BadRepetition,
-	/** A repetition count past `max_repetition`. */
 	RepetitionTooLarge,
-	/** An escape the dialect does not define. */
 	BadEscape,
-	/** A class range whose start follows its end, or a class with nothing in it. */
 	BadClass,
-	/** The text is not utf-8, or an escape names no scalar value. */
 	BadCharacter,
-	/** Groups nest past `max_nesting`. */
 	TooDeep,
-	/** The expression grows past the grammar's node bound. */
 	TooLarge,
-	/** `(?=`, `(?!`, `(?<=`, `(?<!`: lookaround. */
 	Lookaround,
-	/** `*?`, `+?`, `??`, `{n,m}?`, or the `U` flag: lazy repetition. */
 	LazyQuantifier,
-	/** `^`, `$`, `\A`, `\z` where the dialect gives them no exact meaning here. */
 	Anchor,
-	/** `\b`, `\B`. */
 	WordBoundary,
-	/** `\1`, `\k<name>`: backreferences. */
 	Backreference,
-	/** `\p{...}`, `\P{...}`: Unicode property classes. */
 	UnicodeProperty,
 	/** A character past ascii under case-insensitivity: the engine folds ascii letters only, so it refuses the rest. */
 	UnicodeCase,
-	/** `[[...]]`, `[:alpha:]`, `&&`, `--`, `~~` inside a class, or a class starting with `]`: class set syntax. */
+	/** Class set syntax (`[[...]]`, `[:alpha:]`, `&&`, `--`, `~~`) or a class starting with `]`. */
 	ClassSyntax,
-	/** A group flag other than `i`, `s`, `m`, `u`, `R`, or a group syntax other than `(?:`, `(?P<n>`, `(?<n>`. */
+	/** A group flag other than `i`, `s`, `m`, `u`, `R`, or group syntax other than `(?:`, `(?P<n>`, `(?<n>`. */
 	GroupSyntax,
 };
 
@@ -56,7 +40,6 @@ export struct [[nodiscard]] RegexError {
 	std::size_t offset;
 
 	[[nodiscard]] constexpr auto retry() const -> core::Retry {
-		// Every fault is of the regex as written.
 		switch (fault) {
 		case Fault::UnexpectedEnd:
 		case Fault::UnbalancedGroup:
@@ -85,145 +68,93 @@ export struct [[nodiscard]] RegexError {
 	[[nodiscard]] constexpr auto operator==(RegexError const&) const -> bool = default;
 };
 
-/** The largest repetition count accepted; past it a regex is refused by name rather than grown without bound. */
 export inline constexpr std::uint32_t max_repetition = 100'000;
-/** The deepest nesting of groups and classes accepted. */
 export inline constexpr std::size_t max_nesting = 128;
 
-/**
- * How a pattern is matched against a whole text. Lark terminals and regex tools match the whole text; a JSON-schema
- * `pattern` searches it, unless a leading `^` or trailing `$` anchors that end.
- */
-export enum class Matching : std::uint8_t {
-	Whole,
-	Search,
-};
+/** Whole-text matching (Lark/tools) vs substring search with optional outer `^`/`$` anchors (JSON Schema `pattern`). */
+export enum class Matching : std::uint8_t { Whole, Search };
 
-enum class Case : std::uint8_t {
-	Sensitive,
-	Insensitive,
-};
-
-/** What `.` matches. */
-enum class Dot : std::uint8_t {
-	/** Every character but the line terminators of either dialect. */
-	Line,
-	/** Every character. */
-	Any,
-};
+enum class Case : std::uint8_t { Sensitive, Insensitive };
+enum class Dot : std::uint8_t { Line, Any };
+enum class Polarity : std::uint8_t { Enable, Disable };
 
 struct Flags {
 	Case letters;
 	Dot dot;
 };
 
-/** Unicode whitespace in both dialects: what `\s` matches. */
-[[nodiscard]] auto space_class() -> CharClass {
-	auto const ranges = std::to_array<Range>({
-	    {.low = 0x09, .high = 0x0d},
-	    {.low = 0x20, .high = 0x20},
-	    {.low = 0xa0, .high = 0xa0},
-	    {.low = 0x1680, .high = 0x1680},
-	    {.low = 0x2000, .high = 0x200a},
-	    {.low = 0x2028, .high = 0x2029},
-	    {.low = 0x202f, .high = 0x202f},
-	    {.low = 0x205f, .high = 0x205f},
-	    {.low = 0x3000, .high = 0x3000},
-	});
-	return CharClass::of(ranges);
-}
+inline constexpr auto digit_ranges = std::to_array<Range>({{.low = '0', .high = '9'}});
+inline constexpr auto word_ranges =
+    std::to_array<Range>({{.low = '0', .high = '9'}, {.low = 'A', .high = 'Z'}, {.low = '_', .high = '_'}, {.low = 'a', .high = 'z'}});
+inline constexpr auto line_breaks = std::to_array<Range>({{.low = '\n', .high = '\n'}, {.low = '\r', .high = '\r'}, {.low = 0x2028, .high = 0x2029}});
+// First 9 ranges are whitespace in both Rust regex and ECMA-262 (`\s`); the trailing two exist in only one dialect (`\S` excludes all 11).
+inline constexpr auto all_space_ranges = std::to_array<Range>({
+    {.low = 0x09, .high = 0x0d},     {.low = 0x20, .high = 0x20},     {.low = 0xa0, .high = 0xa0},     {.low = 0x1680, .high = 0x1680},
+    {.low = 0x2000, .high = 0x200a}, {.low = 0x2028, .high = 0x2029}, {.low = 0x202f, .high = 0x202f}, {.low = 0x205f, .high = 0x205f},
+    {.low = 0x3000, .high = 0x3000}, {.low = 0x85, .high = 0x85},     {.low = 0xfeff, .high = 0xfeff},
+});
 
-/** Unicode whitespace in either dialect: what `\S` never matches. */
-[[nodiscard]] auto any_space_class() -> CharClass {
-	auto out = space_class();
-	out.add(Range{.low = 0x85, .high = 0x85});
-	out.add(Range{.low = 0xfeff, .high = 0xfeff});
-	return out;
-}
+struct ClassSpec {
+	std::span<Range const> ranges;
+	/** When set, the escape denotes `universe \ ranges` instead of `ranges`. */
+	std::optional<Range> universe;
+};
 
-[[nodiscard]] auto digit_class() -> CharClass {
-	return CharClass::of(std::array{Range{.low = '0', .high = '9'}});
-}
+inline constexpr auto class_escapes = std::to_array<std::pair<char, ClassSpec>>({
+    {'d', {.ranges = digit_ranges, .universe = std::nullopt}},
+    {'D', {.ranges = digit_ranges, .universe = Range{.low = 0, .high = 0x7f}}},
+    {'w', {.ranges = word_ranges, .universe = std::nullopt}},
+    {'W', {.ranges = word_ranges, .universe = Range{.low = 0, .high = 0x7f}}},
+    {'s', {.ranges = std::span{all_space_ranges}.first(9), .universe = std::nullopt}},
+    {'S', {.ranges = all_space_ranges, .universe = Range{.low = 0, .high = scalar_end - 1}}},
+});
+inline constexpr auto simple_escapes = std::to_array<std::pair<char, char32_t>>({
+    {'n', '\n'}, {'t', '\t'}, {'r', '\r'}, {'f', '\f'}, {'v', '\v'}, {'a', '\a'},
+});
+inline constexpr auto hex_escapes = std::to_array<std::pair<char, std::size_t>>({{'x', 2}, {'u', 4}, {'U', 8}});
+inline constexpr auto refused_escapes = std::to_array<std::pair<char, Fault>>({
+    {'p', Fault::UnicodeProperty}, {'P', Fault::UnicodeProperty}, {'A', Fault::Anchor},
+    {'z', Fault::Anchor},          {'Z', Fault::Anchor},          {'k', Fault::Backreference},
+});
+inline constexpr auto refused_atoms = std::to_array<std::pair<char, Fault>>({
+    {'^', Fault::Anchor},          {'$', Fault::Anchor},          {'*', Fault::NothingToRepeat},
+    {'+', Fault::NothingToRepeat}, {'?', Fault::NothingToRepeat}, {'{', Fault::BadRepetition},
+});
+inline constexpr auto short_quantifiers = std::to_array<std::pair<char, std::pair<std::uint64_t, std::uint64_t>>>({
+    {'*', {0, unbounded}}, {'+', {1, unbounded}}, {'?', {0, 1}},
+});
+inline constexpr auto refused_quantifier_suffix = std::to_array<std::pair<char, Fault>>({
+    {'?', Fault::LazyQuantifier}, {'+', Fault::BadRepetition}, {'*', Fault::NothingToRepeat}, {'{', Fault::NothingToRepeat},
+});
+inline constexpr auto lookaround_prefixes = std::to_array<std::string_view>({"?=", "?!", "?<=", "?<!"});
 
-[[nodiscard]] auto word_class() -> CharClass {
-	return CharClass::of(std::to_array<Range>({
-	    {.low = '0', .high = '9'},
-	    {.low = 'A', .high = 'Z'},
-	    {.low = '_', .high = '_'},
-	    {.low = 'a', .high = 'z'},
-	}));
-}
-
-[[nodiscard]] auto ascii_class() -> CharClass {
-	return CharClass::of(std::array{Range{.low = 0, .high = 0x7f}});
-}
-
-/** What `.` matches outside `s` mode: everything but `\n`, `\r`, U+2028 and U+2029, the terminators of either dialect. */
-[[nodiscard]] auto line_class() -> CharClass {
-	auto const terminators = CharClass::of(std::to_array<Range>({
-	    {.low = '\n', .high = '\n'},
-	    {.low = '\r', .high = '\r'},
-	    {.low = 0x2028, .high = 0x2029},
-	}));
-	return CharClass::all().minus(terminators);
+template<class T, std::size_t N>
+[[nodiscard]] constexpr auto lookup(std::array<std::pair<char, T>, N> const& table, char code) -> std::optional<T> {
+	for (auto const& [key, value] : table) {
+		if (key == code) {
+			return value;
+		}
+	}
+	return std::nullopt;
 }
 
 /** The class with every ascii letter's other case added. */
 [[nodiscard]] auto case_closed(CharClass const& set) -> CharClass {
 	auto out = set;
 	for (auto letter = char32_t{'a'}; letter <= 'z'; ++letter) {
-		auto const upper = letter - 'a' + 'A';
-		if (set.contains(letter) || set.contains(upper)) {
-			out.add(Range{.low = letter, .high = letter});
-			out.add(Range{.low = upper, .high = upper});
+		if (auto const upper = letter - 'a' + 'A'; set.contains(letter) || set.contains(upper)) {
+			out.add({.low = letter, .high = letter});
+			out.add({.low = upper, .high = upper});
 		}
 	}
 	return out;
 }
 
-/** One character at the front of utf-8 text, with its length. */
-struct Decoded {
-	char32_t point;
-	std::size_t length;
-};
-
-[[nodiscard]] auto decode_front(std::string_view text) -> std::optional<Decoded> {
-	if (text.empty()) {
-		return std::nullopt;
-	}
-	auto const lead = std::uint32_t{std::bit_cast<std::uint8_t>(text[0])};
-	auto const length = lead < 0x80 ? 1U : lead >= 0xf0 && lead < 0xf5 ? 4U : lead >= 0xe0 && lead < 0xf0 ? 3U : lead >= 0xc2 && lead < 0xe0 ? 2U : 0U;
-	if (length == 0 || text.size() < length) {
-		return std::nullopt;
-	}
-	auto value = length == 1 ? lead : lead & (0x7fU >> length);
-	for (auto at = std::size_t{1}; at < length; ++at) {
-		auto const next = std::uint32_t{std::bit_cast<std::uint8_t>(text[at])};
-		if ((next & 0xc0U) != 0x80U) {
-			return std::nullopt;
-		}
-		value = (value << 6U) | (next & 0x3fU);
-	}
-	auto const point = char32_t{value};
-	if (point >= scalar_end || (point >= 0xd800 && point <= 0xdfff) || encoded_length(point) != length) {
-		return std::nullopt;
-	}
-	return Decoded{.point = point, .length = length};
-}
-
 /** Every character of a text must be utf-8 for a literal to match it as written. */
 export [[nodiscard]] auto valid_utf8(std::string_view text) -> bool {
-	while (!text.empty()) {
-		auto const decoded = decode_front(text);
-		if (!decoded) {
-			return false;
-		}
-		text.remove_prefix(decoded->length);
-	}
-	return true;
+	return core::utf8::valid(text);
 }
 
-/** A parsed piece and whether the text it came from was a top-level alternation. */
 struct Parsed {
 	Expr expr;
 	bool alternation;
@@ -233,10 +164,8 @@ template<class T>
 using Parse = core::Result<T, RegexError>;
 
 /**
- * Reads a regular expression in the syntax both the Rust `regex` crate and ECMA-262 give one meaning, and refuses by
- * name what they give different meanings or what the engine does not implement. Where the two dialects' classes
- * differ, a class means the characters both dialects agree on (`\d` is ASCII digits, `\W` ASCII non-word
- * characters), so every match is a match in either dialect.
+ * Parses the common exact subset of Rust `regex` and ECMA-262, refusing dialect divergences and unimplemented features
+ * by name. Where class escapes differ across dialects, each matches only characters both dialects agree on.
  */
 class Reader {
 public:
@@ -250,26 +179,27 @@ public:
 		if (at_ != text_.size()) {
 			return fail(Fault::UnbalancedGroup);
 		}
-		if (store_.full()) {
-			return fail(Fault::TooLarge);
-		}
-		return parsed;
+		return store_.full() ? Parse<Parsed>{fail(Fault::TooLarge)} : parsed;
 	}
 
 private:
+	enum class Context : std::uint8_t { Outside, InClass };
+
 	[[nodiscard]] auto fail(Fault fault) const -> std::unexpected<RegexError> {
 		return std::unexpected(RegexError{.fault = fault, .offset = at_});
 	}
 
 	[[nodiscard]] auto peek() const -> std::optional<char> {
-		if (at_ >= text_.size()) {
-			return std::nullopt;
-		}
-		return text_[at_];
+		return at_ < text_.size() ? std::optional{text_[at_]} : std::nullopt;
 	}
 
 	[[nodiscard]] auto rest() const -> std::string_view {
 		return text_.substr(at_);
+	}
+
+	[[nodiscard]] static auto single_point(CharClass const& set) -> std::optional<char32_t> {
+		auto const ranges = set.ranges();
+		return ranges.size() == 1 && ranges.front().low == ranges.front().high ? std::optional{ranges.front().low} : std::nullopt;
 	}
 
 	[[nodiscard]] auto alternation(Flags flags, std::size_t depth) -> Parse<Parsed> {
@@ -291,15 +221,15 @@ private:
 	[[nodiscard]] auto sequence(Flags& flags, std::size_t depth) -> Parse<Expr> {
 		auto parts = std::vector<Expr>{};
 		while (at_ < text_.size() && peek() != '|' && peek() != ')') {
-			auto atom = this->atom(flags, depth);
-			if (!atom) {
-				return std::unexpected(atom.error());
+			auto parsed = atom(flags, depth);
+			if (!parsed) {
+				return std::unexpected(parsed.error());
 			}
-			if (!*atom) {
+			if (!*parsed) {
 				// A flag group sets flags for the rest of the sequence and matches nothing itself.
 				continue;
 			}
-			auto repeated = quantified(**atom);
+			auto repeated = quantified(**parsed);
 			if (!repeated) {
 				return repeated;
 			}
@@ -310,55 +240,30 @@ private:
 
 	/** Reads one atom; empty for a flag group, which sets `flags` instead. */
 	[[nodiscard]] auto atom(Flags& flags, std::size_t depth) -> Parse<std::optional<Expr>> {
-		// The caller reads an atom only before the end of the text.
 		auto const c = peek().value_or('\0');
-		switch (c) {
-		case '(':
+		if (auto const fault = lookup(refused_atoms, c)) {
+			return fail(*fault);
+		}
+		if (c == '(') {
 			return group(flags, depth);
-		case '[': {
+		}
+		if (c == '[') {
 			++at_;
-			auto set = class_body(flags);
-			if (!set) {
-				return std::unexpected(set.error());
-			}
-			return characters(store_, *set);
+			return class_body(flags).transform([this](CharClass const& set) { return std::optional{characters(store_, set)}; });
 		}
-		case '.':
+		if (c == '.') {
 			++at_;
-			return characters(store_, flags.dot == Dot::Any ? CharClass::all() : line_class());
-		case '^':
-		case '$':
-			return fail(Fault::Anchor);
-		case '*':
-		case '+':
-		case '?':
-			return fail(Fault::NothingToRepeat);
-		case '{':
-			return fail(Fault::BadRepetition);
-		case '\\': {
-			auto set = escape(Context::Outside);
-			if (!set) {
-				return std::unexpected(set.error());
-			}
-			auto const point = single_point(*set);
-			if (flags.letters == Case::Insensitive && point && *point >= 0x80) {
-				return fail(Fault::UnicodeCase);
-			}
-			return characters(store_, flags.letters == Case::Insensitive ? case_closed(*set) : *set);
+			return characters(store_, flags.dot == Dot::Any ? CharClass::all() : CharClass::all().minus(CharClass::of(line_breaks)));
 		}
-		default: {
-			auto const decoded = decode_front(rest());
-			if (!decoded) {
-				return fail(Fault::BadCharacter);
+		return char_atom(Context::Outside).and_then([this, flags](CharClass set) -> Parse<std::optional<Expr>> {
+			if (flags.letters == Case::Insensitive) {
+				if (auto const point = single_point(set); point && *point >= 0x80) {
+					return fail(Fault::UnicodeCase);
+				}
+				set = case_closed(set);
 			}
-			if (flags.letters == Case::Insensitive && decoded->point >= 0x80) {
-				return fail(Fault::UnicodeCase);
-			}
-			at_ += decoded->length;
-			auto const set = CharClass::single(decoded->point);
-			return characters(store_, flags.letters == Case::Insensitive ? case_closed(set) : set);
-		}
-		}
+			return characters(store_, set);
+		});
 	}
 
 	[[nodiscard]] auto group(Flags& flags, std::size_t depth) -> Parse<std::optional<Expr>> {
@@ -367,14 +272,12 @@ private:
 		}
 		++at_;
 		auto inner = flags;
-		if (rest().starts_with('?')) {
+		if (peek() == '?') {
 			auto const syntax = rest();
-			if (syntax.starts_with("?=") || syntax.starts_with("?!") || syntax.starts_with("?<=") || syntax.starts_with("?<!")) {
+			if (std::ranges::any_of(lookaround_prefixes, [&](std::string_view prefix) { return syntax.starts_with(prefix); })) {
 				return fail(Fault::Lookaround);
 			}
-			if (syntax.starts_with("?:")) {
-				at_ += 2;
-			} else if (syntax.starts_with("?P<") || syntax.starts_with("?<")) {
+			if (syntax.starts_with("?P<") || syntax.starts_with("?<")) {
 				at_ += syntax.starts_with("?P<") ? 3 : 2;
 				auto const close = rest().find('>');
 				if (close == std::string_view::npos || close == 0) {
@@ -383,19 +286,33 @@ private:
 				at_ += close + 1;
 			} else {
 				++at_;
-				auto parsed = read_flags(inner);
-				if (!parsed) {
-					return std::unexpected(parsed.error());
-				}
-				if (peek() == ')') {
+				auto polarity = Polarity::Enable;
+				for (auto c = peek();; c = peek()) {
+					if (!c) {
+						return fail(Fault::UnexpectedEnd);
+					}
 					++at_;
-					flags = inner;
-					return std::nullopt;
+					if (*c == ':') {
+						break;
+					}
+					if (*c == ')') {
+						flags = inner;
+						return std::nullopt;
+					}
+					if (*c == 'U') {
+						return fail(Fault::LazyQuantifier);
+					}
+					if (*c == '-') {
+						polarity = Polarity::Disable;
+					} else if (*c == 'i') {
+						inner.letters = polarity == Polarity::Disable ? Case::Sensitive : Case::Insensitive;
+					} else if (*c == 's') {
+						inner.dot = polarity == Polarity::Disable ? Dot::Line : Dot::Any;
+					} else if (!std::string_view{"muR"}.contains(*c)) {
+						// `m` affects only anchors (refused); `u` is already the semantics; `R` narrows `.` by `\r` (already excluded).
+						return fail(Fault::GroupSyntax);
+					}
 				}
-				if (peek() != ':') {
-					return fail(Fault::GroupSyntax);
-				}
-				++at_;
 			}
 		}
 		auto body = alternation(inner, depth + 1);
@@ -409,142 +326,63 @@ private:
 		return body->expr;
 	}
 
-	[[nodiscard]] auto read_flags(Flags& flags) -> Parse<void> {
-		auto negated = false;
-		while (auto const c = peek()) {
-			if (*c == ':' || *c == ')') {
-				return {};
-			}
-			++at_;
-			switch (*c) {
-			case '-':
-				negated = true;
-				break;
-			case 'i':
-				flags.letters = negated ? Case::Sensitive : Case::Insensitive;
-				break;
-			case 's':
-				flags.dot = negated ? Dot::Line : Dot::Any;
-				break;
-			// Multi-line mode changes only anchors, which are refused; Unicode mode is the meaning classes already
-			// have; CRLF mode narrows `.` by `\r`, which it already excludes.
-			case 'm':
-			case 'u':
-			case 'R':
-				break;
-			case 'U':
-				return fail(Fault::LazyQuantifier);
-			default:
-				return fail(Fault::GroupSyntax);
-			}
-		}
-		return fail(Fault::UnexpectedEnd);
-	}
-
 	[[nodiscard]] auto number() -> std::optional<std::uint64_t> {
 		auto const begin = at_;
 		auto value = std::uint64_t{0};
-		while (at_ < text_.size() && text_[at_] >= '0' && text_[at_] <= '9') {
-			value = std::min(value * 10 + static_cast<std::uint64_t>(text_[at_] - '0'), std::uint64_t{max_repetition} + 1);
+		while (at_ < text_.size() && core::ascii_digit(text_[at_])) {
+			value = std::min((value * 10) + static_cast<std::uint64_t>(text_[at_] - '0'), std::uint64_t{max_repetition} + 1);
 			++at_;
 		}
-		if (at_ == begin) {
-			return std::nullopt;
-		}
-		return value;
+		return at_ == begin ? std::nullopt : std::optional{value};
 	}
 
 	[[nodiscard]] auto quantified(Expr body) -> Parse<Expr> {
-		while (auto const c = peek()) {
-			auto min = std::uint64_t{0};
-			auto max = std::uint64_t{unbounded};
-			if (*c == '*') {
-				++at_;
-			} else if (*c == '+') {
-				++at_;
-				min = 1;
-			} else if (*c == '?') {
-				++at_;
-				max = 1;
-			} else if (*c == '{') {
-				++at_;
-				auto const low = number();
-				if (!low) {
-					return fail(Fault::BadRepetition);
-				}
-				min = *low;
-				max = *low;
-				if (peek() == ',') {
-					++at_;
-					max = number().value_or(unbounded);
-				}
-				if (peek() != '}') {
-					return fail(Fault::BadRepetition);
-				}
-				++at_;
-				if ((max != unbounded && max > max_repetition) || min > max_repetition) {
-					return fail(Fault::RepetitionTooLarge);
-				}
-				if (min > max) {
-					return fail(Fault::BadRepetition);
-				}
-			} else {
-				return body;
-			}
-			if (peek() == '?') {
-				return fail(Fault::LazyQuantifier);
-			}
-			if (peek() == '+') {
+		auto bounds = peek().and_then([](char ch) { return lookup(short_quantifiers, ch); });
+		if (bounds) {
+			++at_;
+		} else if (peek() == '{') {
+			++at_;
+			auto const low = number();
+			if (!low) {
 				return fail(Fault::BadRepetition);
 			}
-			// A quantifier of a quantifier is an error in ECMA-262 and redundant in Rust: refused, not guessed.
-			if (auto const next = peek(); next == '*' || next == '+' || next == '?' || next == '{') {
-				return fail(Fault::NothingToRepeat);
+			auto max = *low;
+			if (peek() == ',') {
+				++at_;
+				max = number().value_or(unbounded);
 			}
-			return store_.repeat(body, core::narrow<std::uint32_t>(min), core::narrow<std::uint32_t>(max));
+			if (peek() != '}') {
+				return fail(Fault::BadRepetition);
+			}
+			++at_;
+			if (*low > max_repetition || (max != unbounded && max > max_repetition)) {
+				return fail(Fault::RepetitionTooLarge);
+			}
+			if (*low > max) {
+				return fail(Fault::BadRepetition);
+			}
+			bounds = std::pair{*low, max};
+		} else {
+			return body;
 		}
-		return body;
+		// Lazy (`?`), possessive (`+`), and stacked quantifiers (`*`, `{`) are all refused rather than guessed.
+		if (auto const fault = peek().and_then([](char ch) { return lookup(refused_quantifier_suffix, ch); })) {
+			return fail(*fault);
+		}
+		return store_.repeat(body, core::narrow<std::uint32_t>(bounds->first), core::narrow<std::uint32_t>(bounds->second));
 	}
 
-	enum class Context : std::uint8_t {
-		Outside,
-		InClass,
-	};
-
-	[[nodiscard]] auto hex_scalar(std::size_t digits_wanted) -> Parse<char32_t> {
-		auto value = std::uint32_t{0};
-		auto digits = std::size_t{0};
+	[[nodiscard]] auto hex_scalar(std::size_t width) -> Parse<char32_t> {
 		auto const braced = peek() == '{';
-		if (braced) {
-			++at_;
-		}
-		while (auto const c = peek()) {
-			if (braced && *c == '}') {
-				++at_;
-				break;
-			}
-			if (!braced && digits == digits_wanted) {
-				break;
-			}
-			auto const digit = *c >= '0' && *c <= '9'   ? *c - '0'
-			                   : *c >= 'a' && *c <= 'f' ? *c - 'a' + 10
-			                   : *c >= 'A' && *c <= 'F' ? *c - 'A' + 10
-			                                            : -1;
-			if (digit < 0 || digits >= 8) {
-				return fail(Fault::BadEscape);
-			}
-			value = value * 16 + static_cast<std::uint32_t>(digit);
-			++digits;
-			++at_;
-		}
-		if (digits == 0 || (!braced && digits != digits_wanted)) {
+		auto const body = braced ? rest().substr(1) : rest();
+		auto const len = braced ? body.find('}') : width;
+		auto const value = len != std::string_view::npos && body.size() >= len ? core::parse_hex<std::uint32_t>(body.substr(0, len)) : std::nullopt;
+		if (!value) {
 			return fail(Fault::BadEscape);
 		}
-		auto const point = char32_t{value};
-		if (point >= scalar_end || (point >= 0xd800 && point <= 0xdfff)) {
-			return fail(Fault::BadCharacter);
-		}
-		return point;
+		at_ += len + (braced ? std::size_t{2} : std::size_t{0});
+		auto const point = char32_t{*value};
+		return core::utf8::is_scalar(point) ? Parse<char32_t>{point} : fail(Fault::BadCharacter);
 	}
 
 	/** Reads an escape after its backslash: the class of characters it stands for. */
@@ -555,95 +393,47 @@ private:
 			return fail(Fault::UnexpectedEnd);
 		}
 		++at_;
-		auto const single = [](char32_t point) { return CharClass::single(point); };
-		switch (*c) {
-		case 'n':
-			return single('\n');
-		case 't':
-			return single('\t');
-		case 'r':
-			return single('\r');
-		case 'f':
-			return single('\f');
-		case 'v':
-			return single('\v');
-		case 'a':
-			return single('\a');
-		case 'd':
-			return digit_class();
-		case 'D':
-			return ascii_class().minus(digit_class());
-		case 'w':
-			return word_class();
-		case 'W':
-			return ascii_class().minus(word_class());
-		case 's':
-			return space_class();
-		case 'S':
-			return CharClass::all().minus(any_space_class());
-		case 'x': {
-			auto const point = hex_scalar(2);
-			if (!point) {
-				return std::unexpected(point.error());
-			}
-			return single(*point);
+		if (auto const point = lookup(simple_escapes, *c)) {
+			return CharClass::single(*point);
 		}
-		case 'u': {
-			auto const point = hex_scalar(4);
-			if (!point) {
-				return std::unexpected(point.error());
-			}
-			return single(*point);
+		if (auto const width = lookup(hex_escapes, *c)) {
+			return hex_scalar(*width).transform(CharClass::single);
 		}
-		case 'U': {
-			auto const point = hex_scalar(8);
-			if (!point) {
-				return std::unexpected(point.error());
-			}
-			return single(*point);
+		if (auto const fault = lookup(refused_escapes, *c)) {
+			return fail(*fault);
 		}
-		case 'p':
-		case 'P':
-			return fail(Fault::UnicodeProperty);
-		case 'b':
-		case 'B':
-			return context == Context::InClass ? fail(Fault::BadEscape) : fail(Fault::WordBoundary);
-		case 'A':
-		case 'z':
-		case 'Z':
-			return fail(Fault::Anchor);
-		case 'k':
+		if (auto const spec = lookup(class_escapes, *c)) {
+			auto const base = CharClass::of(spec->ranges);
+			return spec->universe ? CharClass::of(std::array{*spec->universe}).minus(base) : base;
+		}
+		if (*c == 'b' || *c == 'B') {
+			return fail(context == Context::InClass ? Fault::BadEscape : Fault::WordBoundary);
+		}
+		if (core::ascii_digit(*c)) {
 			return fail(Fault::Backreference);
-		default:
-			if (*c >= '0' && *c <= '9') {
-				return fail(Fault::Backreference);
-			}
-			// Both dialects read an escaped ascii punctuation character as itself.
-			if (std::string_view{"\\.+*?()|[]{}^$#&-~/\"'<>!@%,:;=_`"}.contains(*c)) {
-				return single(char32_t{static_cast<unsigned char>(*c)});
-			}
-			return fail(Fault::BadEscape);
 		}
+		// Both dialects read an escaped ascii punctuation character as itself.
+		if (std::string_view{"\\.+*?()|[]{}^$#&-~/\"'<>!@%,:;=_`"}.contains(*c)) {
+			return CharClass::single(char32_t{static_cast<unsigned char>(*c)});
+		}
+		return fail(Fault::BadEscape);
 	}
 
-	/** One member of a class: a character, or an escape's class. */
-	[[nodiscard]] auto class_atom() -> Parse<CharClass> {
+	/** One character or escape atom, decoding UTF-8 at the boundary. */
+	[[nodiscard]] auto char_atom(Context context) -> Parse<CharClass> {
 		if (peek() == '\\') {
-			return escape(Context::InClass);
+			return escape(context);
 		}
-		auto const decoded = decode_front(rest());
-		if (!decoded) {
-			return at_ >= text_.size() ? fail(Fault::UnexpectedEnd) : fail(Fault::BadCharacter);
+		if (at_ >= text_.size()) {
+			return fail(Fault::UnexpectedEnd);
 		}
-		at_ += decoded->length;
-		return CharClass::single(decoded->point);
-	}
-
-	[[nodiscard]] static auto single_point(CharClass const& set) -> std::optional<char32_t> {
-		if (set.ranges().size() == 1 && set.ranges().front().low == set.ranges().front().high) {
-			return set.ranges().front().low;
+		auto const next = core::utf8::step(rest());
+		auto const scalar = core::alternative<core::utf8::Scalar>(next);
+		if (!scalar) {
+			return fail(Fault::BadCharacter);
 		}
-		return std::nullopt;
+		at_ += scalar->length;
+		return CharClass::single(scalar->value);
 	}
 
 	/** Reads a class after its `[`, through its `]`. */
@@ -656,56 +446,46 @@ private:
 			return fail(Fault::ClassSyntax);
 		}
 		auto set = CharClass{};
-		// Whether a member written out (not an escape's class) lies past ascii.
-		auto wide = false;
-		while (true) {
+		while (peek() != ']') {
 			auto const c = peek();
 			if (!c) {
 				return fail(Fault::UnexpectedEnd);
 			}
-			if (*c == ']') {
-				++at_;
-				break;
-			}
 			if (*c == '[' || rest().starts_with("&&") || rest().starts_with("--") || rest().starts_with("~~")) {
 				return fail(Fault::ClassSyntax);
 			}
-			auto first = class_atom();
+			auto const first = char_atom(Context::InClass);
 			if (!first) {
 				return first;
 			}
+			auto const point = single_point(*first);
+			auto check_point = point;
 			if (peek() == '-' && !rest().starts_with("-]")) {
 				++at_;
-				auto last = class_atom();
+				auto const last = char_atom(Context::InClass);
 				if (!last) {
 					return last;
 				}
-				auto const low = single_point(*first);
-				auto const high = single_point(*last);
-				if (!low || !high || *low > *high) {
+				check_point = single_point(*last);
+				if (!point || !check_point || *point > *check_point) {
 					return fail(Fault::BadClass);
 				}
-				wide = wide || *high >= 0x80;
-				set.add(Range{.low = *low, .high = *high});
+				set.add({.low = *point, .high = *check_point});
 			} else {
-				auto const point = single_point(*first);
-				wide = wide || (point && *point >= 0x80);
 				set.add(*first);
 			}
-		}
-		if (flags.letters == Case::Insensitive) {
-			if (wide) {
+			if (flags.letters == Case::Insensitive && check_point && *check_point >= 0x80) {
 				return fail(Fault::UnicodeCase);
 			}
+		}
+		++at_;
+		if (flags.letters == Case::Insensitive) {
 			set = case_closed(set);
 		}
 		if (negated) {
 			set = set.complemented();
 		}
-		if (set.empty()) {
-			return fail(Fault::BadClass);
-		}
-		return set;
+		return set.empty() ? Parse<CharClass>{fail(Fault::BadClass)} : Parse<CharClass>{std::move(set)};
 	}
 
 	Store& store_;
@@ -713,49 +493,37 @@ private:
 	std::size_t at_ = 0;
 };
 
-/** Whether the character at `end - 1` is escaped: an odd run of backslashes stands before it. */
-[[nodiscard]] auto escaped_at(std::string_view text, std::size_t at) -> bool {
-	auto count = std::size_t{0};
-	while (at > count && text[at - count - 1] == '\\') {
-		++count;
-	}
-	return count % 2 == 1;
-}
-
 /**
  * The language of a regular expression: the whole texts it matches. With `Matching::Search`, a pattern matches every
  * text containing a match, except that a leading `^` and a trailing `$` pin the match to that end; an anchor anywhere
  * else, or anchors around a top-level alternation (`^a|b$`), is refused.
  */
 export [[nodiscard]] auto parse(Store& store, std::string_view text, Matching matching) -> core::Result<Expr, RegexError> {
-	if (matching == Matching::Whole) {
-		auto parsed = Reader{store, text}.whole();
-		if (!parsed) {
-			return std::unexpected(parsed.error());
-		}
-		return parsed->expr;
+	auto const anchored_start = matching == Matching::Search && text.starts_with('^');
+	auto body = anchored_start ? text.substr(1) : text;
+	auto slashes = std::size_t{0};
+	while (matching == Matching::Search && body.size() > slashes + 1 && body[body.size() - 2 - slashes] == '\\') {
+		++slashes;
 	}
-	auto body = text;
-	auto const anchored_start = body.starts_with('^');
-	if (anchored_start) {
-		body.remove_prefix(1);
-	}
-	auto const anchored_end = body.ends_with('$') && !escaped_at(body, body.size() - 1);
+	auto const anchored_end = matching == Matching::Search && body.ends_with('$') && slashes % 2 == 0;
 	if (anchored_end) {
 		body.remove_suffix(1);
 	}
-	auto parsed = Reader{store, body}.whole();
+	auto parsed = Reader{store, body}.whole().transform_error([anchored_start](RegexError error) {
+		error.offset += anchored_start ? 1U : 0U;
+		return error;
+	});
 	if (!parsed) {
-		auto error = parsed.error();
-		error.offset += anchored_start ? 1 : 0;
-		return std::unexpected(error);
+		return std::unexpected(parsed.error());
+	}
+	if (matching == Matching::Whole) {
+		return parsed->expr;
 	}
 	if ((anchored_start || anchored_end) && parsed->alternation) {
 		return std::unexpected(RegexError{.fault = Fault::Anchor, .offset = 0});
 	}
 	auto const text_any = any_text(store);
-	auto const parts = std::array{anchored_start ? empty : text_any, parsed->expr, anchored_end ? empty : text_any};
-	auto const out = store.sequence(parts);
+	auto const out = store.sequence(std::array{anchored_start ? empty : text_any, parsed->expr, anchored_end ? empty : text_any});
 	if (store.full()) {
 		return std::unexpected(RegexError{.fault = Fault::TooLarge, .offset = 0});
 	}

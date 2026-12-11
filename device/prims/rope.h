@@ -111,6 +111,68 @@ inline constexpr float half_pi_3_f32 = 0x1.aa2216p-19F;
 inline constexpr float two_over_pi_f32 = 0x1.45f306p-1F;
 inline constexpr float round_shifter_f32 = 0x1.8p23F;
 
+[[nodiscard]] consteval auto sqrt_f64(double x) -> double {
+	double y = x > 0.0 ? 0.5 * (x + 1.0) : 0.0;
+	for (int iter = 0; iter < 64; ++iter) {
+		y = 0.5 * (y + x / y);
+	}
+	return y;
+}
+
+[[nodiscard]] consteval auto step_ratio_64_f64() -> double {
+	double r = 1.0 / theta;
+	for (int s = 0; s < 6; ++s) {
+		r = sqrt_f64(r);
+	}
+	return r;
+}
+
+inline constexpr double odd_pair_ratio_64 = step_ratio_64_f64();
+
+static_assert((odd_pair_ratio_64 * odd_pair_ratio_64 - inverse_frequency_f64[1]) < 1e-15 &&
+                  (inverse_frequency_f64[1] - odd_pair_ratio_64 * odd_pair_ratio_64) < 1e-15,
+              "64-pair odd-pair frequency ratio matches 1e7^(-1/64) to double precision");
+
+template<unsigned Pairs>
+[[nodiscard]] consteval auto build_inv_freq_f64() -> engine::model::Array<double, Pairs> {
+	static_assert(Pairs == 32U || Pairs == 64U, "Qwen4 RoPE supports 32-pair (QSA/Indexer) and 64-pair (DFlash2) tables");
+	engine::model::Array<double, Pairs> table{};
+	if constexpr (Pairs == 32U) {
+		for (engine::model::Count m = 0; m < pairs; ++m) {
+			table[m] = inverse_frequency_f64[m];
+		}
+	} else {
+		for (engine::model::Count m = 0; m < pairs; ++m) {
+			table[2 * m] = inverse_frequency_f64[m];
+			table[2 * m + 1] = inverse_frequency_f64[m] * odd_pair_ratio_64;
+		}
+	}
+	return table;
+}
+
+template<unsigned Pairs>
+[[nodiscard]] consteval auto build_inv_freq_f32() -> engine::model::Array<float, Pairs> {
+	static_assert(Pairs == 32U || Pairs == 64U, "Qwen4 RoPE supports 32-pair (QSA/Indexer) and 64-pair (DFlash2) tables");
+	engine::model::Array<float, Pairs> table{};
+	if constexpr (Pairs == 32U) {
+		for (engine::model::Count m = 0; m < pairs; ++m) {
+			table[m] = inverse_frequency_f32[m];
+		}
+	} else {
+		auto const f64 = build_inv_freq_f64<Pairs>();
+		for (engine::model::Count j = 0; j < Pairs; ++j) {
+			table[j] = static_cast<float>(f64[j]);
+		}
+	}
+	return table;
+}
+
+template<unsigned Pairs>
+inline constexpr engine::model::Array<double, Pairs> inv_freq_f64_table = build_inv_freq_f64<Pairs>();
+
+template<unsigned Pairs>
+inline constexpr engine::model::Array<float, Pairs> inv_freq_f32_table = build_inv_freq_f32<Pairs>();
+
 [[nodiscard]] constexpr auto sine_series_f64(double r) -> double {
 	double const z = r * r;
 	double p = 1.0 / 355687428096000.0;
@@ -157,59 +219,63 @@ inline constexpr float round_shifter_f32 = 0x1.8p23F;
 	return __builtin_fmaf(z, p, 1.0F);
 }
 
+/** Branchless quadrant rotation for `q = k & 3`: eliminates 4-way divergent `brx.idx` jump tables bit-exactly. */
+[[nodiscard]] constexpr auto quadrant_rotate(float c, float s, unsigned q) -> Rotation {
+	unsigned const cb = __builtin_bit_cast(unsigned, c);
+	unsigned const sb = __builtin_bit_cast(unsigned, s);
+	bool const odd = (q & 1U) != 0U;
+	unsigned const cos_flip = ((q + 1U) & 2U) << 30U;
+	unsigned const sin_flip = (q & 2U) << 30U;
+	return {
+	    .cos = __builtin_bit_cast(float, (odd ? sb : cb) ^ cos_flip),
+	    .sin = __builtin_bit_cast(float, (odd ? cb : sb) ^ sin_flip),
+	};
 }
 
-/** Fast FP32 RoPE cos/sin for positions below `fp64_threshold` (262,144). */
-[[nodiscard]] constexpr auto rotation_f32(unsigned pos, unsigned pair) -> Rotation {
-	float const x = static_cast<float>(pos) * inverse_frequency_f32[pair];
+}
+
+/** Fast FP32 RoPE cos/sin from pre-multiplied angle `x` for positions below `fp64_threshold` (262,144). */
+[[nodiscard]] constexpr auto rotation_angle_f32(float x) -> Rotation {
 	float const k = __builtin_fmaf(x, detail::two_over_pi_f32, detail::round_shifter_f32) - detail::round_shifter_f32;
 	float r = __builtin_fmaf(-k, detail::half_pi_0_f32, x);
 	r = __builtin_fmaf(-k, detail::half_pi_1_f32, r);
 	r = __builtin_fmaf(-k, detail::half_pi_2_f32, r);
 	r = __builtin_fmaf(-k, detail::half_pi_3_f32, r);
-	float const s = detail::sine_series_f32(r);
-	float const c = detail::cosine_series_f32(r);
-	switch (static_cast<unsigned>(k) & 3U) {
-	case 0U:
-		return {.cos = c, .sin = s};
-	case 1U:
-		return {.cos = -s, .sin = c};
-	case 2U:
-		return {.cos = -c, .sin = -s};
-	default:
-		return {.cos = s, .sin = -c};
-	}
+	return detail::quadrant_rotate(detail::cosine_series_f32(r), detail::sine_series_f32(r), static_cast<unsigned>(k) & 3U);
+}
+
+/** Exact FP64 RoPE cos/sin from pre-multiplied angle `x` using 3-part pi/2 reduction (accurate through 1M). */
+[[nodiscard]] constexpr auto rotation_angle_f64(double x) -> Rotation {
+	double const k = (x * detail::two_over_pi_f64 + detail::round_shifter_f64) - detail::round_shifter_f64;
+	double const r = ((x - k * detail::half_pi_hi_f64) - k * detail::half_pi_mid_f64) - k * detail::half_pi_lo_f64;
+	return detail::quadrant_rotate(static_cast<float>(detail::cosine_series_f64(r)), static_cast<float>(detail::sine_series_f64(r)),
+	                               static_cast<unsigned>(static_cast<unsigned long long>(k) & 3ULL));
+}
+
+/** Fast FP32 RoPE cos/sin for positions below `fp64_threshold` (262,144) on QSA 32-pair tables. */
+[[nodiscard]] constexpr auto rotation_f32(unsigned pos, unsigned pair) -> Rotation {
+	return rotation_angle_f32(static_cast<float>(pos) * inverse_frequency_f32[pair]);
 }
 
 /** Exact FP64 RoPE cos/sin using 53-bit `inverse_frequency_f64` and 3-part pi/2 reduction (accurate through 1M). */
 [[nodiscard]] constexpr auto rotation_f64(unsigned pos, unsigned pair) -> Rotation {
-	double const x = static_cast<double>(pos) * inverse_frequency_f64[pair];
-	double const k = (x * detail::two_over_pi_f64 + detail::round_shifter_f64) - detail::round_shifter_f64;
-	double const r = ((x - k * detail::half_pi_hi_f64) - k * detail::half_pi_mid_f64) - k * detail::half_pi_lo_f64;
-	double const s = detail::sine_series_f64(r);
-	double const c = detail::cosine_series_f64(r);
-	switch (static_cast<unsigned long long>(k) & 3ULL) {
-	case 0ULL:
-		return {.cos = static_cast<float>(c), .sin = static_cast<float>(s)};
-	case 1ULL:
-		return {.cos = static_cast<float>(-s), .sin = static_cast<float>(c)};
-	case 2ULL:
-		return {.cos = static_cast<float>(-c), .sin = static_cast<float>(-s)};
-	default:
-		return {.cos = static_cast<float>(s), .sin = static_cast<float>(-c)};
-	}
+	return rotation_angle_f64(static_cast<double>(pos) * inverse_frequency_f64[pair]);
 }
 
-/**
- * Qwen4 RoPE cos/sin for text token index `pos` and rotary pair `pair` (0..31): uses fast FP32 below 262,144 and
- * exact FP64 from 262,144 onward to eliminate 1M-context phase drift.
- */
+/** Generalized RoPE cos/sin for `Pairs` (`32` QSA/Indexer partial mRoPE64 or `64` DFlash2 full RoPE128). */
+template<unsigned Pairs>
 [[nodiscard]] constexpr auto rotation(unsigned pos, unsigned pair) -> Rotation {
+	static_assert(Pairs == 32U || Pairs == 64U, "Qwen4 RoPE supports 32-pair and 64-pair tables");
 	// Essential branch: FP32 angle arithmetic drifts past 262,144 while FP64 has 1/64 throughput on sm_86 below it.
 	if (pos >= fp64_threshold) {
-		return rotation_f64(pos, pair);
+		return rotation_angle_f64(static_cast<double>(pos) * detail::inv_freq_f64_table<Pairs>[pair]);
 	}
-	return rotation_f32(pos, pair);
+	return rotation_angle_f32(static_cast<float>(pos) * detail::inv_freq_f32_table<Pairs>[pair]);
+}
+
+/** Qwen4 QSA 32-pair RoPE cos/sin for text token index `pos` and rotary pair `pair` (0..31). */
+[[nodiscard]] constexpr auto rotation(unsigned pos, unsigned pair) -> Rotation {
+	return rotation<pairs>(pos, pair);
 }
 
 /** Interleaved mRoPE cos/sin for 3D position `pos` and rotary pair `pair` (0..31). */

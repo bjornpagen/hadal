@@ -11,7 +11,7 @@ export struct ByteSet {
 	std::array<std::uint64_t, 4> words;
 
 	[[nodiscard]] static constexpr auto none() -> ByteSet {
-		return ByteSet{.words = {}};
+		return {.words = {}};
 	}
 
 	[[nodiscard]] static constexpr auto range(std::uint8_t low, std::uint8_t high) -> ByteSet {
@@ -31,23 +31,15 @@ export struct ByteSet {
 	}
 
 	[[nodiscard]] constexpr auto empty() const -> bool {
-		return std::ranges::all_of(words, [](std::uint64_t word) { return word == 0; });
+		return words == none().words;
 	}
 
 	[[nodiscard]] constexpr auto united(ByteSet const& other) const -> ByteSet {
-		auto out = *this;
-		for (auto index = std::size_t{0}; index < words.size(); ++index) {
-			out.words.at(index) |= other.words.at(index);
-		}
-		return out;
+		return {.words = {words[0] | other.words[0], words[1] | other.words[1], words[2] | other.words[2], words[3] | other.words[3]}};
 	}
 
 	[[nodiscard]] constexpr auto intersected(ByteSet const& other) const -> ByteSet {
-		auto out = *this;
-		for (auto index = std::size_t{0}; index < words.size(); ++index) {
-			out.words.at(index) &= other.words.at(index);
-		}
-		return out;
+		return {.words = {words[0] & other.words[0], words[1] & other.words[1], words[2] & other.words[2], words[3] & other.words[3]}};
 	}
 
 	[[nodiscard]] constexpr auto operator==(ByteSet const&) const -> bool = default;
@@ -61,49 +53,30 @@ export struct Expr {
 	[[nodiscard]] constexpr auto operator<=>(Expr const&) const = default;
 };
 
-/** The empty language. */
 export inline constexpr auto nothing = Expr{.id = 0};
-/** The empty string alone. */
 export inline constexpr auto empty = Expr{.id = 1};
-/** Every byte string. */
 export inline constexpr auto everything = Expr{.id = 2};
-
-/** A repetition with no upper bound. */
 export inline constexpr auto unbounded = std::numeric_limits<std::uint32_t>::max();
 
-struct Nothing {
-	[[nodiscard]] constexpr auto operator==(Nothing const&) const -> bool = default;
-};
-struct Empty {
-	[[nodiscard]] constexpr auto operator==(Empty const&) const -> bool = default;
-};
-struct Bytes {
-	ByteSet set;
+enum class Atom : std::uint8_t { Nothing, Empty };
+enum class Connective : std::uint8_t { Or, And };
 
-	[[nodiscard]] constexpr auto operator==(Bytes const&) const -> bool = default;
-};
 /** A sequence, kept right-nested: the head is never itself a sequence. */
 struct Concat {
 	Expr head;
 	Expr tail;
-
 	[[nodiscard]] constexpr auto operator==(Concat const&) const -> bool = default;
 };
-/** A union of at least two alternatives, sorted and distinct; byte sets merged into one. */
-struct Or {
-	std::vector<Expr> alternatives;
-
-	[[nodiscard]] auto operator==(Or const&) const -> bool = default;
+/** A union or intersection of at least two expressions, sorted and distinct; byte sets merged into one. */
+template<Connective Op>
+struct List {
+	std::vector<Expr> parts;
+	[[nodiscard]] auto operator==(List const&) const -> bool = default;
 };
-/** An intersection of at least two expressions, sorted and distinct. */
-struct And {
-	std::vector<Expr> conjuncts;
-
-	[[nodiscard]] auto operator==(And const&) const -> bool = default;
-};
+using Or = List<Connective::Or>;
+using And = List<Connective::And>;
 struct Not {
 	Expr negated;
-
 	[[nodiscard]] constexpr auto operator==(Not const&) const -> bool = default;
 };
 /** `body{min,max}`, max `unbounded` for none; never the trivial forms `{1,1}` or `{0,0}`. */
@@ -111,171 +84,50 @@ struct Repeat {
 	Expr body;
 	std::uint32_t min;
 	std::uint32_t max;
-
 	[[nodiscard]] constexpr auto operator==(Repeat const&) const -> bool = default;
 };
 
-using Node = std::variant<Nothing, Empty, Bytes, Concat, Or, And, Not, Repeat>;
+using Node = std::variant<Atom, ByteSet, Concat, Or, And, Not, Repeat>;
 
-/** FNV-1a over 64-bit words. */
-struct Fnv {
-	std::uint64_t value;
-
-	auto operator()(std::uint64_t word) -> void {
-		value = (value ^ word) * 0x100000001b3;
-	}
-};
-
-/** A node's hash, mixed from its kind and fields without building a key. */
-[[nodiscard]] auto hash_of(Node const& node) -> std::uint64_t {
-	auto mix = Fnv{.value = 0xcbf29ce484222325};
-	mix(node.index());
-	std::visit(
-	    [&mix](auto const& held) {
-		    using Held = std::remove_cvref_t<decltype(held)>;
-		    if constexpr (std::is_same_v<Held, Bytes>) {
-			    for (auto const word : held.set.words) {
-				    mix(word);
-			    }
-		    } else if constexpr (std::is_same_v<Held, Concat>) {
-			    mix(held.head.id);
-			    mix(held.tail.id);
-		    } else if constexpr (std::is_same_v<Held, Or>) {
-			    for (auto const part : held.alternatives) {
-				    mix(part.id);
-			    }
-		    } else if constexpr (std::is_same_v<Held, And>) {
-			    for (auto const part : held.conjuncts) {
-				    mix(part.id);
-			    }
-		    } else if constexpr (std::is_same_v<Held, Not>) {
-			    mix(held.negated.id);
-		    } else if constexpr (std::is_same_v<Held, Repeat>) {
-			    mix(held.body.id);
-			    mix(held.min);
-			    mix(held.max);
-		    }
-	    },
-	    node);
-	// The table indexes by the low bits, which FNV leaves weak for small words: they are mixed down from the high ones.
-	auto const hash = mix.value;
-	return ((hash ^ (hash >> 31U)) * 0x9e3779b97f4a7c15U) ^ (hash >> 29U);
+[[nodiscard]] constexpr auto fnv(std::uint64_t state, std::uint64_t word) -> std::uint64_t {
+	return (state ^ word) * 0x100'0000'01b3ULL;
 }
 
-/**
- * Ids by hash, in open addressing: finding an existing node allocates nothing. Slots hold id + 1, 0 when empty; the
- * table doubles before it is half full, rehashing from the hashes the store keeps per node.
- */
-class IdTable {
-public:
-	template<class Same>
-	[[nodiscard]] auto find(std::uint64_t hash, Same same) const -> std::optional<std::uint32_t> {
-		if (slots_.empty()) {
-			return std::nullopt;
-		}
-		for (auto at = hash & (slots_.size() - 1);; at = (at + 1) & (slots_.size() - 1)) {
-			auto const slot = slots_[at];
-			if (slot == 0) {
-				return std::nullopt;
-			}
-			if (same(slot - 1)) {
-				return slot - 1;
-			}
-		}
+struct U64Hash {
+	[[nodiscard]] constexpr auto operator()(std::uint64_t key) const -> std::size_t {
+		return static_cast<std::size_t>(core::splitmix64(key));
 	}
-
-	template<class HashOf>
-	auto insert(std::uint64_t hash, std::uint32_t id, HashOf hash_of_id) -> void {
-		if ((count_ + 1) * 2 > slots_.size()) {
-			auto const old = std::exchange(slots_, std::vector<std::uint32_t>(std::max<std::size_t>(64, slots_.size() * 2), 0));
-			for (auto const slot : old) {
-				if (slot != 0) {
-					place(hash_of_id(slot - 1), slot);
-				}
-			}
-		}
-		place(hash, id + 1);
-		++count_;
-	}
-
-private:
-	auto place(std::uint64_t hash, std::uint32_t slot) -> void {
-		auto at = hash & (slots_.size() - 1);
-		while (slots_[at] != 0) {
-			at = (at + 1) & (slots_.size() - 1);
-		}
-		slots_[at] = slot;
-	}
-
-	std::vector<std::uint32_t> slots_;
-	std::size_t count_ = 0;
 };
 
-/** Derivatives by (expression, byte), in open addressing like `IdTable`. */
-class DerivativeTable {
-public:
-	[[nodiscard]] auto find(std::uint64_t key) const -> std::optional<std::uint32_t> {
-		if (keys_.empty()) {
-			return std::nullopt;
-		}
-		for (auto at = mixed(key) & (keys_.size() - 1);; at = (at + 1) & (keys_.size() - 1)) {
-			if (keys_[at] == empty_key) {
-				return std::nullopt;
-			}
-			if (keys_[at] == key) {
-				return values_[at];
-			}
-		}
+struct NodeHash {
+	[[nodiscard]] auto operator()(Node const& node) const -> std::size_t {
+		auto const base = fnv(0xcbf2'9ce4'8422'2325ULL, node.index());
+		auto const mixed = core::match(
+		    node,
+		    [base](Atom atom) { return fnv(base, std::to_underlying(atom)); },
+		    [base](ByteSet const& set) { return std::ranges::fold_left(set.words, base, fnv); },
+		    [base](Concat const& held) { return fnv(fnv(base, held.head.id), held.tail.id); },
+		    [base]<Connective Op>(List<Op> const& held) {
+			    return std::ranges::fold_left(held.parts, base, [](std::uint64_t acc, Expr part) { return fnv(acc, part.id); });
+		    },
+		    [base](Not const& held) { return fnv(base, held.negated.id); },
+		    [base](Repeat const& held) { return fnv(fnv(fnv(base, held.body.id), held.min), held.max); });
+		return static_cast<std::size_t>(core::splitmix64(mixed));
 	}
-
-	auto insert(std::uint64_t key, std::uint32_t value) -> void {
-		if ((count_ + 1) * 2 > keys_.size()) {
-			auto const old_keys = std::exchange(keys_, std::vector<std::uint64_t>(std::max<std::size_t>(256, keys_.size() * 2), empty_key));
-			auto const old_values = std::exchange(values_, std::vector<std::uint32_t>(keys_.size(), 0));
-			for (auto at = std::size_t{0}; at < old_keys.size(); ++at) {
-				if (old_keys[at] != empty_key) {
-					place(old_keys[at], old_values[at]);
-				}
-			}
-		}
-		place(key, value);
-		++count_;
-	}
-
-private:
-	static constexpr auto empty_key = std::numeric_limits<std::uint64_t>::max();
-
-	[[nodiscard]] static auto mixed(std::uint64_t key) -> std::uint64_t {
-		return (key ^ (key >> 29U)) * 0x9e3779b97f4a7c15U;
-	}
-
-	auto place(std::uint64_t key, std::uint32_t value) -> void {
-		auto at = mixed(key) & (keys_.size() - 1);
-		while (keys_[at] != empty_key) {
-			at = (at + 1) & (keys_.size() - 1);
-		}
-		keys_[at] = key;
-		values_[at] = value;
-	}
-
-	std::vector<std::uint64_t> keys_;
-	std::vector<std::uint32_t> values_;
-	std::size_t count_ = 0;
 };
 
 /**
- * The expressions of one grammar, hash-consed, with their nullability and derivatives. Smart constructors keep every
- * node in a normal form (flattened, sorted, distinct unions and intersections, right-nested sequences), which is what
- * makes the derivatives of an expression finitely many: each lexeme's automaton is the set of its derivatives.
- *
- * A store holds at most `limit` nodes; past that every constructor returns `nothing` and `full()` turns true, so a
- * caller building from client input checks `full()` once at its boundary instead of at every step.
+ * Hash-consed regular expressions in normal form (flattened, sorted, distinct unions/intersections, right-nested
+ * sequences), ensuring finitely many derivatives. Past `limit` nodes every constructor returns `nothing` and `full()`
+ * turns true so callers check the bound once at their boundary.
  */
 export class Store {
 public:
 	explicit Store(std::size_t limit) : limit_{limit} {
-		std::ignore = intern(Nothing{});
-		std::ignore = intern(Empty{});
+		index_.reserve(64);
+		derivatives_.reserve(256);
+		std::ignore = intern(Atom::Nothing);
+		std::ignore = intern(Atom::Empty);
 		std::ignore = intern(Not{.negated = nothing});
 	}
 
@@ -288,147 +140,49 @@ public:
 	}
 
 	[[nodiscard]] auto bytes(ByteSet const& set) -> Expr {
-		if (set.empty()) {
-			return nothing;
-		}
-		return intern(Bytes{.set = set});
+		return set.empty() ? nothing : intern(set);
 	}
 
 	[[nodiscard]] auto byte(std::uint8_t value) -> Expr {
-		auto set = ByteSet::none();
-		set.add(value);
-		return bytes(set);
+		return bytes(ByteSet::range(value, value));
 	}
 
 	[[nodiscard]] auto literal(std::string_view text) -> Expr {
-		auto out = empty;
-		for (auto const letter : text | std::views::reverse) {
-			out = concat(byte(std::bit_cast<std::uint8_t>(letter)), out);
-		}
-		return out;
+		return std::ranges::fold_left(text | std::views::reverse, empty,
+		                              [this](Expr tail, char letter) { return concat(byte(std::bit_cast<std::uint8_t>(letter)), tail); });
 	}
 
 	[[nodiscard]] auto concat(Expr head, Expr tail) -> Expr {
 		if (head == nothing || tail == nothing) {
 			return nothing;
 		}
-		if (head == empty) {
-			return tail;
+		if (head == empty || tail == empty) {
+			return head == empty ? tail : head;
 		}
-		if (tail == empty) {
-			return head;
-		}
-		if (auto const sequence = core::alternative<Concat>(std::as_const(nodes_[head.id]))) {
-			auto const inner_head = sequence->head;
-			auto const inner_tail = sequence->tail;
-			return concat(inner_head, concat(inner_tail, tail));
+		if (auto const seq = core::alternative<Concat>(std::as_const(nodes_[head.id]))) {
+			return concat(seq->head, concat(seq->tail, tail));
 		}
 		return intern(Concat{.head = head, .tail = tail});
 	}
 
 	[[nodiscard]] auto sequence(std::span<Expr const> parts) -> Expr {
-		auto out = empty;
-		for (auto const part : parts | std::views::reverse) {
-			out = concat(part, out);
-		}
-		return out;
+		return std::ranges::fold_left(parts | std::views::reverse, empty, [this](Expr tail, Expr head) { return concat(head, tail); });
 	}
 
 	[[nodiscard]] auto either(Expr first, Expr second) -> Expr {
-		auto const both = std::array{first, second};
-		return any_of(both);
+		return any_of(std::array{first, second});
 	}
 
 	[[nodiscard]] auto any_of(std::span<Expr const> choices) -> Expr {
-		auto flat = std::vector<Expr>{};
-		auto merged = ByteSet::none();
-		auto has_bytes = false;
-		for (auto const choice : choices) {
-			if (choice == everything) {
-				return everything;
-			}
-			if (choice == nothing) {
-				continue;
-			}
-			if (auto const union_node = core::alternative<Or>(std::as_const(nodes_[choice.id]))) {
-				for (auto const inner : union_node->alternatives) {
-					if (auto const set = core::alternative<Bytes>(std::as_const(nodes_[inner.id]))) {
-						merged = merged.united(set->set);
-						has_bytes = true;
-					} else {
-						flat.push_back(inner);
-					}
-				}
-			} else if (auto const set = core::alternative<Bytes>(std::as_const(nodes_[choice.id]))) {
-				merged = merged.united(set->set);
-				has_bytes = true;
-			} else {
-				flat.push_back(choice);
-			}
-		}
-		if (has_bytes) {
-			flat.push_back(bytes(merged));
-		}
-		std::ranges::sort(flat);
-		auto const [first, last] = std::ranges::unique(flat);
-		flat.erase(first, last);
-		if (flat.empty()) {
-			return nothing;
-		}
-		if (flat.size() == 1) {
-			return flat.front();
-		}
-		return intern(Or{.alternatives = std::move(flat)});
+		return combine<Connective::Or>(choices);
 	}
 
 	[[nodiscard]] auto both(Expr first, Expr second) -> Expr {
-		auto const pair = std::array{first, second};
-		return all_of(pair);
+		return all_of(std::array{first, second});
 	}
 
 	[[nodiscard]] auto all_of(std::span<Expr const> conjuncts) -> Expr {
-		auto flat = std::vector<Expr>{};
-		for (auto const conjunct : conjuncts) {
-			if (conjunct == nothing) {
-				return nothing;
-			}
-			if (conjunct == everything) {
-				continue;
-			}
-			if (auto const intersection = core::alternative<And>(std::as_const(nodes_[conjunct.id]))) {
-				std::ranges::copy(intersection->conjuncts, std::back_inserter(flat));
-			} else {
-				flat.push_back(conjunct);
-			}
-		}
-		std::ranges::sort(flat);
-		auto const [first, last] = std::ranges::unique(flat);
-		flat.erase(first, last);
-		if (flat.empty()) {
-			return everything;
-		}
-		if (flat.size() == 1) {
-			return flat.front();
-		}
-		// Byte sets intersect to one; an intersection with a set of single bytes and the empty string is empty.
-		auto const sets = std::ranges::count_if(flat, [this](Expr part) { return std::holds_alternative<Bytes>(nodes_[part.id]); });
-		if (sets > 1) {
-			auto merged = ByteSet{.words = {~std::uint64_t{0}, ~std::uint64_t{0}, ~std::uint64_t{0}, ~std::uint64_t{0}}};
-			auto rest = std::vector<Expr>{};
-			for (auto const part : flat) {
-				if (auto const set = core::alternative<Bytes>(std::as_const(nodes_[part.id]))) {
-					merged = merged.intersected(set->set);
-				} else {
-					rest.push_back(part);
-				}
-			}
-			rest.push_back(bytes(merged));
-			return all_of(rest);
-		}
-		if (std::ranges::contains(flat, empty)) {
-			return std::ranges::all_of(flat, [this](Expr part) { return nullable(part); }) ? empty : nothing;
-		}
-		return intern(And{.conjuncts = std::move(flat)});
+		return combine<Connective::And>(conjuncts);
 	}
 
 	[[nodiscard]] auto complement(Expr negated) -> Expr {
@@ -441,13 +195,10 @@ public:
 	/** `body{min,max}`; max is `unbounded` for none. */
 	[[nodiscard]] auto repeat(Expr body, std::uint32_t min, std::uint32_t max) -> Expr {
 		core::invariant(min <= max);
-		if (max == 0 || body == empty) {
+		if (max == 0 || body == empty || (body == nothing && min == 0)) {
 			return empty;
 		}
-		if (body == nothing) {
-			return min == 0 ? empty : nothing;
-		}
-		if (min == 1 && max == 1) {
+		if (body == nothing || (min == 1 && max == 1)) {
 			return body;
 		}
 		return intern(Repeat{.body = body, .min = min, .max = max});
@@ -461,20 +212,22 @@ public:
 	[[nodiscard]] auto literal_text(Expr expr) const -> std::optional<std::string> {
 		auto out = std::string{};
 		while (expr != empty) {
-			auto const sequence = core::alternative<Concat>(nodes_[expr.id]);
-			auto const head = core::alternative<Bytes>(sequence ? nodes_[sequence->head.id] : nodes_[expr.id]);
+			auto const seq = core::alternative<Concat>(nodes_[expr.id]);
+			auto const head = core::alternative<ByteSet>(nodes_[(seq ? seq->head : expr).id]);
 			if (!head) {
 				return std::nullopt;
 			}
-			auto const set = head->set;
-			auto const first = std::ranges::find_if(std::views::iota(0U, 256U), [&set](unsigned byte) { return set.contains(static_cast<std::uint8_t>(byte)); });
-			auto single = ByteSet::none();
-			single.add(static_cast<std::uint8_t>(*first));
-			if (!(single == set)) {
-				return std::nullopt;
+			auto found = std::optional<std::uint8_t>{};
+			for (auto word = std::size_t{0}; word < 4; ++word) {
+				if (auto const bits = head->words.at(word); bits != 0) {
+					if (found || std::popcount(bits) != 1) {
+						return std::nullopt;
+					}
+					found = static_cast<std::uint8_t>((word * 64U) + static_cast<std::size_t>(std::countr_zero(bits)));
+				}
 			}
-			out.push_back(static_cast<char>(static_cast<std::uint8_t>(*first)));
-			expr = sequence ? sequence->tail : empty;
+			out.push_back(std::bit_cast<char>(found.value()));
+			expr = seq ? seq->tail : empty;
 		}
 		return out;
 	}
@@ -487,149 +240,151 @@ public:
 	[[nodiscard]] auto derivative(Expr expr, std::uint8_t byte) -> Expr {
 		auto const key = (std::uint64_t{expr.id} << 8U) | byte;
 		if (auto const found = derivatives_.find(key)) {
-			return Expr{.id = *found};
+			return *found;
 		}
 		// A reference stays valid while the recursion below interns new nodes: the deque never moves what it holds.
 		auto const& node = nodes_[expr.id];
-		auto const out = std::visit(
-		    [this, byte](auto const& held) -> Expr {
-			    using Held = std::remove_cvref_t<decltype(held)>;
-			    if constexpr (std::is_same_v<Held, Nothing> || std::is_same_v<Held, Empty>) {
-				    return nothing;
-			    } else if constexpr (std::is_same_v<Held, Bytes>) {
-				    return held.set.contains(byte) ? empty : nothing;
-			    } else if constexpr (std::is_same_v<Held, Concat>) {
-				    auto const first = concat(derivative(held.head, byte), held.tail);
-				    return nullable(held.head) ? either(first, derivative(held.tail, byte)) : first;
-			    } else if constexpr (std::is_same_v<Held, Or>) {
-				    auto parts = std::vector<Expr>{};
-				    parts.reserve(held.alternatives.size());
-				    for (auto const alternative : held.alternatives) {
-					    parts.push_back(derivative(alternative, byte));
-				    }
-				    return any_of(parts);
-			    } else if constexpr (std::is_same_v<Held, And>) {
-				    auto parts = std::vector<Expr>{};
-				    parts.reserve(held.conjuncts.size());
-				    for (auto const conjunct : held.conjuncts) {
-					    parts.push_back(derivative(conjunct, byte));
-				    }
-				    return all_of(parts);
-			    } else if constexpr (std::is_same_v<Held, Not>) {
-				    return complement(derivative(held.negated, byte));
-			    } else {
-				    auto const rest = repeat(held.body, held.min == 0 ? 0 : held.min - 1, held.max == unbounded ? unbounded : held.max - 1);
-				    return concat(derivative(held.body, byte), rest);
-			    }
+		auto const out = core::match(
+		    node,
+		    [byte](ByteSet const& set) -> Expr { return set.contains(byte) ? empty : nothing; },
+		    [this, byte](Concat const& held) -> Expr {
+			    auto const first = concat(derivative(held.head, byte), held.tail);
+			    return nullable(held.head) ? either(first, derivative(held.tail, byte)) : first;
 		    },
-		    node);
-		derivatives_.insert(key, out.id);
+		    [this, byte]<Connective Op>(List<Op> const& held) -> Expr {
+			    auto parts = std::vector<Expr>(held.parts.size());
+			    std::ranges::transform(held.parts, parts.begin(), [this, byte](Expr part) { return derivative(part, byte); });
+			    return combine<Op>(parts);
+		    },
+		    [this, byte](Not const& held) -> Expr { return complement(derivative(held.negated, byte)); },
+		    [this, byte](Repeat const& held) -> Expr {
+			    auto const rest = repeat(held.body, held.min == 0 ? 0 : held.min - 1, held.max == unbounded ? unbounded : held.max - 1);
+			    return concat(derivative(held.body, byte), rest);
+		    },
+		    [](Atom) -> Expr { return nothing; });
+		derivatives_.insert_or_assign(key, out);
 		return out;
 	}
 
-	/**
-	 * The partition of the 256 byte values that `roots` cannot tell apart: two bytes in one class have equal
-	 * derivatives for every expression reachable from the roots. Returns each byte's class; classes count up from 0.
-	 */
+	/** The partition of `[0, 255]` that `roots` cannot distinguish; class numbers are dense from 0. */
 	[[nodiscard]] auto byte_classes(std::span<Expr const> roots) const -> std::array<std::uint8_t, 256> {
-		auto classes = std::array<std::uint16_t, 256>{};
-		// A set, not a bitmap over the store: a grammar's store is large and each lexeme reaches little of it.
-		auto seen = std::unordered_set<std::uint32_t>{};
+		constexpr auto unassigned = std::numeric_limits<std::uint16_t>::max();
+		auto classes = std::array<std::uint8_t, 256>{};
+		// A sparse map, not a bitmap over the store: a grammar's store is large and each lexeme reaches little of it.
+		auto seen = core::FlatMap<std::uint32_t, std::uint8_t, U64Hash>{};
 		auto pending = std::vector<Expr>{roots.begin(), roots.end()};
 		while (!pending.empty()) {
 			auto const expr = pending.back();
 			pending.pop_back();
-			if (!seen.insert(expr.id).second) {
+			if (!seen.try_emplace(expr.id, std::uint8_t{1}).second) {
 				continue;
 			}
-			std::visit(
-			    [&](auto const& held) {
-				    using Held = std::remove_cvref_t<decltype(held)>;
-				    if constexpr (std::is_same_v<Held, Bytes>) {
-					    refine(classes, held.set);
-				    } else if constexpr (std::is_same_v<Held, Concat>) {
-					    pending.push_back(held.head);
-					    pending.push_back(held.tail);
-				    } else if constexpr (std::is_same_v<Held, Or>) {
-					    std::ranges::copy(held.alternatives, std::back_inserter(pending));
-				    } else if constexpr (std::is_same_v<Held, And>) {
-					    std::ranges::copy(held.conjuncts, std::back_inserter(pending));
-				    } else if constexpr (std::is_same_v<Held, Not>) {
-					    pending.push_back(held.negated);
-				    } else if constexpr (std::is_same_v<Held, Repeat>) {
-					    pending.push_back(held.body);
+			core::match(
+			    nodes_[expr.id],
+			    [&](ByteSet const& set) {
+				    auto renumbered = std::array<std::uint16_t, 512>{};
+				    renumbered.fill(unassigned);
+				    auto next = std::uint16_t{0};
+				    for (auto byte = 0U; byte < 256U; ++byte) {
+					    auto const key = (std::size_t{classes.at(byte)} * 2) + (set.contains(static_cast<std::uint8_t>(byte)) ? 1U : 0U);
+					    if (renumbered.at(key) == unassigned) {
+						    renumbered.at(key) = next++;
+					    }
+					    classes.at(byte) = core::narrow<std::uint8_t>(renumbered.at(key));
 				    }
 			    },
-			    nodes_[expr.id]);
+			    [&](Concat const& held) {
+				    pending.push_back(held.head);
+				    pending.push_back(held.tail);
+			    },
+			    [&]<Connective Op>(List<Op> const& held) { std::ranges::copy(held.parts, std::back_inserter(pending)); },
+			    [&](Not const& held) { pending.push_back(held.negated); },
+			    [&](Repeat const& held) { pending.push_back(held.body); },
+			    [](Atom) {});
 		}
-		auto out = std::array<std::uint8_t, 256>{};
-		std::ranges::transform(classes, out.begin(), [](std::uint16_t value) { return core::narrow<std::uint8_t>(value); });
-		return out;
+		return classes;
 	}
 
 private:
-	/** Splits every class by membership in `set`; the class numbers stay dense from 0. */
-	static auto refine(std::array<std::uint16_t, 256>& classes, ByteSet const& set) -> void {
-		constexpr auto unassigned = std::numeric_limits<std::uint16_t>::max();
-		auto renumbered = std::array<std::uint16_t, 512>{};
-		renumbered.fill(unassigned);
-		auto next = std::uint16_t{0};
-		for (auto byte = 0U; byte < 256U; ++byte) {
-			auto const key = (std::size_t{classes.at(byte)} * 2) + (set.contains(static_cast<std::uint8_t>(byte)) ? 1U : 0U);
-			if (renumbered.at(key) == unassigned) {
-				renumbered.at(key) = next++;
+	template<Connective Op>
+	[[nodiscard]] auto combine(std::span<Expr const> items) -> Expr {
+		constexpr auto is_or = Op == Connective::Or;
+		constexpr auto absorbing = is_or ? everything : nothing;
+		constexpr auto identity = is_or ? nothing : everything;
+		auto flat = std::vector<Expr>{};
+		auto merged = std::optional<ByteSet>{};
+		auto const push = [&](Expr item) {
+			if (auto const set = core::alternative<ByteSet>(std::as_const(nodes_[item.id]))) {
+				merged = !merged ? *set : (is_or ? merged->united(*set) : merged->intersected(*set));
+			} else {
+				flat.push_back(item);
 			}
-			classes.at(byte) = renumbered.at(key);
+		};
+		for (auto const item : items) {
+			if (item == absorbing) {
+				return absorbing;
+			}
+			if (item == identity) {
+				continue;
+			}
+			if (auto const nested = core::alternative<List<Op>>(std::as_const(nodes_[item.id]))) {
+				std::ranges::for_each(nested->parts, push);
+			} else {
+				push(item);
+			}
 		}
+		if (merged) {
+			auto const combined = bytes(*merged);
+			if (combined == nothing) {
+				return nothing;
+			}
+			flat.push_back(combined);
+		}
+		std::ranges::sort(flat);
+		flat.erase(std::ranges::unique(flat).begin(), flat.end());
+		if (flat.size() <= 1) {
+			return flat.empty() ? identity : flat.front();
+		}
+		// An intersection containing the empty string either accepts only the empty string or nothing at all.
+		if constexpr (!is_or) {
+			if (std::ranges::contains(flat, empty)) {
+				return std::ranges::all_of(flat, [this](Expr part) { return nullable(part); }) ? empty : nothing;
+			}
+		}
+		return intern(List<Op>{.parts = std::move(flat)});
 	}
 
 	[[nodiscard]] auto intern(Node node) -> Expr {
-		auto const hash = hash_of(node);
-		if (auto const found = index_.find(hash, [&](std::uint32_t id) { return nodes_[id] == node; })) {
-			return Expr{.id = *found};
+		if (auto const found = index_.find(node)) {
+			return *found;
 		}
 		if (nodes_.size() >= limit_) {
 			full_ = true;
 			return nothing;
 		}
+		auto const is_null = [this](Expr part) { return nullable(part); };
+		auto const null = core::match(
+		    node,
+		    [](Atom atom) { return atom == Atom::Empty; },
+		    [&](Concat const& held) { return is_null(held.head) && is_null(held.tail); },
+		    [&](Or const& held) { return std::ranges::any_of(held.parts, is_null); },
+		    [&](And const& held) { return std::ranges::all_of(held.parts, is_null); },
+		    [&](Not const& held) { return !is_null(held.negated); },
+		    [&](Repeat const& held) { return held.min == 0 || is_null(held.body); },
+		    [](ByteSet const&) { return false; });
 		auto const expr = Expr{.id = core::narrow<std::uint32_t>(nodes_.size())};
-		nullable_.push_back(compute_nullable(node) ? 1 : 0);
-		nodes_.push_back(std::move(node));
-		hashes_.push_back(hash);
-		index_.insert(hash, expr.id, [this](std::uint32_t id) { return hashes_[id]; });
+		nullable_.push_back(null ? 1 : 0);
+		nodes_.push_back(node);
+		index_.insert_or_assign(std::move(node), expr);
 		return expr;
-	}
-
-	[[nodiscard]] auto compute_nullable(Node const& node) const -> bool {
-		return std::visit(
-		    [this](auto const& held) -> bool {
-			    using Held = std::remove_cvref_t<decltype(held)>;
-			    if constexpr (std::is_same_v<Held, Nothing> || std::is_same_v<Held, Bytes>) {
-				    return false;
-			    } else if constexpr (std::is_same_v<Held, Empty>) {
-				    return true;
-			    } else if constexpr (std::is_same_v<Held, Concat>) {
-				    return nullable(held.head) && nullable(held.tail);
-			    } else if constexpr (std::is_same_v<Held, Or>) {
-				    return std::ranges::any_of(held.alternatives, [this](Expr part) { return nullable(part); });
-			    } else if constexpr (std::is_same_v<Held, And>) {
-				    return std::ranges::all_of(held.conjuncts, [this](Expr part) { return nullable(part); });
-			    } else if constexpr (std::is_same_v<Held, Not>) {
-				    return !nullable(held.negated);
-			    } else {
-				    return held.min == 0 || nullable(held.body);
-			    }
-		    },
-		    node);
 	}
 
 	std::size_t limit_;
 	bool full_ = false;
 	std::deque<Node> nodes_;
 	std::vector<std::uint8_t> nullable_;
-	std::vector<std::uint64_t> hashes_;
-	IdTable index_;
-	DerivativeTable derivatives_;
+	core::FlatMap<Node, Expr, NodeHash> index_;
+	core::FlatMap<std::uint64_t, Expr, U64Hash> derivatives_;
 };
 
 }

@@ -39,12 +39,6 @@ template<std::size_t group>
 	}
 }
 
-template<std::size_t... group>
-[[gnu::target("sha,sse4.1"), gnu::always_inline]] inline auto sixty_four_rounds(Lanes& lanes, std::index_sequence<group...> /*groups*/)
-    -> void {
-	(four_rounds<group>(lanes), ...);
-}
-
 /**
  * Compresses whole 64-byte blocks into `state`, in order. The working state stays in vector registers across the
  * blocks, which is why the call takes many blocks at once.
@@ -70,7 +64,9 @@ export [[nodiscard, gnu::target("sha,sse4.1")]] auto compress(State state, std::
 		}
 		auto const start_abef = lanes.abef;
 		auto const start_cdgh = lanes.cdgh;
-		sixty_four_rounds(lanes, std::make_index_sequence<16>{});
+		[&lanes]<std::size_t... group> [[gnu::target("sha,sse4.1"), gnu::always_inline]] (std::index_sequence<group...>) {
+			(four_rounds<group>(lanes), ...);
+		}(std::make_index_sequence<16>{});
 		lanes.abef = _mm_add_epi32(lanes.abef, start_abef);
 		lanes.cdgh = _mm_add_epi32(lanes.cdgh, start_cdgh);
 	}

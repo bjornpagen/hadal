@@ -14,10 +14,6 @@ namespace json = engine::json;
 namespace tok = engine::tokenizer;
 using engine_test_chat::NumberCase;
 
-/**
- * Renders every in-range literal as an argument of one past tool call and reads back what the prompt holds for each:
- * the text the template's `tojson` wrote. Nothing when a literal does not read or the chat does not render.
- */
 [[nodiscard]] auto written_numbers(std::span<NumberCase const> cases) -> std::optional<std::vector<std::string>> {
 	auto reader = json::Reader<json::fragment_bounds>::make();
 	auto renderer = chat::Renderer::make();
@@ -38,20 +34,14 @@ using engine_test_chat::NumberCase;
 	if (!arguments) {
 		return std::nullopt;
 	}
-	auto turns = std::vector<chat::Turn>{
-	    chat::UserTurn{.text = "q"},
-	    chat::AssistantTurn{.reasoning = {}, .content = {}, .calls = {chat::Call{.name = "f", .arguments = std::move(*arguments)}}},
+	auto const conv = chat::Conversation{
+	    .turns = {chat::UserTurn{.text = "q"},
+	              chat::AssistantTurn{.reasoning = {}, .content = {}, .calls = {chat::Call{.id = std::nullopt, .name = "f", .arguments = std::move(*arguments)}}}},
+	    .tools = {},
+	    .options = {.effort = chat::Effort::High, .past_thinking = chat::PastThinking::Preserved},
 	};
-	auto const conversation = chat::Conversation::make(
-	    std::move(turns), {}, chat::Options{.thinking = chat::Thinking::Enabled, .effort = chat::Effort::XHigh, .past_thinking = chat::PastThinking::Preserved});
-	if (!conversation) {
-		return std::nullopt;
-	}
-	auto const prompt = renderer->render(*tokenizer, *conversation);
-	if (!prompt) {
-		return std::nullopt;
-	}
-	auto const text = tokenizer->decode(prompt->ids);
+	auto const prompt = renderer->render(*tokenizer, conv);
+	auto const text = prompt ? tokenizer->decode(prompt->ids) : std::unexpected(tok::DecodeError{.id = 0});
 	if (!text) {
 		return std::nullopt;
 	}
@@ -68,13 +58,6 @@ using engine_test_chat::NumberCase;
 	return out;
 }
 
-[[nodiscard]] auto out_of_range_refused(std::span<NumberCase const> cases) -> bool {
-	auto reader = json::Reader<json::fragment_bounds>::make();
-	return reader && std::ranges::all_of(cases, [&](NumberCase const& number) {
-		       return !json::JsonText::from(*reader, number.literal);
-	       });
-}
-
 }
 
 auto main(int argc, char** argv) -> int {
@@ -86,38 +69,31 @@ auto main(int argc, char** argv) -> int {
 			ctx.fail("number fixtures read");
 			return;
 		}
-		auto in_range = std::vector<NumberCase>{};
-		for (auto const& number : fixture->cases) {
-			if (number.dumps) {
-				in_range.push_back(number);
-			}
-		}
+		auto in_range = fixture->cases | std::views::filter([](NumberCase const& n) { return n.dumps.has_value(); }) |
+		                std::ranges::to<std::vector<NumberCase>>();
 		auto const written = written_numbers(in_range);
 		if (!written) {
 			ctx.fail("in-range number literals render");
 			return;
 		}
 		for (auto const [index, number] : std::views::enumerate(in_range)) {
-			auto const& wrote = written->at(static_cast<std::size_t>(index));
-			if (!ctx.expect_eq(wrote, number.dumps.value_or(""))) {
+			if (!ctx.expect_eq(written->at(static_cast<std::size_t>(index)), number.dumps.value_or(""))) {
 				return;
 			}
 		}
 	});
 	suite.add("out_of_range_literals_refused", [](t::Context& ctx) {
 		auto const fixture = engine_test_chat::number_fixture();
-		if (!fixture || fixture->cases.empty()) {
-			ctx.fail("number fixtures read");
+		auto reader = json::Reader<json::fragment_bounds>::make();
+		if (!fixture || fixture->cases.empty() || !reader) {
+			ctx.fail("number fixtures read and reader constructs");
 			return;
 		}
-		auto out_of_range = std::vector<NumberCase>{};
-		for (auto const& number : fixture->cases) {
-			if (!number.dumps) {
-				out_of_range.push_back(number);
-			}
-		}
+		auto const out_of_range = fixture->cases | std::views::filter([](NumberCase const& n) { return !n.dumps.has_value(); }) |
+		                          std::ranges::to<std::vector<NumberCase>>();
 		ctx.expect(!out_of_range.empty(), "out-of-range cases present");
-		ctx.expect(out_of_range_refused(out_of_range), "overflowing literals refused before template");
+		ctx.expect(std::ranges::all_of(out_of_range, [&](NumberCase const& n) { return !json::JsonText::from(*reader, n.literal); }),
+		           "overflowing literals refused before template");
 	});
 	return suite.run(argc, argv);
 }

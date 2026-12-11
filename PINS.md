@@ -18,12 +18,12 @@ fixed, and update the facts below in the same commit as the bump.
 | build | CMake 4.5.1 (MacPorts `cmake-devel`), Ninja 1.13.2 | configure gate: CMake ≥ 4.5, Ninja ≥ 1.13 |
 | device target | `.target sm_86`, ptx isa 9.3 (`+ptx93`) | `cmake/engine.cmake` (`ENGINE_PTX_ISA`) |
 | ptxas gate | the system CUDA toolkit's `ptxas` on linux; absent on darwin | `cmake/engine.cmake` |
-| minimum driver to jit ptx 9.3 | the R610 branch (cuda 13.3 pairs with R610: documented; ptx 9.3 shipping with cuda 13.3: inferred; see docs/HARDWARE.md) | the linux box's driver install |
+| minimum driver to jit ptx 9.3 | the R610 branch (cuda 13.3 pairs with R610: documented; ptx 9.3 shipping with cuda 13.3: inferred) | the linux box's driver install |
 | senders | NVIDIA stdexec v0.11.0 (latest tag, 2026-11-11), commit `fc5937a544db908edbde37c9aa67b8d308e6a788` | top-level `CMakeLists.txt` (`FetchContent_Declare`) |
 | json | simdjson v5.4.1, commit `e1aec421bdbb6c0c177ba2c7c8ebb353faa11f5b`, archive SHA-256 `c382b0cb1fc276cb6d117a275834e2153e7c71ba5dc9b43a62fa94b6fc9ddc46`; on-demand api, exceptions off, exactly one kernel per platform (arm64 neon on darwin, haswell avx2 on linux), no runtime dispatch | `foreign/simdjson/CMakeLists.txt` (`FetchContent_Declare`) |
 | testing | GoogleTest v1.18.0, commit `063de7e9578f82b369302001269680b4b1553359`, archive SHA-256 `623fe05d283020f37a579a8985ba338091ac7229da62b5591ff40acdf05b95e2`; amalgamated `gtest-all.cc` only (no gmock, no install rules), built with `-fno-exceptions -fno-rtti`, `GTEST_HAS_EXCEPTIONS=0`, `GTEST_HAS_RTTI=0`, isolated behind `engine.gtest` (`bridge.cc` keeps `<gtest/gtest.h>` out of every module BMI) | `foreign/gtest/CMakeLists.txt` (`FetchContent_Declare`) |
 | host cpu target | linux: `-march=znver3` (the production epyc 7v13); darwin: the arm64 baseline | top-level `CMakeLists.txt` |
-| api reference | openai-python v3.59.0 (tag v3.59.0, commit `d296ec3be3a98b225d391ef81717b20320f9b598`; sdist `openai-3.59.0.tar.gz` SHA-256 `e4e57d5c28bed6efe6483c9f61ba59be13fa16edde4b771cdaf5c7ca70bc9ff1`): the responses api reference | `docs/API.md` |
+| api reference | openai-python v3.59.0 (tag v3.59.0, commit `d296ec3be3a98b225d391ef81717b20320f9b598`; sdist `openai-3.59.0.tar.gz` SHA-256 `e4e57d5c28bed6efe6483c9f61ba59be13fa16edde4b771cdaf5c7ca70bc9ff1`): the responses api reference | `src/json/`, `src/openai/` |
 
 The presets search `/opt/local/libexec/llvm-23/bin` (`CMAKE_PROGRAM_PATH`) before `PATH` for `clang++`, so the
 development mac finds MacPorts clang without a shell change; the production box finds its system clang on `PATH`.

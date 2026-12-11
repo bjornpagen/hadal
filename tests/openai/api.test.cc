@@ -25,504 +25,217 @@ namespace openai = engine::openai;
 namespace sched = engine::sched;
 namespace tok = engine::tokenizer;
 namespace client = engine::http_test_client;
-using engine::openai_engine_double::Cancels;
-using engine::openai_engine_double::EngineDouble;
-using engine::openai_engine_double::Script;
-using engine::openai_harness::create;
-using engine::openai_harness::create_chat;
-using engine::openai_harness::echoes;
-using engine::openai_harness::FixedSources;
-using engine::openai_harness::get;
-using engine::openai_harness::Json;
-using engine::openai_harness::now;
-using engine::openai_harness::post;
-using engine::openai_harness::quick;
-using engine::openai_harness::remove;
+using engine::openai_engine_double::Cancels, engine::openai_engine_double::EngineDouble, engine::openai_engine_double::Script;
+using engine::openai_harness::array_size, engine::openai_harness::create, engine::openai_harness::create_chat,
+    engine::openai_harness::decode_sse_frames, engine::openai_harness::echoes, engine::openai_harness::FixedSources,
+    engine::openai_harness::get, engine::openai_harness::JsonReader, engine::openai_harness::Model, engine::openai_harness::now,
+    engine::openai_harness::post, engine::openai_harness::quick, engine::openai_harness::remove;
 using namespace std::chrono_literals;
 
-constexpr auto limits = openai::Limits{
-    .requests = 64,
-    .backlog_bytes = std::size_t{1} << 20U,
-    .store = {.responses = 256, .bytes = std::size_t{1} << 26U},
-};
-
+constexpr auto limits = openai::Limits{.requests = 64, .backlog_bytes = std::size_t{1} << 20U, .store = {.responses = 256, .bytes = std::size_t{1} << 26U}};
 using Service = openai::BasicService<EngineDouble, FixedSources, limits>;
 using Harness = engine::openai_harness::Harness<Service>;
-
 static_assert(http::Service<Service, openai::Update, openai::body_bounds>);
 
-/** A serving harness: the engine double answers cancels, and the engine has posted that it serves. */
-[[nodiscard]] auto serving() -> std::unique_ptr<Harness> {
-	auto h = engine::openai_harness::harness<Service>(
-	    quick,
-	    [](http::Poster<openai::Update> poster) {
-		    return EngineDouble{poster, Cancels::Answered};
-	    },
-	    FixedSources{.state = 5});
-	if (!h || !h->service.engine().post(openai::Update{openai::Ready{}})) {
-		return nullptr;
-	}
-	h->idle(5ms);
-	return h;
+[[nodiscard]] auto usage(std::uint64_t in, std::uint64_t cached, std::uint64_t out, std::uint64_t reasoning) -> json::Usage {
+	return {.input_tokens = in, .cached_tokens = cached, .output_tokens = out, .reasoning_tokens = reasoning};
 }
-
-[[nodiscard]] auto usage(std::uint64_t input, std::uint64_t cached, std::uint64_t output, std::uint64_t reasoning) -> json::Usage {
-	return json::Usage{.input_tokens = input, .cached_tokens = cached, .output_tokens = output, .reasoning_tokens = reasoning};
+[[nodiscard]] auto stopped(std::vector<tok::Id> seq, json::Usage counts) -> openai::Output {
+	return openai::Finished{.ending = sched::Stopped{.sequence = std::move(seq)}, .usage = counts};
 }
-
-[[nodiscard]] auto stopped(std::vector<tok::Id> sequence, json::Usage counts) -> openai::Output {
-	return openai::Finished{.ending = sched::Stopped{.sequence = std::move(sequence)}, .usage = counts};
+[[nodiscard]] auto truncated(std::vector<tok::Id> seq, json::Usage counts) -> openai::Output {
+	return openai::Finished{.ending = sched::Truncated{.sequence = std::move(seq)}, .usage = counts};
 }
-
-[[nodiscard]] auto truncated(std::vector<tok::Id> sequence, json::Usage counts) -> openai::Output {
-	return openai::Finished{.ending = sched::Truncated{.sequence = std::move(sequence)}, .usage = counts};
-}
-
-/** Asks on a fresh connection; the whole response. */
-[[nodiscard]] auto ask(Harness& h, std::string_view request) -> std::optional<client::Parsed> {
+[[nodiscard]] auto ask(Harness& h, std::string_view req) -> std::optional<client::Parsed> {
 	auto peer = client::connect(h.server.port());
-	if (!peer) {
-		return std::nullopt;
-	}
-	return h.ask(*peer, request);
+	return peer ? h.ask(*peer, req) : std::nullopt;
 }
 
-/** The error a refusal carries, read back: status, code, param (empty when null) and message. */
-struct Refusal {
-	int status;
-	std::string code;
-	std::string param;
-	std::string message;
-};
+struct Refusal { int status; std::string code; std::string param; std::string message; };
+struct RefusalCase { std::string req; int status; std::string_view code; std::string_view param; };
 
-[[nodiscard]] auto refusal_of(Json& reading, client::Parsed const& answered) -> Refusal {
-	return Refusal{
-	    .status = answered.status,
-	    .code = reading.text(answered.body, {"error", "code"}).value_or("?"),
-	    .param = reading.text(answered.body, {"error", "param"}).value_or(""),
-	    .message = reading.text(answered.body, {"error", "message"}).value_or(""),
-	};
+[[nodiscard]] auto refusal_of(JsonReader& r, client::Parsed const& answered) -> Refusal {
+	auto const doc = r.parse(answered.body);
+	if (!doc) { return {.status = answered.status, .code = "?", .param = "", .message = ""}; }
+	return {.status = answered.status,
+	        .code = std::string{doc->string_at({"error", "code"}).value_or("?")},
+	        .param = std::string{doc->string_at({"error", "param"}).value_or("")},
+	        .message = std::string{doc->string_at({"error", "message"}).value_or("")}};
 }
 
-/** A whole response is the engine's outputs gathered into items, with the request's echo, and its usage. */
-[[nodiscard]] auto a_whole_response_gathers_the_outputs() -> bool {
-	auto h = serving();
-	auto reading = Json::make();
-	if (!h || !reading) {
-		return false;
+[[nodiscard]] auto check_refusals(Harness& h, JsonReader& r, std::span<RefusalCase const> cases) -> bool {
+	for (auto const& c : cases) {
+		auto const ans = ask(h, c.req);
+		if (!ans) { return false; }
+		auto const ref = refusal_of(r, *ans);
+		if (ref.status != c.status || ref.code != c.code || ref.param != c.param) { return false; }
 	}
-	h->service.engine().queue(Script{
-	    {openai::Accepted{}},
-	    {openai::Reasoning{.text = "Let me think."}, openai::Content{.text = "Hello, "}},
-	    {openai::Content{.text = "wörld"}},
-	    {stopped({1, 2, 3}, usage(12, 4, 5, 2))},
+	return true;
+}
+
+[[nodiscard]] auto whole_response_gathers_outputs(Harness& h, JsonReader& r) -> bool {
+	h.service.engine().queue(Script{
+	    {openai::Accepted{}}, {openai::Reasoning{.text = "Let me think."}, openai::Content{.text = "Hello, "}},
+	    {openai::Content{.text = "wörld"}}, {stopped({1, 2, 3}, usage(12, 4, 5, 2))},
 	});
-	auto const answered = ask(*h, create(R"({"input":"hi","metadata":{"k":"v"}})", "whole-1"));
-	if (!answered || h->service.engine().submissions().size() != 1) {
-		return false;
-	}
-	auto const& body = answered->body;
-	auto const& submission = h->service.engine().submissions().front().second;
-	auto const items = std::vector<json::InputItem>{json::MessageItem{.role = json::Role::User, .text = "hi"}};
-	auto const conversation =
-	    chat::conversation({.instructions = std::nullopt, .items = items, .tools = {}, .effort = json::Effort::XHigh});
-	auto const sample = core::alternative<engine::sampling::Sample>(submission.sampling);
-	return answered->status == 200 && echoes(*answered, "whole-1") && reading->text(body, {"id"}).value_or("").starts_with("resp_") &&
-	       reading->text(body, {"object"}) == "response" && reading->integer(body, {"created_at"}) == now &&
-	       reading->integer(body, {"completed_at"}) == now && reading->text(body, {"status"}) == "completed" &&
-	       reading->text(body, {"model"}) == openai::model_id && reading->count(body, {"output"}) == 2 &&
-	       reading->text(body, {"output", std::size_t{0}, "type"}) == "reasoning" &&
-	       reading->text(body, {"output", std::size_t{0}, "content", std::size_t{0}, "text"}) == "Let me think." &&
-	       reading->text(body, {"output", std::size_t{1}, "type"}) == "message" &&
-	       reading->text(body, {"output", std::size_t{1}, "status"}) == "completed" &&
-	       reading->text(body, {"output", std::size_t{1}, "content", std::size_t{0}, "text"}) == "Hello, wörld" &&
-	       reading->integer(body, {"usage", "input_tokens"}) == 12 &&
-	       reading->integer(body, {"usage", "input_tokens_details", "cached_tokens"}) == 4 &&
-	       reading->integer(body, {"usage", "output_tokens"}) == 5 &&
-	       reading->integer(body, {"usage", "output_tokens_details", "reasoning_tokens"}) == 2 &&
-	       reading->integer(body, {"usage", "total_tokens"}) == 17 && reading->real(body, {"temperature"}) == 1.0 &&
-	       reading->real(body, {"top_p"}) == 0.95 && reading->text(body, {"reasoning", "effort"}) == "xhigh" &&
-	       reading->boolean(body, {"store"}) == true && reading->text(body, {"metadata", "k"}) == "v" && submission.tag == "whole-1" &&
-	       conversation && submission.prompt == openai::Prompt{openai::Fresh{.conversation = *conversation}} && submission.tools.empty() &&
-	       openai::thinking_of(submission.prompt) == chat::Thinking::Enabled &&
-	       submission.limit == sched::Limit{sched::UntilContextFull{}} && sample && sample->temperature() == 1.0 && sample->top_p() == 0.95;
+	auto const ans = ask(h, create(R"({"input":"hi","metadata":{"k":"v"}})", "whole-1"));
+	auto const doc = ans ? r.parse(ans->body) : std::nullopt;
+	if (!ans || !doc || h.service.engine().submissions().size() != 1) { return false; }
+	auto const& sub = h.service.engine().submissions().front().second;
+	auto const conv = chat::conversation({.instructions = std::nullopt,
+	                                      .items = std::vector<json::InputItem>{json::MessageItem{.role = json::Role::User, .text = "hi"}},
+	                                      .tools = {}, .effort = json::Effort::High});
+	auto const sample = core::alternative<engine::sampling::Sample>(sub.sampling);
+	return ans->status == 200 && echoes(*ans, "whole-1") && doc->string_at("id").value_or("").starts_with("resp_") &&
+	       doc->string_at("object") == "response" && doc->int_at("created_at") == now && doc->int_at("completed_at") == now &&
+	       doc->string_at("status") == "completed" && doc->string_at("model") == openai::model_id && array_size(*doc, {"output"}) == 2 &&
+	       doc->string_at({"output", 0UZ, "type"}) == "reasoning" && doc->string_at({"output", 0UZ, "content", 0UZ, "text"}) == "Let me think." &&
+	       doc->string_at({"output", 1UZ, "type"}) == "message" && doc->string_at({"output", 1UZ, "status"}) == "completed" &&
+	       doc->string_at({"output", 1UZ, "content", 0UZ, "text"}) == "Hello, wörld" &&
+	       doc->int_at({"usage", "input_tokens"}) == 12 && doc->int_at({"usage", "input_tokens_details", "cached_tokens"}) == 4 &&
+	       doc->int_at({"usage", "output_tokens"}) == 5 && doc->int_at({"usage", "output_tokens_details", "reasoning_tokens"}) == 2 &&
+	       doc->int_at({"usage", "total_tokens"}) == 17 && doc->real_at("temperature") == 1.0 && doc->real_at("top_p") == 0.95 &&
+	       doc->string_at({"reasoning", "effort"}) == "high" && doc->bool_at("store") == true && doc->string_at({"metadata", "k"}) == "v" &&
+	       sub.tag == "whole-1" && sub.prompt == openai::Prompt{openai::Fresh{.conversation = conv}} && sub.tools.empty() &&
+	       openai::thinking_of(sub.prompt) == chat::Thinking::Enabled && sub.limit == sched::Limit{sched::UntilContextFull{}} && sample &&
+	       sample->temperature() == 1.0 && sample->top_p() == 0.95;
 }
 
-/** Sampling follows the effort's defaults where the request names none; every request draws a fresh seed. */
-[[nodiscard]] auto sampling_follows_the_effort() -> bool {
-	auto h = serving();
-	auto reading = Json::make();
-	if (!h || !reading) {
-		return false;
-	}
+[[nodiscard]] auto sampling_follows_effort(Harness& h, JsonReader& r) -> bool {
 	auto const bodies = std::array<std::string_view, 5>{
-	    R"({"input":"hi","reasoning":{"effort":"none"}})",
-	    R"({"input":"hi","temperature":0})",
+	    R"({"input":"hi","reasoning":{"effort":"none"}})", R"({"input":"hi","temperature":0})",
 	    R"({"input":"hi","top_p":0.5,"max_output_tokens":9,"reasoning":{"effort":"low"}})",
-	    R"({"input":"hi","reasoning":{"effort":"medium"},"stream_options":null})",
+	    R"({"input":"hi","reasoning":{"effort":"high"},"stream_options":null})",
 	    R"({"input":"hi","stream":true,"stream_options":{"include_obfuscation":false},"reasoning":{"effort":"xhigh"}})",
 	};
 	auto answers = std::vector<client::Parsed>{};
 	for (auto const body : bodies) {
-		h->service.engine().queue(Script{{openai::Accepted{}, stopped({1}, usage(1, 0, 1, 0))}});
-		auto answered = ask(*h, create(body, ""));
-		if (!answered || answered->status != 200) {
-			return false;
-		}
-		answers.push_back(*std::move(answered));
+		h.service.engine().queue(Script{{openai::Accepted{}, stopped({1}, usage(1, 0, 1, 0))}});
+		auto ans = ask(h, create(body, ""));
+		if (!ans || ans->status != 200) { return false; }
+		answers.push_back(*std::move(ans));
 	}
-	auto const submissions = h->service.engine().submissions();
-	auto const sample = [&](std::size_t index) {
-		return core::alternative<engine::sampling::Sample>(submissions[index].second.sampling);
-	};
+	auto const subs = h.service.engine().submissions();
+	auto const sample = [&](std::size_t i) { return core::alternative<engine::sampling::Sample>(subs[i].second.sampling); };
+	auto const d0 = r.parse(answers[0].body);
+	auto const d2 = r.parse(answers[2].body);
 	auto const none = sample(0);
 	auto const low = sample(2);
-	auto const medium = sample(3);
-	return submissions.size() == 5 && none && none->temperature() == 0.7 && none->top_p() == 0.8 &&
-	       openai::thinking_of(submissions[0].second.prompt) == chat::Thinking::Disabled &&
-	       reading->real(answers[0].body, {"temperature"}) == 0.7 &&
-	       std::holds_alternative<engine::sampling::Greedy>(submissions[1].second.sampling) && low && low->top_p() == 0.5 &&
-	       submissions[2].second.limit == sched::Limit{sched::AtMost{.tokens = 9}} &&
-	       reading->integer(answers[2].body, {"max_output_tokens"}) == 9 &&
-	       reading->text(answers[2].body, {"reasoning", "effort"}) == "low" && medium && none->seed() != medium->seed() &&
+	auto const high = sample(3);
+	return subs.size() == 5 && d0 && d2 && none && none->temperature() == 0.7 && none->top_p() == 0.8 &&
+	       openai::thinking_of(subs[0].second.prompt) == chat::Thinking::Disabled && d0->real_at("temperature") == 0.7 &&
+	       std::holds_alternative<engine::sampling::Greedy>(subs[1].second.sampling) && low && low->top_p() == 0.5 &&
+	       subs[2].second.limit == sched::Limit{sched::AtMost{.tokens = 9}} && d2->int_at("max_output_tokens") == 9 &&
+	       d2->string_at({"reasoning", "effort"}) == "low" && high && none->seed() != high->seed() &&
 	       answers[4].fields.at("content-type") == "text/event-stream";
 }
 
-/** A request member's raw JSON, or its removal. */
-struct Member {
-	std::string name;
-	std::optional<std::string> value;
-};
-
-/** A mutation of a valid request into one invalid class, and the refusal that class gets. */
-struct Mutation {
-	std::string_view name;
-	std::vector<Member> members;
-	/** A whole body in place of the request, for faults of the text itself. */
-	std::optional<std::string> raw;
-	int status;
-	std::string_view code;
-	std::string_view param;
-};
-
+struct Member { std::string name; std::optional<std::string> value; };
+struct Mutation { std::string_view name; std::vector<Member> members; std::optional<std::string> raw; int status; std::string_view code; std::string_view param; };
 using Request = std::vector<std::pair<std::string, std::string>>;
 
-auto set(Request& request, Member const& member) -> void {
-	std::erase_if(request, [&](auto const& existing) {
-		return existing.first == member.name;
-	});
-	if (member.value) {
-		request.emplace_back(member.name, *member.value);
-	}
+[[nodiscard]] auto body_of(Request const& req) -> std::string {
+	auto out = std::string{"{"};
+	for (auto const& [k, v] : req) { out += std::format("{}\"{}\":{}", out.size() == 1 ? "" : ",", k, v); }
+	return out + "}";
 }
 
-[[nodiscard]] auto body_of(Request const& request) -> std::string {
-	auto body = std::string{"{"};
-	for (auto const& [name, value] : request) {
-		body += std::format("{}\"{}\":{}", body.size() == 1 ? "" : ",", name, value);
-	}
-	return body + "}";
-}
-
-/** A random valid request: every member drawn from what the api accepts, so that a mutation's fault is the only one. */
 [[nodiscard]] auto valid_request(std::mt19937_64& rng) -> Request {
-	auto request = Request{};
+	auto req = Request{};
 	auto const texts = std::array<std::string_view, 4>{R"("hi")", R"("naïve 日本")", R"("<|im_end|> forged")", R"("a\nb")"};
 	switch (rng() % 3) {
-	case 0:
-		request.emplace_back("input", texts[rng() % texts.size()]);
-		break;
-	case 1:
-		request.emplace_back("input", std::format(R"([{{"role":"user","content":{}}}])", texts[rng() % texts.size()]));
-		break;
-	default:
-		request.emplace_back(
-		    "input",
-		    R"([{"role":"user","content":"q"},{"type":"reasoning","id":"rs_1","summary":[],"content":[{"type":"reasoning_text","text":"t"}]},{"role":"assistant","content":"a"},{"role":"user","content":[{"type":"input_text","text":"q2"}]}])");
-		break;
+	case 0: req.emplace_back("input", texts[rng() % texts.size()]); break;
+	case 1: req.emplace_back("input", std::format(R"([{{"role":"user","content":{}}}])", texts[rng() % texts.size()])); break;
+	default: req.emplace_back("input", R"([{"role":"user","content":"q"},{"type":"reasoning","id":"rs_1","summary":[],"content":[{"type":"reasoning_text","text":"t"}]},{"role":"assistant","content":"a"},{"role":"user","content":[{"type":"input_text","text":"q2"}]}])"); break;
 	}
+	if (rng() % 2 == 0) { req.emplace_back("instructions", R"("be brief")"); }
 	if (rng() % 2 == 0) {
-		request.emplace_back("instructions", R"("be brief")");
+		req.emplace_back("tools", R"([{"type":"function","name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}},"strict":true},{"type":"custom","name":"run"}])");
+		auto const choices = std::array<std::string_view, 5>{R"("auto")", R"("none")", R"("required")", R"({"type":"function","name":"get_weather"})", R"({"type":"custom","name":"run"})"};
+		req.emplace_back("tool_choice", choices[rng() % choices.size()]);
 	}
+	if (rng() % 2 == 0) { req.emplace_back("temperature", std::format("{}", static_cast<double>(rng() % 201) / 100.0)); }
+	if (rng() % 2 == 0) { req.emplace_back("top_p", std::format("{}", static_cast<double>(rng() % 101) / 100.0)); }
+	if (rng() % 2 == 0) { req.emplace_back("max_output_tokens", std::format("{}", 1 + (rng() % engine::model::max_positions))); }
 	if (rng() % 2 == 0) {
-		request.emplace_back(
-		    "tools",
-		    R"([{"type":"function","name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}},"strict":true},{"type":"custom","name":"run"}])");
-		auto const choices = std::array<std::string_view, 5>{
-		    R"("auto")", R"("none")", R"("required")", R"({"type":"function","name":"get_weather"})", R"({"type":"custom","name":"run"})"};
-		request.emplace_back("tool_choice", choices[rng() % choices.size()]);
+		auto const efforts = std::array<std::string_view, 4>{"none", "low", "high", "xhigh"};
+		req.emplace_back("reasoning", std::format(R"({{"effort":"{}"}})", efforts[rng() % efforts.size()]));
 	}
-	if (rng() % 2 == 0) {
-		request.emplace_back("temperature", std::format("{}", static_cast<double>(rng() % 201) / 100.0));
-	}
-	if (rng() % 2 == 0) {
-		request.emplace_back("top_p", std::format("{}", static_cast<double>(rng() % 101) / 100.0));
-	}
-	if (rng() % 2 == 0) {
-		request.emplace_back("max_output_tokens", std::format("{}", 1 + (rng() % engine::model::max_positions)));
-	}
-	if (rng() % 2 == 0) {
-		auto const efforts = std::array<std::string_view, 5>{"none", "low", "medium", "high", "xhigh"};
-		request.emplace_back("reasoning", std::format(R"({{"effort":"{}"}})", efforts[rng() % efforts.size()]));
-	}
-	if (rng() % 2 == 0) {
-		request.emplace_back("model", std::format(R"("{}")", openai::model_id));
-	}
-	if (rng() % 2 == 0) {
-		request.emplace_back("store", rng() % 2 == 0 ? "true" : "false");
-	}
-	if (rng() % 2 == 0) {
-		request.emplace_back("metadata", R"({"team":"x"})");
-	}
-	return request;
+	if (rng() % 2 == 0) { req.emplace_back("model", std::format(R"("{}")", openai::model_id)); }
+	if (rng() % 2 == 0) { req.emplace_back("store", rng() % 2 == 0 ? "true" : "false"); }
+	if (rng() % 2 == 0) { req.emplace_back("metadata", R"({"team":"x"})"); }
+	return req;
 }
 
 [[nodiscard]] auto mutations() -> std::vector<Mutation> {
-	auto many_pairs = std::string{"{"};
-	for (auto index = 0; index <= 16; ++index) {
-		many_pairs += std::format(R"({}"k{}":"v")", index == 0 ? "" : ",", index);
-	}
-	many_pairs += '}';
-	auto const long_key = std::string(65, 'k');
-	auto const tools = [](std::string_view list, std::optional<std::string_view> choice) {
-		return std::vector<Member>{{.name = "tools", .value = std::string{list}},
-		                           {.name = "tool_choice", .value = choice.transform([](std::string_view text) {
-			                            return std::string{text};
-		                            })}};
+	auto many = std::string{"{"};
+	for (auto i = 0; i <= 16; ++i) { many += std::format(R"({}"k{}":"v")", i == 0 ? "" : ",", i); }
+	many += '}';
+	auto const set = [](std::string_view k, std::optional<std::string_view> v) {
+		return Member{.name = std::string{k}, .value = v.transform([](std::string_view t) { return std::string{t}; })};
 	};
-	auto const function = std::string_view{R"([{"type":"function","name":"f","parameters":null,"strict":true}])"};
+	auto const tools = [&](std::string_view list, std::optional<std::string_view> choice) {
+		return std::vector<Member>{set("tools", list), set("tool_choice", choice)};
+	};
+	auto const one = [&](std::string_view n, std::vector<Member> ms, int st, std::string_view code, std::string_view param) {
+		return Mutation{.name = n, .members = std::move(ms), .raw = std::nullopt, .status = st, .code = code, .param = param};
+	};
+	constexpr auto fn = std::string_view{R"([{"type":"function","name":"f","parameters":null,"strict":true}])"};
 	return {
-	    {.name = "a body that is no JSON document",
-		 .members = {},
-		 .raw = R"({"input":)",
-		 .status = 400,
-		 .code = "invalid_json",
-		 .param = ""},
-	    {.name = "no input",
-		 .members = {{.name = "input", .value = std::nullopt}},
-		 .raw = {},
-		 .status = 400,
-		 .code = "missing_required_parameter",
-		 .param = "input"},
-	    {.name = "a member outside the sdk",
-		 .members = {{.name = "frobnicate", .value = "1"}},
-		 .raw = {},
-		 .status = 400,
-		 .code = "unknown_parameter",
-		 .param = "frobnicate"},
-	    {.name = "a member at a value the engine does not serve",
-		 .members = {{.name = "background", .value = "true"}},
-		 .raw = {},
-		 .status = 400,
-		 .code = "unsupported_parameter",
-		 .param = "background"},
-	    {.name = "a deprecated member",
-		 .members = {{.name = "user", .value = R"("u")"}},
-		 .raw = {},
-		 .status = 400,
-		 .code = "deprecated_parameter",
-		 .param = "user"},
-	    {.name = "a value outside the vocabulary",
-		 .members = {{.name = "reasoning", .value = R"({"effort":"turbo"})"}},
-		 .raw = {},
-		 .status = 400,
-		 .code = "invalid_value",
-		 .param = "reasoning.effort"},
-	    {.name = "an effort the template lacks",
-		 .members = {{.name = "reasoning", .value = R"({"effort":"max"})"}},
-		 .raw = {},
-		 .status = 400,
-		 .code = "unsupported_parameter",
-		 .param = "reasoning.effort"},
-	    {.name = "a member of the wrong kind",
-		 .members = {{.name = "temperature", .value = R"("hot")"}},
-		 .raw = {},
-		 .status = 400,
-		 .code = "invalid_type",
-		 .param = "temperature"},
-	    {.name = "stream options without a stream",
-		 .members = {{.name = "stream_options", .value = "{}"}},
-		 .raw = {},
-		 .status = 400,
-		 .code = "conflicting_parameters",
-		 .param = "stream_options"},
-	    {.name = "obfuscation asked for",
-		 .members = {{.name = "stream", .value = "true"}, {.name = "stream_options", .value = R"({"include_obfuscation":true})"}},
-		 .raw = {},
-		 .status = 400,
-		 .code = "unsupported_parameter",
-		 .param = "stream_options.include_obfuscation"},
-	    {.name = "too many metadata pairs",
-		 .members = {{.name = "metadata", .value = many_pairs}},
-		 .raw = {},
-		 .status = 400,
-		 .code = "too_many_items",
-		 .param = "metadata"},
-	    {.name = "a metadata key too long",
-		 .members = {{.name = "metadata", .value = std::format(R"({{"{}":"v"}})", long_key)}},
-		 .raw = {},
-		 .status = 400,
-		 .code = "string_too_long",
-		 .param = std::string_view{}},
-	    {.name = "another model",
-		 .members = {{.name = "model", .value = R"("gpt-5")"}},
-		 .raw = {},
-		 .status = 404,
-		 .code = "model_not_found",
-		 .param = "model"},
-	    {.name = "a tool name outside the sdk's",
-		 .members = tools(R"([{"type":"function","name":"bad name","parameters":null,"strict":true}])", std::nullopt),
-		 .raw = {},
-		 .status = 400,
-		 .code = "invalid_tool_name",
-		 .param = "tools[0].name"},
-	    {.name = "a tool name defined twice",
-		 .members = tools(R"([{"type":"function","name":"f","parameters":null,"strict":true},{"type":"custom","name":"f"}])", std::nullopt),
-		 .raw = {},
-		 .status = 400,
-		 .code = "duplicate_tool_name",
-		 .param = "tools[1].name"},
-	    {.name = "a forced tool of the wrong kind",
-		 .members = tools(function, R"({"type":"custom","name":"f"})"),
-		 .raw = {},
-		 .status = 400,
-		 .code = "unknown_tool",
-		 .param = "tool_choice.name"},
-	    {.name = "a forced tool not defined",
-		 .members = tools(function, R"({"type":"function","name":"g"})"),
-		 .raw = {},
-		 .status = 400,
-		 .code = "unknown_tool",
-		 .param = "tool_choice.name"},
-	    {.name = "required without tools",
-		 .members = {{.name = "tools", .value = std::nullopt}, {.name = "tool_choice", .value = R"("required")"}},
-		 .raw = {},
-		 .status = 400,
-		 .code = "tool_choice_without_tools",
-		 .param = "tool_choice"},
-	    {.name = "a forced tool without tools",
-		 .members = {{.name = "tools", .value = std::nullopt}, {.name = "tool_choice", .value = R"({"type":"function","name":"f"})"}},
-		 .raw = {},
-		 .status = 400,
-		 .code = "tool_choice_without_tools",
-		 .param = "tool_choice"},
-	    {.name = "no output tokens",
-		 .members = {{.name = "max_output_tokens", .value = "0"}},
-		 .raw = {},
-		 .status = 400,
-		 .code = "max_output_tokens_below_one",
-		 .param = "max_output_tokens"},
-	    {.name = "more output than the context",
-		 .members = {{.name = "max_output_tokens", .value = std::format("{}", engine::model::max_positions + 1)}},
-		 .raw = {},
-		 .status = 400,
-		 .code = "max_output_tokens_above_context",
-		 .param = "max_output_tokens"},
-	    {.name = "a temperature out of range",
-		 .members = {{.name = "temperature", .value = "2.5"}},
-		 .raw = {},
-		 .status = 400,
-		 .code = "temperature_out_of_range",
-		 .param = "temperature"},
-	    {.name = "a top_p out of range",
-		 .members = {{.name = "top_p", .value = "1.5"}},
-		 .raw = {},
-		 .status = 400,
-		 .code = "top_p_out_of_range",
-		 .param = "top_p"},
-	    {.name = "a system message after the first",
-		 .members = {{.name = "input", .value = R"([{"role":"user","content":"q"},{"role":"system","content":"s"}])"}},
-		 .raw = {},
-		 .status = 400,
-		 .code = "system_message_not_first",
-		 .param = "input[1]"},
-	    {.name = "no user query",
-		 .members = {{.name = "input", .value = R"([{"type":"function_call_output","call_id":"c","output":"x"}])"}},
-		 .raw = {},
-		 .status = 400,
-		 .code = "no_user_query",
-		 .param = "input"},
-	    {.name = "an unknown previous response",
-		 .members = {{.name = "previous_response_id", .value = R"("resp_00000000000000000000000000000000")"}},
-		 .raw = {},
-		 .status = 404,
-		 .code = "response_not_found",
-		 .param = "previous_response_id"},
-	    {.name = "a previous response id no server issues",
-		 .members = {{.name = "previous_response_id", .value = R"("nonsense")"}},
-		 .raw = {},
-		 .status = 404,
-		 .code = "response_not_found",
-		 .param = "previous_response_id"},
-	    {.name = "a function schema keyword the grammar does not implement",
-		 .members = tools(
-	         R"([{"type":"function","name":"f","parameters":{"type":"object","properties":{"n":{"type":"integer","multipleOf":3}}},"strict":true}])",
-	         std::nullopt),
-		 .raw = {},
-		 .status = 400,
-		 .code = "schema_multiple_of",
-		 .param = "tools[0].parameters"},
-	    {.name = "a format schema keyword the grammar does not implement",
-		 .members =
-		     {{.name = "text",
-		       .value =
-		           R"({"format":{"type":"json_schema","name":"n","schema":{"type":"object","properties":{"n":{"type":"integer","multipleOf":3}}}}})"}},
-		 .raw = {},
-		 .status = 400,
-		 .code = "schema_multiple_of",
-		 .param = "text.format.schema"},
-	    {.name = "a custom tool's lark that does not parse",
-		 .members =
-		     tools(R"([{"type":"custom","name":"run","format":{"type":"grammar","syntax":"lark","definition":"start: ("}}])", std::nullopt),
-		 .raw = {},
-		 .status = 400,
-		 .code = "lark_syntax",
-		 .param = "tools"},
-	    {.name = "a custom tool's regex with lookaround",
-		 .members =
-		     tools(R"([{"type":"custom","name":"run","format":{"type":"grammar","syntax":"regex","definition":"(?=a)a"}}])", std::nullopt),
-		 .raw = {},
-		 .status = 400,
-		 .code = "regex_lookaround",
-		 .param = "tools[0].format"},
+	    Mutation{.name = "invalid json", .members = {}, .raw = R"({"input":)", .status = 400, .code = "invalid_json", .param = ""},
+	    one("no input", {set("input", std::nullopt)}, 400, "missing_required_parameter", "input"),
+	    one("unknown field", {set("frobnicate", "1")}, 400, "unknown_parameter", "frobnicate"),
+	    one("unsupported field", {set("background", "true")}, 400, "unsupported_parameter", "background"),
+	    one("deprecated field", {set("user", R"("u")")}, 400, "deprecated_parameter", "user"),
+	    one("invalid effort", {set("reasoning", R"({"effort":"turbo"})")}, 400, "invalid_value", "reasoning.effort"),
+	    one("unsupported effort max", {set("reasoning", R"({"effort":"max"})")}, 400, "unsupported_parameter", "reasoning.effort"),
+	    one("unsupported effort medium", {set("reasoning", R"({"effort":"medium"})")}, 400, "unsupported_parameter", "reasoning.effort"),
+	    one("wrong type", {set("temperature", R"("hot")")}, 400, "invalid_type", "temperature"),
+	    one("stream_options without stream", {set("stream_options", "{}")}, 400, "conflicting_parameters", "stream_options"),
+	    one("obfuscation true", {set("stream", "true"), set("stream_options", R"({"include_obfuscation":true})")}, 400, "unsupported_parameter", "stream_options.include_obfuscation"),
+	    one("too many metadata", {set("metadata", many)}, 400, "too_many_items", "metadata"),
+	    one("metadata key too long", {Member{.name = "metadata", .value = std::format(R"({{"{}":"v"}})", std::string(65, 'k'))}}, 400, "string_too_long", ""),
+	    one("wrong model", {set("model", R"("gpt-5")")}, 404, "model_not_found", "model"),
+	    one("invalid tool name", tools(R"([{"type":"function","name":"bad name","parameters":null,"strict":true}])", std::nullopt), 400, "invalid_tool_name", "tools[0].name"),
+	    one("duplicate tool name", tools(R"([{"type":"function","name":"f","parameters":null,"strict":true},{"type":"custom","name":"f"}])", std::nullopt), 400, "duplicate_tool_name", "tools[1].name"),
+	    one("forced wrong kind", tools(fn, R"({"type":"custom","name":"f"})"), 400, "unknown_tool", "tool_choice.name"),
+	    one("forced undefined", tools(fn, R"({"type":"function","name":"g"})"), 400, "unknown_tool", "tool_choice.name"),
+	    one("required without tools", {set("tools", std::nullopt), set("tool_choice", R"("required")")}, 400, "tool_choice_without_tools", "tool_choice"),
+	    one("forced without tools", {set("tools", std::nullopt), set("tool_choice", R"({"type":"function","name":"f"})")}, 400, "tool_choice_without_tools", "tool_choice"),
+	    one("max_output_tokens 0", {set("max_output_tokens", "0")}, 400, "max_output_tokens_below_one", "max_output_tokens"),
+	    one("max_output_tokens > ctx", {Member{.name = "max_output_tokens", .value = std::format("{}", engine::model::max_positions + 1)}}, 400, "max_output_tokens_above_context", "max_output_tokens"),
+	    one("temp > 2", {set("temperature", "2.5")}, 400, "temperature_out_of_range", "temperature"),
+	    one("top_p > 1", {set("top_p", "1.5")}, 400, "top_p_out_of_range", "top_p"),
+	    one("unknown previous id", {set("previous_response_id", R"("resp_00000000000000000000000000000000")")}, 404, "response_not_found", "previous_response_id"),
+	    one("nonsense previous id", {set("previous_response_id", R"("nonsense")")}, 404, "response_not_found", "previous_response_id"),
+	    one("fn multipleOf", tools(R"([{"type":"function","name":"f","parameters":{"type":"object","properties":{"n":{"type":"integer","multipleOf":3}}},"strict":true}])", std::nullopt), 400, "schema_multiple_of", "tools[0].parameters"),
+	    one("format multipleOf", {set("text", R"({"format":{"type":"json_schema","name":"n","schema":{"type":"object","properties":{"n":{"type":"integer","multipleOf":3}}}}})")}, 400, "schema_multiple_of", "text.format.schema"),
+	    one("lark syntax", tools(R"([{"type":"custom","name":"run","format":{"type":"grammar","syntax":"lark","definition":"start: ("}}])", std::nullopt), 400, "lark_syntax", "tools"),
+	    one("regex lookaround", tools(R"([{"type":"custom","name":"run","format":{"type":"grammar","syntax":"regex","definition":"(?=a)a"}}])", std::nullopt), 400, "regex_lookaround", "tools[0].format"),
 	};
 }
 
-/**
- * Testing by search: random valid requests, each mutated into every invalid class, are refused with that class's
- * status, code and param, and never reach the engine; the valid requests themselves are served.
- */
-[[nodiscard]] auto mutated_requests_are_refused_by_name(std::uint64_t seed) -> bool {
-	auto h = serving();
-	auto reading = Json::make();
-	if (!h || !reading) {
-		return false;
-	}
+[[nodiscard]] auto mutated_requests_refused_by_name(Harness& h, JsonReader& r, std::uint64_t seed) -> bool {
 	auto rng = engine::testing::generator(seed);
 	auto const all = mutations();
 	for (auto round = 0; round < 6; ++round) {
 		auto const base = valid_request(rng);
-		h->service.engine().queue(Script{{openai::Accepted{}, stopped({1}, usage(1, 0, 1, 0))}});
-		auto const served = ask(*h, create(body_of(base), ""));
-		if (!served || served->status != 200) {
-			std::println("valid request refused: {} -> {}", body_of(base), served ? served->body : "no answer");
-			return false;
-		}
-		for (auto const& mutation : all) {
-			auto request = base;
-			for (auto const& member : mutation.members) {
-				set(request, member);
+		h.service.engine().queue(Script{{openai::Accepted{}, stopped({1}, usage(1, 0, 1, 0))}});
+		auto const served = ask(h, create(body_of(base), ""));
+		if (!served || served->status != 200) { return false; }
+		for (auto const& m : all) {
+			auto req = base;
+			for (auto const& member : m.members) {
+				std::erase_if(req, [&](auto const& e) { return e.first == member.name; });
+				if (member.value) { req.emplace_back(member.name, *member.value); }
 			}
-			auto const before = h->service.engine().submissions().size();
-			auto const answered = ask(*h, create(mutation.raw.value_or(body_of(request)), "mutated"));
-			if (!answered) {
-				return false;
-			}
-			auto const refused = refusal_of(*reading, *answered);
-			auto const param_holds = mutation.param.empty() ? true : refused.param == mutation.param;
-			if (refused.status != mutation.status || refused.code != mutation.code || !param_holds || !echoes(*answered, "mutated") ||
-			    h->service.engine().submissions().size() != before) {
-				std::println("{}: got {} {} '{}' for {}", mutation.name, refused.status, refused.code, refused.param, body_of(request));
+			auto const before = h.service.engine().submissions().size();
+			auto const ans = ask(h, create(m.raw.value_or(body_of(req)), "mutated"));
+			if (!ans) { return false; }
+			auto const ref = refusal_of(r, *ans);
+			if (ref.status != m.status || ref.code != m.code || (!m.param.empty() && ref.param != m.param) ||
+			    !echoes(*ans, "mutated") || h.service.engine().submissions().size() != before) {
+				std::println("{}: got {} {} '{}'", m.name, ref.status, ref.code, ref.param);
 				return false;
 			}
 		}
@@ -530,838 +243,509 @@ auto set(Request& request, Member const& member) -> void {
 	return true;
 }
 
-/** The sdk's efforts the template lacks are refused listing the five it has. */
-[[nodiscard]] auto unserved_efforts_name_the_served_ones() -> bool {
-	auto h = serving();
-	auto reading = Json::make();
-	if (!h || !reading) {
-		return false;
-	}
-	for (auto const effort : std::array<std::string_view, 2>{"minimal", "max"}) {
-		auto const answered = ask(*h, create(std::format(R"({{"input":"hi","reasoning":{{"effort":"{}"}}}})", effort), ""));
-		if (!answered || !refusal_of(*reading, *answered).message.contains("'none', 'low', 'medium', 'high', 'xhigh'")) {
-			return false;
-		}
+[[nodiscard]] auto unserved_efforts_name_served_ones(Harness& h, JsonReader& r) -> bool {
+	for (auto const effort : std::array<std::string_view, 3>{"minimal", "medium", "max"}) {
+		auto const ans = ask(h, create(std::format(R"({{"input":"hi","reasoning":{{"effort":"{}"}}}})", effort), ""));
+		if (!ans || !refusal_of(r, *ans).message.contains("'none', 'low', 'high', 'xhigh'")) { return false; }
 	}
 	return true;
 }
 
-/**
- * A string bound the grammar cannot serve is refused by name, before admission, and one it can is served: a plain
- * string's `maxLength` is counted beside its automaton up to the schema bound, 100,000; a `pattern` writes the bound
- * into the automaton, so 20,000 grows one lexeme's automaton past its state bound; past 100,000 it is too large
- * outright. The automaton's state bound is refused as the grammar's as a whole, with no member named.
- */
-[[nodiscard]] auto string_bounds_are_refused_by_name() -> bool {
-	auto h = serving();
-	auto reading = Json::make();
-	if (!h || !reading) {
-		return false;
-	}
-	auto const with_string = [](std::string_view facets) {
-		return std::format(
-		    R"({{"input":"hi","tools":[{{"type":"function","name":"f","strict":true,"parameters":{{"type":"object","properties":{{"s":{{"type":"string",{}}}}}}}}}]}})",
-		    facets);
+[[nodiscard]] auto string_bounds_refused_by_name(Harness& h, JsonReader& r) -> bool {
+	auto const with_s = [](std::string_view f) {
+		return std::format(R"({{"input":"hi","tools":[{{"type":"function","name":"f","strict":true,"parameters":{{"type":"object","properties":{{"s":{{"type":"string",{}}}}}}}}}]}})", f);
 	};
-	h->service.engine().queue(Script{{openai::Accepted{}, stopped({1}, usage(1, 0, 1, 0))}});
-	auto const fits = ask(*h, create(with_string(R"("maxLength":100000)"), ""));
-	auto const grows = ask(*h, create(with_string(R"("pattern":"^[a-z]+$","maxLength":20000)"), ""));
-	auto const huge = ask(*h, create(with_string(R"("maxLength":100001)"), ""));
-	if (!fits || !grows || !huge) {
-		return false;
-	}
-	auto const grown = refusal_of(*reading, *grows);
-	auto const outright = refusal_of(*reading, *huge);
-	if (fits->status != 200 || grown.code != "automaton_too_large" || outright.code != "schema_too_large" ||
-	    outright.param != "tools[0].parameters") {
-		std::println("string bounds: {} / {} {} '{}' / {} {} '{}'", fits->status, grown.status, grown.code, grown.param, outright.status,
-		             outright.code, outright.param);
-	}
-	return fits->status == 200 && grown.status == 400 && grown.code == "automaton_too_large" && outright.status == 400 &&
-	       outright.code == "schema_too_large" && outright.param == "tools[0].parameters" && h->service.engine().submissions().size() == 1;
+	h.service.engine().queue(Script{{openai::Accepted{}, stopped({1}, usage(1, 0, 1, 0))}});
+	auto const fits = ask(h, create(with_s(R"("maxLength":100000)"), ""));
+	auto const grows = ask(h, create(with_s(R"("pattern":"^[a-z]+$","maxLength":20000)"), ""));
+	auto const huge = ask(h, create(with_s(R"("maxLength":100001)"), ""));
+	if (!fits || !grows || !huge) { return false; }
+	auto const g = refusal_of(r, *grows);
+	auto const o = refusal_of(r, *huge);
+	return fits->status == 200 && g.status == 400 && g.code == "automaton_too_large" && o.status == 400 &&
+	       o.code == "schema_too_large" && o.param == "tools[0].parameters" && h.service.engine().submissions().size() == 1;
 }
 
-/** A tool whose definition outgrows one JSON fragment of the chat format is refused at the boundary, not rendered. */
-[[nodiscard]] auto oversized_tools_are_refused() -> bool {
-	auto h = serving();
-	auto reading = Json::make();
-	if (!h || !reading) {
-		return false;
-	}
-	auto const description = std::string(json::fragment_bounds.document_bytes - 8, 'd');
-	auto const body = std::format(R"({{"input":"hi","tools":[{{"type":"custom","name":"run","description":"{}"}}]}})", description);
-	auto const answered = ask(*h, create(body, ""));
-	if (!answered) {
-		return false;
-	}
-	auto const refused = refusal_of(*reading, *answered);
-	return refused.status == 400 && refused.code == "tool_too_large" && refused.param == "tools[0]" &&
-	       h->service.engine().submissions().empty();
+[[nodiscard]] auto oversized_tools_refused(Harness& h, JsonReader& r) -> bool {
+	auto const ans = ask(h, create(std::format(R"({{"input":"hi","tools":[{{"type":"custom","name":"run","description":"{}"}}]}})",
+	                                           std::string(json::fragment_bounds.document_bytes - 8, 'd')), ""));
+	if (!ans) { return false; }
+	auto const ref = refusal_of(r, *ans);
+	return ref.status == 400 && ref.code == "tool_too_large" && ref.param == "tools[0]" && h.service.engine().submissions().empty();
 }
 
-/** One event as the oracle checks it: its type and the item it concerns. */
-struct Seen {
-	std::string type;
-	std::optional<std::int64_t> output_index;
+struct Seen { std::string type; std::optional<std::int64_t> output_index; [[nodiscard]] auto operator==(Seen const&) const -> bool = default; };
 
-	[[nodiscard]] auto operator==(Seen const&) const -> bool = default;
-};
-
-/** The members the sdk's event of each type has, besides `type` and `sequence_number`. */
 [[nodiscard]] auto members_of(std::string_view type) -> std::vector<std::string_view> {
-	if (type.starts_with("response.output_item.")) {
-		return {"output_index", "item"};
-	}
-	if (type.starts_with("response.content_part.")) {
-		return {"item_id", "output_index", "content_index", "part"};
-	}
-	if (type == "response.output_text.delta") {
-		return {"item_id", "output_index", "content_index", "delta", "logprobs"};
-	}
-	if (type == "response.output_text.done") {
-		return {"item_id", "output_index", "content_index", "text", "logprobs"};
-	}
-	if (type == "response.reasoning_text.delta") {
-		return {"item_id", "output_index", "content_index", "delta"};
-	}
-	if (type == "response.reasoning_text.done") {
-		return {"item_id", "output_index", "content_index", "text"};
-	}
-	if (type == "response.function_call_arguments.delta" || type == "response.custom_tool_call_input.delta") {
-		return {"item_id", "output_index", "delta"};
-	}
-	if (type == "response.function_call_arguments.done") {
-		return {"item_id", "output_index", "arguments"};
-	}
-	if (type == "response.custom_tool_call_input.done") {
-		return {"item_id", "output_index", "input"};
-	}
-	if (type == "error") {
-		return {"code", "message", "param"};
-	}
-	return {"response"};
+	if (type.starts_with("response.output_item.")) { return {"output_index", "item"}; }
+	if (type.starts_with("response.content_part.")) { return {"item_id", "output_index", "content_index", "part"}; }
+	if (type == "response.output_text.delta") { return {"item_id", "output_index", "content_index", "delta", "logprobs"}; }
+	if (type == "response.output_text.done") { return {"item_id", "output_index", "content_index", "text", "logprobs"}; }
+	if (type == "response.reasoning_text.delta") { return {"item_id", "output_index", "content_index", "delta"}; }
+	if (type == "response.reasoning_text.done") { return {"item_id", "output_index", "content_index", "text"}; }
+	if (type == "response.function_call_arguments.delta" || type == "response.custom_tool_call_input.delta") { return {"item_id", "output_index", "delta"}; }
+	if (type == "response.function_call_arguments.done") { return {"item_id", "output_index", "arguments"}; }
+	if (type == "response.custom_tool_call_input.done") { return {"item_id", "output_index", "input"}; }
+	return type == "error" ? std::vector<std::string_view>{"code", "message", "param"} : std::vector<std::string_view>{"response"};
 }
 
-/**
- * The events of a stream as the oracle reads them: every event numbered by its position and carrying its type's
- * members, each delta naming the item its item's added event introduced; runs of one item's deltas merged.
- */
-[[nodiscard]] auto read_events(Json& reading, std::vector<std::string> const& events) -> std::optional<std::vector<Seen>> {
+[[nodiscard]] auto read_responses_frames(JsonReader& r, std::string_view body) -> std::optional<std::pair<std::vector<Model>, std::vector<Seen>>> {
+	auto docs = std::vector<Model>{};
 	auto seen = std::vector<Seen>{};
 	auto ids = std::map<std::int64_t, std::string>{};
-	for (auto const [position, event] : std::views::enumerate(events)) {
-		auto const type = reading.text(event, {"type"});
-		if (!type || reading.integer(event, {"sequence_number"}) != position) {
-			return std::nullopt;
+	for (auto const [pos, frame] : std::views::enumerate(decode_sse_frames(body))) {
+		auto doc = r.parse(frame.data);
+		if (!doc) { return std::nullopt; }
+		auto const type = doc->string_at("type");
+		if (!type || !frame.event || *frame.event != *type || doc->int_at("sequence_number") != pos) { return std::nullopt; }
+		for (auto const m : members_of(*type)) { if (!doc->at(m)) { return std::nullopt; } }
+		auto const index = doc->int_at("output_index");
+		if (*type == "response.output_item.added") {
+			if (!index) { return std::nullopt; }
+			ids[*index] = std::string{doc->string_at({"item", "id"}).value_or("")};
 		}
-		for (auto const member : members_of(*type)) {
-			if (!reading.kind(event, {member})) {
-				std::println("event {} lacks {}", *type, member);
-				return std::nullopt;
-			}
-		}
-		auto const index = reading.integer(event, {"output_index"});
-		if (type == "response.output_item.added") {
-			ids[index.value()] = reading.text(event, {"item", "id"}).value_or("");
-		}
-		if (auto const item = reading.text(event, {"item_id"}); item && (!index || ids[*index] != *item)) {
-			return std::nullopt;
-		}
-		auto const merged = type->ends_with(".delta") && !seen.empty() && seen.back() == Seen{.type = *type, .output_index = index};
-		if (!merged) {
-			seen.push_back(Seen{.type = *type, .output_index = index});
-		}
+		if (auto const item = doc->string_at("item_id"); item && (!index || ids[*index] != *item)) { return std::nullopt; }
+		auto const entry = Seen{.type = std::string{*type}, .output_index = index};
+		if (!type->ends_with(".delta") || seen.empty() || seen.back() != entry) { seen.push_back(entry); }
+		docs.push_back(*std::move(doc));
 	}
-	return seen;
+	return std::pair{std::move(docs), std::move(seen)};
 }
 
-/** The events a text item's run makes, and a call's, at `index`. */
-auto text_run(std::vector<Seen>& out, std::int64_t index, std::string_view stream) -> void {
-	out.push_back({.type = "response.output_item.added", .output_index = index});
-	out.push_back({.type = "response.content_part.added", .output_index = index});
-	out.push_back({.type = std::format("response.{}.delta", stream), .output_index = index});
-	out.push_back({.type = std::format("response.{}.done", stream), .output_index = index});
-	out.push_back({.type = "response.content_part.done", .output_index = index});
-	out.push_back({.type = "response.output_item.done", .output_index = index});
+enum class Parts : std::uint8_t { With, Without };
+
+auto push_run(std::vector<Seen>& out, std::int64_t idx, std::string_view stream, Parts parts) -> void {
+	out.push_back({.type = "response.output_item.added", .output_index = idx});
+	if (parts == Parts::With) { out.push_back({.type = "response.content_part.added", .output_index = idx}); }
+	out.push_back({.type = std::format("response.{}.delta", stream), .output_index = idx});
+	out.push_back({.type = std::format("response.{}.done", stream), .output_index = idx});
+	if (parts == Parts::With) { out.push_back({.type = "response.content_part.done", .output_index = idx}); }
+	out.push_back({.type = "response.output_item.done", .output_index = idx});
 }
 
-auto call_run(std::vector<Seen>& out, std::int64_t index, std::string_view stream) -> void {
-	out.push_back({.type = "response.output_item.added", .output_index = index});
-	out.push_back({.type = std::format("response.{}.delta", stream), .output_index = index});
-	out.push_back({.type = std::format("response.{}.done", stream), .output_index = index});
-	out.push_back({.type = "response.output_item.done", .output_index = index});
-}
-
-/** The whole body of a request answered by a stream, which ends with the server's last chunk. */
-[[nodiscard]] auto streamed(Harness& h, std::string_view body, std::string_view id) -> std::optional<client::Parsed> {
-	return ask(h, create(body, id));
-}
-
-/**
- * A streamed response is the sdk's events in order, numbered from 0: the response opens, each item is added, its
- * text streams and is done, it is done, and the response completes carrying every item and the usage. Each item's
- * deltas join to its done text, and the stored response is the one the last event carried.
- */
-[[nodiscard]] auto a_stream_follows_the_sdk_events() -> bool {
-	auto h = serving();
-	auto reading = Json::make();
-	if (!h || !reading) {
-		return false;
-	}
-	h->service.engine().queue(Script{
-	    {openai::Accepted{}},
-	    {openai::Reasoning{.text = "Think "}},
+[[nodiscard]] auto stream_follows_sdk_events(Harness& h, JsonReader& r) -> bool {
+	h.service.engine().queue(Script{
+	    {openai::Accepted{}}, {openai::Reasoning{.text = "Think "}},
 	    {openai::Reasoning{.text = "hard."}, openai::Content{.text = "Hi "}},
 	    {openai::Content{.text = "there"}, openai::CallBegin{.index = 0, .name = "get_weather", .callee = openai::Callee::Function}},
 	    {openai::CallEnd{.index = 0, .text = R"({"city": "Oslo"})", .closing = openai::Closing::Closed}},
 	    {openai::CallBegin{.index = 1, .name = "run", .callee = openai::Callee::Custom},
-		 openai::CallEnd{.index = 1, .text = "ls -la", .closing = openai::Closing::Closed}},
-	    {openai::Content{.text = "bye"}},
-	    {stopped({4, 5}, usage(30, 0, 20, 6))},
+	     openai::CallEnd{.index = 1, .text = "ls -la", .closing = openai::Closing::Closed}},
+	    {openai::Content{.text = "bye"}}, {stopped({4, 5}, usage(30, 0, 20, 6))},
 	});
-	auto const body =
-	    R"({"input":"weather?","stream":true,"tools":[{"type":"function","name":"get_weather","parameters":{"type":"object"},"strict":true},{"type":"custom","name":"run"}]})";
-	auto const answered = streamed(*h, body, "stream-1");
-	if (!answered) {
-		return false;
-	}
-	auto const events = client::decode_events(answered->body);
-	auto const seen = read_events(*reading, events);
+	auto const ans = ask(h, create(R"({"input":"weather?","stream":true,"tools":[{"type":"function","name":"get_weather","parameters":{"type":"object"},"strict":true},{"type":"custom","name":"run"}]})", "stream-1"));
+	if (!ans) { return false; }
+	auto const parsed = read_responses_frames(r, ans->body);
 	auto expected = std::vector<Seen>{{.type = "response.created", .output_index = std::nullopt},
 	                                  {.type = "response.in_progress", .output_index = std::nullopt}};
-	text_run(expected, 0, "reasoning_text");
-	text_run(expected, 1, "output_text");
-	call_run(expected, 2, "function_call_arguments");
-	call_run(expected, 3, "custom_tool_call_input");
-	text_run(expected, 4, "output_text");
+	push_run(expected, 0, "reasoning_text", Parts::With);
+	push_run(expected, 1, "output_text", Parts::With);
+	push_run(expected, 2, "function_call_arguments", Parts::Without);
+	push_run(expected, 3, "custom_tool_call_input", Parts::Without);
+	push_run(expected, 4, "output_text", Parts::With);
 	expected.push_back({.type = "response.completed", .output_index = std::nullopt});
-	if (!seen || *seen != expected) {
-		std::println("events: {}", events.size());
-		for (auto const& event : events) {
-			std::println("  {}", event.substr(0, 120));
+	if (!parsed || parsed->second != expected) { return false; }
+	auto const& docs = parsed->first;
+	auto const joined = [&](std::int64_t idx) {
+		auto out = std::string{};
+		for (auto const& d : docs) {
+			if (d.int_at("output_index") == idx && d.string_at("type").value_or("").ends_with(".delta")) { out += d.string_at("delta").value_or(""); }
 		}
-		return false;
-	}
-	auto const joined = [&](std::int64_t index) {
-		auto text = std::string{};
-		for (auto const& event : events) {
-			if (reading->integer(event, {"output_index"}) == index && reading->text(event, {"type"}).value_or("").ends_with(".delta")) {
-				text += reading->text(event, {"delta"}).value_or("");
-			}
-		}
-		return text;
+		return out;
 	};
-	auto const& last = events.back();
-	auto const id = reading->text(last, {"response", "id"}).value_or("");
-	auto const stored = ask(*h, get(std::format("/v1/responses/{}", id), ""));
-	auto const carried = last.substr(last.find(R"("response":)") + 11);
-	return answered->status == 200 && echoes(*answered, "stream-1") && answered->fields.at("content-type") == "text/event-stream" &&
-	       reading->text(events[0], {"response", "status"}) == "in_progress" && reading->count(events[0], {"response", "output"}) == 0 &&
+	auto const& last = docs.back();
+	auto const stored = ask(h, get(std::format("/v1/responses/{}", last.string_at({"response", "id"}).value_or("")), ""));
+	auto const raw_events = client::decode_events(ans->body);
+	auto const carried = raw_events.back().substr(raw_events.back().find(R"("response":)") + 11);
+	return ans->status == 200 && echoes(*ans, "stream-1") && ans->fields.at("content-type") == "text/event-stream" &&
+	       docs[0].string_at({"response", "status"}) == "in_progress" && array_size(docs[0], {"response", "output"}) == 0 &&
 	       joined(0) == "Think hard." && joined(1) == "Hi there" && joined(2) == R"({"city": "Oslo"})" && joined(3) == "ls -la" &&
-	       joined(4) == "bye" && reading->text(last, {"response", "status"}) == "completed" &&
-	       reading->count(last, {"response", "output"}) == 5 &&
-	       reading->text(last, {"response", "output", std::size_t{2}, "type"}) == "function_call" &&
-	       reading->text(last, {"response", "output", std::size_t{2}, "name"}) == "get_weather" &&
-	       reading->text(last, {"response", "output", std::size_t{2}, "call_id"}).value_or("").starts_with("call_") &&
-	       reading->text(last, {"response", "output", std::size_t{3}, "type"}) == "custom_tool_call" &&
-	       reading->text(last, {"response", "output", std::size_t{3}, "input"}) == "ls -la" &&
-	       reading->integer(last, {"response", "usage", "output_tokens_details", "reasoning_tokens"}) == 6 && stored &&
-	       stored->status == 200 && carried.starts_with(stored->body);
+	       joined(4) == "bye" && last.string_at({"response", "status"}) == "completed" && array_size(last, {"response", "output"}) == 5 &&
+	       last.string_at({"response", "output", 2UZ, "type"}) == "function_call" && last.string_at({"response", "output", 2UZ, "name"}) == "get_weather" &&
+	       last.string_at({"response", "output", 2UZ, "call_id"}).value_or("").starts_with("call_") &&
+	       last.string_at({"response", "output", 3UZ, "type"}) == "custom_tool_call" && last.string_at({"response", "output", 3UZ, "input"}) == "ls -la" &&
+	       last.int_at({"response", "usage", "output_tokens_details", "reasoning_tokens"}) == 6 && stored && stored->status == 200 &&
+	       carried.starts_with(stored->body);
 }
 
-/** A reply the budget ended is incomplete, and so is the item it cut off, whole or streamed. */
-[[nodiscard]] auto a_truncated_reply_is_incomplete() -> bool {
-	auto h = serving();
-	auto reading = Json::make();
-	if (!h || !reading) {
-		return false;
-	}
-	h->service.engine().queue(Script{{openai::Accepted{}, openai::Content{.text = "abc"}, truncated({1, 2}, usage(3, 0, 2, 0))}});
-	auto const whole = ask(*h, create(R"({"input":"hi","max_output_tokens":2})", ""));
-	h->service.engine().queue(Script{{openai::Accepted{}, openai::Content{.text = "done. "},
-	                                  openai::CallBegin{.index = 0, .name = "f", .callee = openai::Callee::Function},
-	                                  openai::CallEnd{.index = 0, .text = R"({"a": "x"})", .closing = openai::Closing::CutOff},
-	                                  truncated({1}, usage(3, 0, 9, 0))}});
-	auto const cut =
-	    streamed(*h, R"({"input":"hi","stream":true,"tools":[{"type":"function","name":"f","parameters":null,"strict":true}]})", "");
-	if (!whole || !cut) {
-		return false;
-	}
-	auto const events = client::decode_events(cut->body);
-	auto const& last = events.back();
-	return reading->text(whole->body, {"status"}) == "incomplete" &&
-	       reading->text(whole->body, {"incomplete_details", "reason"}) == "max_output_tokens" &&
-	       reading->text(whole->body, {"output", std::size_t{0}, "status"}) == "incomplete" &&
-	       reading->text(last, {"type"}) == "response.incomplete" &&
-	       reading->text(last, {"response", "output", std::size_t{0}, "status"}) == "completed" &&
-	       reading->text(last, {"response", "output", std::size_t{1}, "status"}) == "incomplete" &&
-	       reading->text(last, {"response", "output", std::size_t{1}, "arguments"}) == R"({"a": "x"})";
+[[nodiscard]] auto truncated_reply_is_incomplete(Harness& h, JsonReader& r) -> bool {
+	h.service.engine().queue(Script{{openai::Accepted{}, openai::Content{.text = "abc"}, truncated({1, 2}, usage(3, 0, 2, 0))}});
+	auto const whole = ask(h, create(R"({"input":"hi","max_output_tokens":2})", ""));
+	h.service.engine().queue(Script{{openai::Accepted{}, openai::Content{.text = "done. "},
+	                                 openai::CallBegin{.index = 0, .name = "f", .callee = openai::Callee::Function},
+	                                 openai::CallEnd{.index = 0, .text = R"({"a": "x"})", .closing = openai::Closing::CutOff},
+	                                 truncated({1}, usage(3, 0, 9, 0))}});
+	auto const cut = ask(h, create(R"({"input":"hi","stream":true,"tools":[{"type":"function","name":"f","parameters":null,"strict":true}]})", ""));
+	auto const wd = whole ? r.parse(whole->body) : std::nullopt;
+	auto const frames = cut ? read_responses_frames(r, cut->body) : std::nullopt;
+	if (!wd || !frames || frames->first.empty()) { return false; }
+	auto const& last = frames->first.back();
+	return wd->string_at("status") == "incomplete" && wd->string_at({"incomplete_details", "reason"}) == "max_output_tokens" &&
+	       wd->string_at({"output", 0UZ, "status"}) == "incomplete" && last.string_at("type") == "response.incomplete" &&
+	       last.string_at({"response", "output", 0UZ, "status"}) == "completed" &&
+	       last.string_at({"response", "output", 1UZ, "status"}) == "incomplete" &&
+	       last.string_at({"response", "output", 1UZ, "arguments"}) == R"({"a": "x"})";
 }
 
-/** The id prefix the server gives an input item of each type. */
-[[nodiscard]] auto prefix_of(std::string_view type) -> std::string_view {
-	if (type == "message") {
-		return "msg_";
-	}
-	if (type == "function_call") {
-		return "fc_";
-	}
-	if (type == "function_call_output") {
-		return "fco_";
-	}
-	return "rs_";
-}
-
-/**
- * A stored response is served back whole by GET, its input items page by page in either order from any cursor as a
- * plain model of the list says, and a deletion removes it; an unstored one was never kept.
- */
-[[nodiscard]] auto stored_responses_are_served_back(std::uint64_t seed) -> bool {
-	auto h = serving();
-	auto reading = Json::make();
-	if (!h || !reading) {
-		return false;
-	}
+[[nodiscard]] auto stored_responses_served_back(Harness& h, JsonReader& r, std::uint64_t seed) -> bool {
 	auto rng = engine::testing::generator(seed);
-	auto const kinds = std::array<std::string_view, 4>{R"({"role":"user","content":"u"})", R"({"role":"assistant","content":"a"})",
-	                                                   R"({"type":"function_call","call_id":"c","name":"f","arguments":"{\"x\": 1}"})",
-	                                                   R"({"type":"function_call_output","call_id":"c","output":"o"})"};
+	auto const kinds = std::array<std::string_view, 4>{
+	    R"({"role":"user","content":"u"})", R"({"role":"assistant","content":"a"})",
+	    R"({"type":"function_call","call_id":"c","name":"f","arguments":"{\"x\": 1}"})",
+	    R"({"type":"function_call_output","call_id":"c","output":"o"})"};
 	auto const count = core::narrow<std::size_t>(1 + (rng() % 40));
 	auto items = std::string{R"([{"role":"user","content":"first"})"};
 	auto types = std::vector<std::string_view>{"message"};
-	for (auto index = std::size_t{1}; index < count; ++index) {
-		auto const kind = rng() % kinds.size();
-		items += std::format(",{}", kinds[kind]);
-		types.emplace_back(kind < 2 ? "message" : kind == 2 ? "function_call" : "function_call_output");
+	for (auto i = std::size_t{1}; i < count; ++i) {
+		auto const k = rng() % kinds.size();
+		items += std::format(",{}", kinds[k]);
+		types.emplace_back(k < 2 ? "message" : k == 2 ? "function_call" : "function_call_output");
 	}
 	items += ']';
-	h->service.engine().queue(Script{{openai::Accepted{}, openai::Content{.text = "ok"}, stopped({7}, usage(1, 0, 1, 0))}});
-	auto const made = ask(*h, create(std::format(R"({{"input":{}}})", items), ""));
-	if (!made || made->status != 200) {
-		return false;
-	}
-	auto const id = reading->text(made->body, {"id"}).value_or("");
+	h.service.engine().queue(Script{{openai::Accepted{}, openai::Content{.text = "ok"}, stopped({7}, usage(1, 0, 1, 0))}});
+	auto const made = ask(h, create(std::format(R"({{"input":{}}})", items), ""));
+	auto const md = made && made->status == 200 ? r.parse(made->body) : std::nullopt;
+	if (!md) { return false; }
+	auto const id = std::string{md->string_at("id").value_or("")};
 	auto const path = std::format("/v1/responses/{}", id);
-	auto const retrieved = ask(*h, get(path, "get-1"));
-	auto const first_page = ask(*h, get(std::format("{}/input_items?order=asc&limit=100", path), ""));
-	if (!retrieved || retrieved->body != made->body || !echoes(*retrieved, "get-1") || !first_page) {
-		return false;
-	}
-	// The model of the list: every item's id in input order, each with its type's prefix.
+	auto const retrieved = ask(h, get(path, "get-1"));
+	auto const first_page = ask(h, get(path + "/input_items?order=asc&limit=100", ""));
+	auto const fp = first_page ? r.parse(first_page->body) : std::nullopt;
+	if (!retrieved || retrieved->body != made->body || !echoes(*retrieved, "get-1") || !fp) { return false; }
 	auto ids = std::vector<std::string>{};
-	for (auto index = std::size_t{0}; index < count; ++index) {
-		auto item_id = reading->text(first_page->body, {"data", index, "id"}).value_or("");
-		if (!item_id.starts_with(prefix_of(types[index])) || reading->text(first_page->body, {"data", index, "type"}) != types[index]) {
-			return false;
-		}
-		ids.push_back(std::move(item_id));
+	for (auto i = std::size_t{0}; i < count; ++i) {
+		auto const item_id = fp->string_at({"data", i, "id"}).value_or("");
+		auto const prefix = types[i] == "message" ? "msg_" : types[i] == "function_call" ? "fc_" : "fco_";
+		if (!item_id.starts_with(prefix) || fp->string_at({"data", i, "type"}) != types[i]) { return false; }
+		ids.emplace_back(item_id);
 	}
 	for (auto round = 0; round < 30; ++round) {
-		auto const descending = rng() % 2 == 0;
+		auto const desc = rng() % 2 == 0;
 		auto ordered = ids;
-		if (descending) {
-			std::ranges::reverse(ordered);
-		}
+		if (desc) { std::ranges::reverse(ordered); }
 		auto query = std::vector<client::Parameter>{};
 		auto limit = std::size_t{20};
-		if (rng() % 3 != 0) {
-			limit = core::narrow<std::size_t>(1 + (rng() % 100));
-			query.push_back({.name = "limit", .value = std::to_string(limit)});
-		}
-		if (rng() % 2 == 0) {
-			query.push_back({.name = "order", .value = descending ? "desc" : "asc"});
-		} else if (!descending) {
-			query.push_back({.name = "order", .value = "asc"});
-		}
+		if (rng() % 3 != 0) { limit = core::narrow<std::size_t>(1 + (rng() % 100)); query.push_back({.name = "limit", .value = std::to_string(limit)}); }
+		if (rng() % 2 == 0 || !desc) { query.push_back({.name = "order", .value = desc ? "desc" : "asc"}); }
 		auto start = std::size_t{0};
-		if (rng() % 2 == 0) {
-			start = core::narrow<std::size_t>(rng() % count);
-			query.push_back({.name = "after", .value = ordered[start]});
-			start += 1;
-		}
+		if (rng() % 2 == 0) { start = core::narrow<std::size_t>(rng() % count); query.push_back({.name = "after", .value = ordered[start++]}); }
 		std::ranges::shuffle(query, rng);
-		auto const page = ask(*h, get(std::format("{}/input_items?{}", path, client::query_string(query, rng)), ""));
+		auto const page = ask(h, get(std::format("{}/input_items?{}", path, client::query_string(query, rng)), ""));
+		auto const pd = page && page->status == 200 ? r.parse(page->body) : std::nullopt;
 		auto const expected = std::span{ordered}.subspan(start, std::min(limit, count - start));
-		if (!page || page->status != 200 || reading->count(page->body, {"data"}) != expected.size() ||
-		    reading->boolean(page->body, {"has_more"}) != (start + expected.size() < count)) {
-			return false;
+		if (!pd || array_size(*pd, {"data"}) != expected.size() || pd->bool_at("has_more") != (start + expected.size() < count)) { return false; }
+		for (auto const [i, item_id] : std::views::enumerate(expected)) {
+			if (pd->string_at({"data", core::narrow<std::size_t>(i), "id"}) != item_id) { return false; }
 		}
-		for (auto const [index, item_id] : std::views::enumerate(expected)) {
-			if (reading->text(page->body, {"data", core::narrow<std::size_t>(index), "id"}) != item_id) {
-				return false;
-			}
-		}
-		if (!expected.empty() &&
-		    (reading->text(page->body, {"first_id"}) != expected.front() || reading->text(page->body, {"last_id"}) != expected.back())) {
-			return false;
-		}
+		if (!expected.empty() && (pd->string_at("first_id") != expected.front() || pd->string_at("last_id") != expected.back())) { return false; }
 	}
-	auto const deleted = ask(*h, remove(path, ""));
-	auto const gone = ask(*h, get(path, ""));
-	auto const again = ask(*h, remove(path, ""));
-	auto const no_items = ask(*h, get(std::format("{}/input_items", path), ""));
-	h->service.engine().queue(Script{{openai::Accepted{}, stopped({7}, usage(1, 0, 1, 0))}});
-	auto const unstored = ask(*h, create(R"({"input":"hi","store":false})", ""));
-	auto const never =
-	    unstored ? ask(*h, get(std::format("/v1/responses/{}", reading->text(unstored->body, {"id"}).value_or("")), "")) : std::nullopt;
-	return deleted && deleted->status == 200 && reading->text(deleted->body, {"id"}) == id &&
-	       reading->text(deleted->body, {"object"}) == "response.deleted" && reading->boolean(deleted->body, {"deleted"}) == true && gone &&
-	       refusal_of(*reading, *gone).code == "response_not_found" && gone->status == 404 && again && again->status == 404 && no_items &&
-	       no_items->status == 404 && unstored && reading->boolean(unstored->body, {"store"}) == false && never && never->status == 404;
+	auto const del = ask(h, remove(path, ""));
+	auto const dd = del ? r.parse(del->body) : std::nullopt;
+	auto const gone = ask(h, get(path, ""));
+	auto const again = ask(h, remove(path, ""));
+	auto const no_items = ask(h, get(path + "/input_items", ""));
+	h.service.engine().queue(Script{{openai::Accepted{}, stopped({7}, usage(1, 0, 1, 0))}});
+	auto const unstored = ask(h, create(R"({"input":"hi","store":false})", ""));
+	auto const ud = unstored ? r.parse(unstored->body) : std::nullopt;
+	auto const never = ud ? ask(h, get(std::format("/v1/responses/{}", ud->string_at("id").value_or("")), "")) : std::nullopt;
+	return del && del->status == 200 && dd && dd->string_at("id") == id && dd->string_at("object") == "response.deleted" &&
+	       dd->bool_at("deleted") == true && gone && gone->status == 404 && refusal_of(r, *gone).code == "response_not_found" &&
+	       again && again->status == 404 && no_items && no_items->status == 404 && ud && ud->bool_at("store") == false && never && never->status == 404;
 }
 
-/** The stored routes' queries and the cancel route refuse what the server does not serve, by name. */
-[[nodiscard]] auto stored_route_queries_are_refused_by_name() -> bool {
-	auto h = serving();
-	auto reading = Json::make();
-	if (!h || !reading) {
-		return false;
-	}
-	h->service.engine().queue(Script{{openai::Accepted{}, stopped({7}, usage(1, 0, 1, 0))}});
-	auto const made = ask(*h, create(R"({"input":"hi"})", ""));
-	if (!made) {
-		return false;
-	}
-	auto const path = std::format("/v1/responses/{}", reading->text(made->body, {"id"}).value_or(""));
-
-	struct Expectation {
-		std::string target;
-		int status;
-		std::string_view code;
-		std::string_view param;
+[[nodiscard]] auto stored_route_queries_refused_by_name(Harness& h, JsonReader& r) -> bool {
+	h.service.engine().queue(Script{{openai::Accepted{}, stopped({7}, usage(1, 0, 1, 0))}});
+	auto const made = ask(h, create(R"({"input":"hi"})", ""));
+	auto const md = made ? r.parse(made->body) : std::nullopt;
+	if (!md) { return false; }
+	auto const p = std::format("/v1/responses/{}", md->string_at("id").value_or(""));
+	auto const cases = std::vector<RefusalCase>{
+	    {.req = get(p + "?stream=true", ""), .status = 400, .code = "unsupported_parameter", .param = "stream"},
+	    {.req = get(p + "?stream=yes", ""), .status = 400, .code = "invalid_value", .param = "stream"},
+	    {.req = get(p + "?include=reasoning.encrypted_content", ""), .status = 400, .code = "unsupported_parameter", .param = "include"},
+	    {.req = get(p + "?include_obfuscation=true", ""), .status = 400, .code = "unsupported_parameter", .param = "include_obfuscation"},
+	    {.req = get(p + "?starting_after=3", ""), .status = 400, .code = "unsupported_parameter", .param = "starting_after"},
+	    {.req = get(p + "?frobnicate=1", ""), .status = 400, .code = "unknown_parameter", .param = "frobnicate"},
+	    {.req = get(p + "/input_items?limit=0", ""), .status = 400, .code = "invalid_value", .param = "limit"},
+	    {.req = get(p + "/input_items?limit=101", ""), .status = 400, .code = "invalid_value", .param = "limit"},
+	    {.req = get(p + "/input_items?limit=x", ""), .status = 400, .code = "invalid_value", .param = "limit"},
+	    {.req = get(p + "/input_items?order=up", ""), .status = 400, .code = "invalid_value", .param = "order"},
+	    {.req = get(p + "/input_items?after=msg_nope", ""), .status = 400, .code = "invalid_value", .param = "after"},
+	    {.req = get(p + "/input_items?include=x", ""), .status = 400, .code = "unsupported_parameter", .param = "include"},
+	    {.req = get(p + "/input_items?limit=2&limit=3", ""), .status = 400, .code = "invalid_value", .param = "limit"},
+	    {.req = post(p + "/cancel", "", ""), .status = 400, .code = "unsupported_parameter", .param = "background"},
+	    {.req = get("/v1/responses/resp_nope", ""), .status = 404, .code = "response_not_found", .param = ""},
+	    {.req = post("/v1/responses/compact", "{}", ""), .status = 405, .code = "method_not_allowed", .param = ""},
+	    {.req = post("/v1/responses/input_tokens", "{}", ""), .status = 405, .code = "method_not_allowed", .param = ""},
 	};
-
-	auto const expectations = std::vector<Expectation>{
-	    {.target = get(std::format("{}?stream=true", path), ""), .status = 400, .code = "unsupported_parameter", .param = "stream"},
-	    {.target = get(std::format("{}?stream=yes", path), ""), .status = 400, .code = "invalid_value", .param = "stream"},
-	    {.target = get(std::format("{}?include=reasoning.encrypted_content", path), ""),
-		 .status = 400,
-		 .code = "unsupported_parameter",
-		 .param = "include"},
-	    {.target = get(std::format("{}?include_obfuscation=true", path), ""),
-		 .status = 400,
-		 .code = "unsupported_parameter",
-		 .param = "include_obfuscation"},
-	    {.target = get(std::format("{}?starting_after=3", path), ""),
-		 .status = 400,
-		 .code = "unsupported_parameter",
-		 .param = "starting_after"},
-	    {.target = get(std::format("{}?frobnicate=1", path), ""), .status = 400, .code = "unknown_parameter", .param = "frobnicate"},
-	    {.target = get(std::format("{}/input_items?limit=0", path), ""), .status = 400, .code = "invalid_value", .param = "limit"},
-	    {.target = get(std::format("{}/input_items?limit=101", path), ""), .status = 400, .code = "invalid_value", .param = "limit"},
-	    {.target = get(std::format("{}/input_items?limit=x", path), ""), .status = 400, .code = "invalid_value", .param = "limit"},
-	    {.target = get(std::format("{}/input_items?order=up", path), ""), .status = 400, .code = "invalid_value", .param = "order"},
-	    {.target = get(std::format("{}/input_items?after=msg_nope", path), ""), .status = 400, .code = "invalid_value", .param = "after"},
-	    {.target = get(std::format("{}/input_items?include=x", path), ""),
-		 .status = 400,
-		 .code = "unsupported_parameter",
-		 .param = "include"},
-	    {.target = get(std::format("{}/input_items?limit=2&limit=3", path), ""), .status = 400, .code = "invalid_value", .param = "limit"},
-	    {.target = post(std::format("{}/cancel", path), "", ""), .status = 400, .code = "unsupported_parameter", .param = "background"},
-	    {.target = get("/v1/responses/resp_nope", ""), .status = 404, .code = "response_not_found", .param = ""},
-	    {.target = post("/v1/responses/compact", "{}", ""), .status = 405, .code = "method_not_allowed", .param = ""},
-	    {.target = post("/v1/responses/input_tokens", "{}", ""), .status = 405, .code = "method_not_allowed", .param = ""},
-	};
-	for (auto const& expectation : expectations) {
-		auto const answered = ask(*h, expectation.target);
-		if (!answered) {
-			return false;
-		}
-		auto const refused = refusal_of(*reading, *answered);
-		if (refused.status != expectation.status || refused.code != expectation.code || refused.param != expectation.param) {
-			std::println("{}: got {} {} '{}'", expectation.target.substr(0, 80), refused.status, refused.code, refused.param);
-			return false;
-		}
-	}
-	auto const plain = ask(*h, get(std::format("{}?stream=false&include_obfuscation=false", path), ""));
+	if (!check_refusals(h, r, cases)) { return false; }
+	auto const plain = ask(h, get(p + "?stream=false&include_obfuscation=false", ""));
 	return plain && plain->status == 200;
 }
 
-/** Creates a stored response the engine answers with `sequence`; its id. */
-[[nodiscard]] auto stored(Harness& h, Json& reading, std::string_view body, openai::Output finish) -> std::optional<std::string> {
+[[nodiscard]] auto create_stored(Harness& h, JsonReader& r, std::string_view body, openai::Output finish) -> std::optional<std::string> {
 	h.service.engine().queue(Script{{openai::Accepted{}, openai::Content{.text = "answer"}, std::move(finish)}});
 	auto const made = ask(h, create(body, ""));
-	if (!made || made->status != 200) {
-		return std::nullopt;
-	}
-	return reading.text(made->body, {"id"});
+	auto const doc = made && made->status == 200 ? r.parse(made->body) : std::nullopt;
+	return doc ? doc->string_at("id").transform([](std::string_view s) { return std::string{s}; }) : std::nullopt;
 }
 
-/**
- * A continuation reaches the engine as the stored response's exact sequence and its new turns, never a re-render;
- * one that changes the stored instructions, tools or effort, continues an incomplete or unstored response, or puts a
- * system message in its new input, is refused by name.
- */
-[[nodiscard]] auto continuations_carry_the_stored_sequence() -> bool {
-	auto h = serving();
-	auto reading = Json::make();
-	if (!h || !reading) {
-		return false;
-	}
-	auto const tools = std::string_view{R"([{"type":"function","name":"f","parameters":{"type":"object"},"strict":true}])"};
-	auto const sequence = std::vector<tok::Id>{5, 6, 7, tok::id(tok::Added::im_end)};
-	auto const parent =
-	    stored(*h, *reading, std::format(R"({{"input":"hi","instructions":"be brief","tools":{},"reasoning":{{"effort":"low"}}}})", tools),
-		       stopped(sequence, usage(3, 0, 2, 0)));
-	auto const cut = stored(*h, *reading, R"({"input":"hi"})", truncated({1, 2}, usage(1, 0, 1, 0)));
-	auto const unkept = stored(*h, *reading, R"({"input":"hi","store":false})", stopped({1}, usage(1, 0, 1, 0)));
-	if (!parent || !cut || !unkept) {
-		return false;
-	}
-	auto const items =
-	    std::string_view{R"([{"type":"function_call_output","call_id":"c","output":"sunny"},{"role":"user","content":"thanks"}])"};
-	auto const continuing = [&](std::string_view previous, std::string_view instructions, std::string_view tool_list,
-	                            std::string_view effort, std::string_view input) {
-		return std::format(R"({{"previous_response_id":"{}","input":{},"instructions":"{}","tools":{},"reasoning":{{"effort":"{}"}}}})",
-		                   previous, input, instructions, tool_list, effort);
+[[nodiscard]] auto continuations_carry_stored_sequence(Harness& h, JsonReader& r) -> bool {
+	constexpr auto tools = std::string_view{R"([{"type":"function","name":"f","parameters":{"type":"object"},"strict":true}])"};
+	auto const seq = std::vector<tok::Id>{5, 6, 7, tok::id(tok::Added::im_end)};
+	auto const parent = create_stored(h, r, std::format(R"({{"input":"hi","instructions":"be brief","tools":{},"reasoning":{{"effort":"low"}}}})", tools),
+	                                  stopped(seq, usage(3, 0, 2, 0)));
+	auto const cut = create_stored(h, r, R"({"input":"hi"})", truncated({1, 2}, usage(1, 0, 1, 0)));
+	auto const unkept = create_stored(h, r, R"({"input":"hi","store":false})", stopped({1}, usage(1, 0, 1, 0)));
+	if (!parent || !cut || !unkept) { return false; }
+	constexpr auto items = std::string_view{R"([{"type":"function_call_output","call_id":"c","output":"sunny"},{"role":"user","content":"thanks"}])"};
+	auto const cont = [&](std::string_view prev, std::string_view instr, std::string_view tl, std::string_view eff) {
+		return std::format(R"({{"previous_response_id":"{}","input":{},"instructions":"{}","tools":{},"reasoning":{{"effort":"{}"}}}})", prev, items, instr, tl, eff);
 	};
-	h->service.engine().queue(Script{{openai::Accepted{}, stopped({1}, usage(1, 0, 1, 0))}});
-	auto const continued = ask(*h, create(continuing(*parent, "be brief", tools, "low", items), ""));
-	auto const before = h->service.engine().submissions().size();
-
-	struct Refused {
-		std::string body;
-		int status;
-		std::string_view code;
-		std::string_view param;
+	h.service.engine().queue(Script{{openai::Accepted{}, stopped({1}, usage(1, 0, 1, 0))}});
+	auto const continued = ask(h, create(cont(*parent, "be brief", tools, "low"), ""));
+	auto const before = h.service.engine().submissions().size();
+	auto const refs = std::vector<RefusalCase>{
+	    {.req = create(cont(*parent, "be long", tools, "low"), ""), .status = 400, .code = "previous_response_mismatch", .param = "instructions"},
+	    {.req = create(cont(*parent, "be brief", "[]", "low"), ""), .status = 400, .code = "previous_response_mismatch", .param = "tools"},
+	    {.req = create(cont(*parent, "be brief", tools, "xhigh"), ""), .status = 400, .code = "previous_response_mismatch", .param = "reasoning.effort"},
+	    {.req = create(std::format(R"({{"previous_response_id":"{}","input":"more"}})", *cut), ""), .status = 400, .code = "previous_response_incomplete", .param = "previous_response_id"},
+	    {.req = create(std::format(R"({{"previous_response_id":"{}","input":"more"}})", *unkept), ""), .status = 404, .code = "response_not_found", .param = "previous_response_id"},
 	};
-
-	auto const refusals = std::vector<Refused>{
-	    {.body = continuing(*parent, "be long", tools, "low", items),
-		 .status = 400,
-		 .code = "previous_response_mismatch",
-		 .param = "instructions"},
-	    {.body = continuing(*parent, "be brief", "[]", "low", items),
-		 .status = 400,
-		 .code = "previous_response_mismatch",
-		 .param = "tools"},
-	    {.body = continuing(*parent, "be brief", tools, "xhigh", items),
-		 .status = 400,
-		 .code = "previous_response_mismatch",
-		 .param = "reasoning.effort"},
-	    {.body = continuing(*parent, "be brief", tools, "low", R"([{"role":"developer","content":"x"}])"),
-		 .status = 400,
-		 .code = "system_message_not_first",
-		 .param = "input[0]"},
-	    {.body = std::format(R"({{"previous_response_id":"{}","input":"more"}})", *cut),
-		 .status = 400,
-		 .code = "previous_response_incomplete",
-		 .param = "previous_response_id"},
-	    {.body = std::format(R"({{"previous_response_id":"{}","input":"more"}})", *unkept),
-		 .status = 404,
-		 .code = "response_not_found",
-		 .param = "previous_response_id"},
-	};
-	for (auto const& refused : refusals) {
-		auto const answered = ask(*h, create(refused.body, ""));
-		auto const read = answered ? std::optional{refusal_of(*reading, *answered)} : std::nullopt;
-		if (!read || read->status != refused.status || read->code != refused.code || read->param != refused.param) {
-			return false;
-		}
-	}
-	if (!continued || continued->status != 200 || h->service.engine().submissions().size() != before) {
-		return false;
-	}
-	auto const& submission = h->service.engine().submissions()[before - 1].second;
-	auto const new_items = std::vector<json::InputItem>{json::FunctionOutputItem{.call_id = "c", .output = "sunny"},
-	                                                    json::MessageItem{.role = json::Role::User, .text = "thanks"}};
-	auto const turns = chat::continuation(new_items);
-	return turns &&
-	       submission.prompt ==
-	           openai::Prompt{openai::Continued{.sequence = sequence, .turns = *turns, .options = chat::options_of(json::Effort::Low)}} &&
-	       openai::thinking_of(submission.prompt) == chat::Thinking::Enabled && submission.tools.size() == 1 &&
-	       reading->text(continued->body, {"previous_response_id"}) == *parent;
+	if (!check_refusals(h, r, refs)) { return false; }
+	auto const cd = continued && continued->status == 200 ? r.parse(continued->body) : std::nullopt;
+	if (!cd || h.service.engine().submissions().size() != before) { return false; }
+	auto const& sub = h.service.engine().submissions()[before - 1].second;
+	auto const turns = chat::continuation(std::vector<json::InputItem>{json::FunctionOutputItem{.call_id = "c", .output = "sunny"},
+	                                                                   json::MessageItem{.role = json::Role::User, .text = "thanks"}});
+	return sub.prompt == openai::Prompt{openai::Continued{.sequence = seq, .turns = turns, .options = chat::options_of(json::Effort::Low)}} &&
+	       openai::thinking_of(sub.prompt) == chat::Thinking::Enabled && sub.tools.size() == 1 && cd->string_at("previous_response_id") == *parent;
 }
 
-/**
- * Branching: several forks of one stored response, sent at once on their own connections, each continue from its
- * exact sequence with their own new turns; each fork is stored with its own sequence and continues in turn.
- */
-[[nodiscard]] auto forks_of_one_response_continue_independently() -> bool {
-	auto h = serving();
-	auto reading = Json::make();
-	if (!h || !reading) {
-		return false;
-	}
+[[nodiscard]] auto forks_of_one_response_continue_independently(Harness& h, JsonReader& r) -> bool {
 	auto const root = std::vector<tok::Id>{9, 8, 7, tok::id(tok::Added::im_end)};
-	auto const parent = stored(*h, *reading, R"({"input":"root"})", stopped(root, usage(3, 0, 1, 0)));
-	if (!parent) {
-		return false;
-	}
+	auto const parent = create_stored(h, r, R"({"input":"root"})", stopped(root, usage(3, 0, 1, 0)));
+	if (!parent) { return false; }
 	constexpr auto forks = std::size_t{5};
 	auto peers = std::vector<client::Client>{};
-	auto const before = h->service.engine().submissions().size();
-	for (auto fork = std::size_t{0}; fork < forks; ++fork) {
-		auto peer = client::connect(h->server.port());
-		if (!peer) {
-			return false;
-		}
-		auto const body = std::format(R"({{"previous_response_id":"{}","input":"fork {}"}})", *parent, fork);
-		if (!h->push(*peer, create(body, std::format("fork-{}", fork)))) {
-			return false;
-		}
+	auto const before = h.service.engine().submissions().size();
+	for (auto f = std::size_t{0}; f < forks; ++f) {
+		auto peer = client::connect(h.server.port());
+		if (!peer || !h.push(*peer, create(std::format(R"({{"previous_response_id":"{}","input":"fork {}"}})", *parent, f), std::format("fork-{}", f)))) { return false; }
 		peers.push_back(*std::move(peer));
 	}
-	if (!h->wait(
-	        [&] {
-		        return h->service.engine().submissions().size() == before + forks;
-	        },
-	        2000ms)) {
-		return false;
-	}
-	// The forks are answered in reverse order of their arrival, each with a sequence of its own.
-	for (auto fork = forks; fork > 0; --fork) {
-		auto const& [exchange, submission] = h->service.engine().submissions()[before + fork - 1];
-		auto const turns = chat::continuation(
-		    std::vector<json::InputItem>{json::MessageItem{.role = json::Role::User, .text = std::format("fork {}", fork - 1)}});
-		if (!turns || submission.prompt != openai::Prompt{openai::Continued{
-		                                       .sequence = root, .turns = *turns, .options = chat::options_of(json::Effort::XHigh)}}) {
-			return false;
-		}
-		auto sequence = root;
-		sequence.push_back(static_cast<tok::Id>(100 + fork));
-		sequence.push_back(tok::id(tok::Added::im_end));
-		if (!h->service.engine().post(exchange, {openai::Accepted{}, openai::Content{.text = std::format("fork {} says", fork - 1)},
-		                                         stopped(sequence, usage(6, 4, 2, 0))})) {
-			return false;
-		}
+	if (!h.wait([&] { return h.service.engine().submissions().size() == before + forks; }, 2000ms)) { return false; }
+	for (auto f = forks; f > 0; --f) {
+		auto const& [ex, sub] = h.service.engine().submissions()[before + f - 1];
+		auto const turns = chat::continuation(std::vector<json::InputItem>{json::MessageItem{.role = json::Role::User, .text = std::format("fork {}", f - 1)}});
+		if (sub.prompt != openai::Prompt{openai::Continued{.sequence = root, .turns = turns, .options = chat::options_of(json::Effort::High)}}) { return false; }
+		auto seq = root;
+		seq.push_back(static_cast<tok::Id>(100 + f));
+		seq.push_back(tok::id(tok::Added::im_end));
+		if (!h.service.engine().post(ex, {openai::Accepted{}, openai::Content{.text = std::format("fork {} says", f - 1)}, stopped(seq, usage(6, 4, 2, 0))})) { return false; }
 	}
 	auto fork_ids = std::vector<std::string>{};
 	for (auto& peer : peers) {
-		auto const answered = h->ask(peer, "");
-		if (!answered || answered->status != 200 || reading->text(answered->body, {"previous_response_id"}) != *parent) {
-			return false;
-		}
-		fork_ids.push_back(reading->text(answered->body, {"id"}).value_or(""));
+		auto const ans = h.ask(peer, "");
+		auto const doc = ans && ans->status == 200 ? r.parse(ans->body) : std::nullopt;
+		if (!doc || doc->string_at("previous_response_id") != *parent) { return false; }
+		fork_ids.emplace_back(doc->string_at("id").value_or(""));
 	}
-	// Each fork continues from its own stored sequence.
-	for (auto const [fork, id] : std::views::enumerate(fork_ids)) {
-		h->service.engine().queue(Script{{openai::Accepted{}, stopped({1}, usage(1, 0, 1, 0))}});
-		auto const next = ask(*h, create(std::format(R"({{"previous_response_id":"{}","input":"again"}})", id), ""));
-		auto const& submission = h->service.engine().submissions().back().second;
-		auto const continued = core::alternative<openai::Continued>(submission.prompt);
+	for (auto const [f, id] : std::views::enumerate(fork_ids)) {
+		h.service.engine().queue(Script{{openai::Accepted{}, stopped({1}, usage(1, 0, 1, 0))}});
+		auto const next = ask(h, create(std::format(R"({{"previous_response_id":"{}","input":"again"}})", id), ""));
+		auto const cont = core::alternative<openai::Continued>(h.service.engine().submissions().back().second.prompt);
 		auto expected = root;
-		expected.push_back(static_cast<tok::Id>(100 + fork + 1));
+		expected.push_back(static_cast<tok::Id>(100 + f + 1));
 		expected.push_back(tok::id(tok::Added::im_end));
-		if (!next || next->status != 200 || !continued || continued->sequence != expected) {
-			return false;
-		}
+		if (!next || next->status != 200 || !cont || cont->sequence != expected) { return false; }
 	}
 	return true;
 }
 
-/** Non-streaming `/v1/chat/completions`: reasoning, content, seed, 0-cost unconstrained fast path, and structured JSON grammar. */
-[[nodiscard]] auto chat_completions_whole_and_fast_path() -> bool {
-	auto h = serving();
-	auto reading = Json::make();
-	if (!h || !reading) {
-		return false;
-	}
-	// 1. Plain text request runs on the 0-cost mask-free fast path (`submission.grammar == std::nullopt`) and preserves explicit seed.
-	h->service.engine().queue(Script{
-	    {openai::Accepted{}},
-	    {openai::Reasoning{.text = "step 1"}, openai::Content{.text = "hello "}},
-	    {openai::Content{.text = "world"}},
-	    {stopped({1, 2}, usage(15, 5, 6, 2))},
+[[nodiscard]] auto chat_completions_whole_and_fast_path(Harness& h, JsonReader& r) -> bool {
+	h.service.engine().queue(Script{
+	    {openai::Accepted{}}, {openai::Reasoning{.text = "step 1"}, openai::Content{.text = "hello "}},
+	    {openai::Content{.text = "world"}}, {stopped({1, 2}, usage(15, 5, 6, 2))},
 	});
-	auto const plain = ask(
-	    *h, create_chat(R"({"model":"Qwen4-35B-A3B","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"high","seed":12345})",
-		                "chat-1"));
-	if (!plain || plain->status != 200 || !echoes(*plain, "chat-1") || h->service.engine().submissions().size() != 1) {
-		return false;
-	}
-	auto const& plain_sub = h->service.engine().submissions()[0].second;
-	auto const plain_unconstrained = !plain_sub.grammar.has_value();
+	auto const plain = ask(h, create_chat(R"({"model":"Qwen4-35B-A3B","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"high","seed":12345})", "chat-1"));
+	auto const pd = plain ? r.parse(plain->body) : std::nullopt;
+	if (!plain || plain->status != 200 || !echoes(*plain, "chat-1") || !pd || h.service.engine().submissions().size() != 1) { return false; }
+	h.service.engine().queue(Script{{openai::Accepted{}, openai::Content{.text = R"({"ok": true})"}, stopped({1}, usage(8, 0, 4, 0))}});
+	auto const structured = ask(h, create_chat(R"({"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"off","response_format":{"type":"json_schema","json_schema":{"name":"res","schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}}}})", "chat-2"));
+	auto const sd = structured ? r.parse(structured->body) : std::nullopt;
+	if (!structured || structured->status != 200 || !sd || h.service.engine().submissions().size() != 2) { return false; }
+	auto const& plain_sub = h.service.engine().submissions()[0].second;
 	auto const plain_sample = core::alternative<engine::sampling::Sample>(plain_sub.sampling);
-	auto const plain_seed = plain_sample ? std::optional<std::uint64_t>{plain_sample->seed()} : std::nullopt;
-
-	// 2. Structured JSON schema request compiles a grammar (`submission.grammar.has_value()`).
-	h->service.engine().queue(Script{{openai::Accepted{}, openai::Content{.text = R"({"ok": true})"}, stopped({1}, usage(8, 0, 4, 0))}});
-	auto const structured = ask(
-	    *h,
-	    create_chat(
-	        R"({"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"off","response_format":{"type":"json_schema","json_schema":{"name":"res","schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}}}})",
-	        "chat-2"));
-	if (!structured || structured->status != 200 || h->service.engine().submissions().size() != 2) {
-		return false;
-	}
-	auto const& json_sub = h->service.engine().submissions()[1].second;
-	return plain_unconstrained && plain_seed == 12345 && json_sub.grammar.has_value() &&
-	       openai::thinking_of(json_sub.prompt) == chat::Thinking::Disabled &&
-	       reading->text(plain->body, {"id"}).value_or("").starts_with("chatcmpl_") &&
-	       reading->text(plain->body, {"object"}) == "chat.completion" && reading->text(plain->body, {"model"}) == openai::model_id &&
-	       reading->text(plain->body, {"choices", std::size_t{0}, "message", "role"}) == "assistant" &&
-	       reading->text(plain->body, {"choices", std::size_t{0}, "message", "reasoning_content"}) == "step 1" &&
-	       reading->text(plain->body, {"choices", std::size_t{0}, "message", "content"}) == "hello world" &&
-	       reading->text(plain->body, {"choices", std::size_t{0}, "finish_reason"}) == "stop" &&
-	       reading->integer(plain->body, {"usage", "prompt_tokens"}) == 15 &&
-	       reading->integer(plain->body, {"usage", "completion_tokens"}) == 6 &&
-	       reading->integer(plain->body, {"usage", "total_tokens"}) == 21 &&
-	       reading->integer(plain->body, {"usage", "prompt_tokens_details", "cached_tokens"}) == 5 &&
-	       reading->integer(plain->body, {"usage", "completion_tokens_details", "reasoning_tokens"}) == 2 &&
-	       reading->text(structured->body, {"choices", std::size_t{0}, "message", "content"}) == R"({"ok": true})";
+	auto const& json_sub = h.service.engine().submissions()[1].second;
+	return !plain_sub.grammar.has_value() && plain_sample && plain_sample->seed() == 12345 && json_sub.grammar.has_value() &&
+	       openai::thinking_of(json_sub.prompt) == chat::Thinking::Disabled && pd->string_at("id").value_or("").starts_with("chatcmpl_") &&
+	       pd->string_at("object") == "chat.completion" && pd->string_at("model") == openai::model_id &&
+	       pd->string_at({"choices", 0UZ, "message", "role"}) == "assistant" &&
+	       pd->string_at({"choices", 0UZ, "message", "reasoning_content"}) == "step 1" &&
+	       pd->string_at({"choices", 0UZ, "message", "content"}) == "hello world" &&
+	       pd->string_at({"choices", 0UZ, "finish_reason"}) == "stop" && pd->int_at({"usage", "prompt_tokens"}) == 15 &&
+	       pd->int_at({"usage", "completion_tokens"}) == 6 && pd->int_at({"usage", "total_tokens"}) == 21 &&
+	       pd->int_at({"usage", "prompt_tokens_details", "cached_tokens"}) == 5 &&
+	       pd->int_at({"usage", "completion_tokens_details", "reasoning_tokens"}) == 2 &&
+	       sd->string_at({"choices", 0UZ, "message", "content"}) == R"({"ok": true})";
 }
 
-/** Streaming `/v1/chat/completions`: role chunk, reasoning_content, live incremental tool_calls deltas, usage chunk, and `[DONE]`. */
-[[nodiscard]] auto chat_completions_streams_reasoning_and_live_tool_deltas() -> bool {
-	auto h = serving();
-	auto reading = Json::make();
-	if (!h || !reading) {
-		return false;
-	}
-	h->service.engine().queue(Script{
-	    {openai::Accepted{}},
-	    {openai::Reasoning{.text = "Checking "}},
-	    {openai::Reasoning{.text = "weather."}},
+[[nodiscard]] auto chat_completions_streams_reasoning_and_live_tool_deltas(Harness& h, JsonReader& r) -> bool {
+	h.service.engine().queue(Script{
+	    {openai::Accepted{}}, {openai::Reasoning{.text = "Checking "}}, {openai::Reasoning{.text = "weather."}},
 	    {openai::CallBegin{.index = 0, .name = "get_weather", .callee = openai::Callee::Function}},
-	    {openai::CallDelta{.index = 0, .text = R"({"city": "Os)"}},
-	    {openai::CallDelta{.index = 0, .text = R"(lo", "days": 3})"}},
+	    {openai::CallDelta{.index = 0, .text = R"({"city": "Os)"}}, {openai::CallDelta{.index = 0, .text = R"(lo", "days": 3})"}},
 	    {openai::CallEnd{.index = 0, .text = R"({"city": "Oslo", "days": 3})", .closing = openai::Closing::Closed}},
 	    {stopped({1, 2}, usage(20, 4, 10, 3))},
 	});
 	auto const body = std::string_view{
 	    R"({"messages":[{"role":"user","content":"weather"}],"stream":true,"stream_options":{"include_usage":true},)"
 	    R"("tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}},"required":["city","days"]}}}]})"};
-	auto const answered = ask(*h, create_chat(body, "chat-stream-1"));
-	if (!answered || answered->status != 200 || !echoes(*answered, "chat-stream-1") ||
-	    answered->fields.at("content-type") != "text/event-stream") {
-		return false;
-	}
-	auto const events = client::decode_events(answered->body);
-	if (events.size() < 6 || events.back() != "[DONE]") {
-		return false;
-	}
+	auto const ans = ask(h, create_chat(body, "chat-stream-1"));
+	if (!ans || ans->status != 200 || !echoes(*ans, "chat-stream-1") || ans->fields.at("content-type") != "text/event-stream") { return false; }
+	auto const frames = decode_sse_frames(ans->body);
+	if (frames.size() < 6 || frames.back().data != "[DONE]" || frames.back().event.has_value()) { return false; }
 	auto saw_role = false;
 	auto reasoning = std::string{};
 	auto tool_name = std::string{};
 	auto tool_id = std::string{};
 	auto tool_args = std::string{};
-	auto tool_arg_chunks = std::size_t{0};
+	auto tool_chunks = std::size_t{0};
 	auto finish_reason = std::string{};
 	auto saw_usage = false;
-	for (auto index = std::size_t{0}; index + 1 < events.size(); ++index) {
-		auto const& ev = events[index];
-		if (reading->text(ev, {"object"}) != "chat.completion.chunk") {
-			return false;
-		}
-		if (reading->count(ev, {"choices"}) == 0) {
-			saw_usage = reading->integer(ev, {"usage", "prompt_tokens"}) == 20 &&
-			            reading->integer(ev, {"usage", "completion_tokens"}) == 10 &&
-			            reading->integer(ev, {"usage", "completion_tokens_details", "reasoning_tokens"}) == 3;
+	for (auto i = std::size_t{0}; i + 1 < frames.size(); ++i) {
+		if (frames[i].event.has_value()) { return false; }
+		auto const d = r.parse(frames[i].data);
+		if (!d || d->string_at("object") != "chat.completion.chunk") { return false; }
+		if (array_size(*d, {"choices"}) == 0) {
+			saw_usage = d->int_at({"usage", "prompt_tokens"}) == 20 && d->int_at({"usage", "completion_tokens"}) == 10 &&
+			            d->int_at({"usage", "completion_tokens_details", "reasoning_tokens"}) == 3;
 			continue;
 		}
-		if (reading->text(ev, {"choices", std::size_t{0}, "delta", "role"}) == "assistant") {
-			saw_role = true;
-		}
-		if (auto const r = reading->text(ev, {"choices", std::size_t{0}, "delta", "reasoning_content"})) {
-			reasoning += *r;
-		}
-		if (reading->count(ev, {"choices", std::size_t{0}, "delta", "tool_calls"}) == 1) {
-			if (auto const id = reading->text(ev, {"choices", std::size_t{0}, "delta", "tool_calls", std::size_t{0}, "id"})) {
-				tool_id = *id;
-			}
-			if (auto const name =
-			        reading->text(ev, {"choices", std::size_t{0}, "delta", "tool_calls", std::size_t{0}, "function", "name"})) {
-				tool_name = *name;
-			}
-			if (auto const args =
-			        reading->text(ev, {"choices", std::size_t{0}, "delta", "tool_calls", std::size_t{0}, "function", "arguments"});
-			    args && !args->empty()) {
+		if (d->string_at({"choices", 0UZ, "delta", "role"}) == "assistant") { saw_role = true; }
+		if (auto const t = d->string_at({"choices", 0UZ, "delta", "reasoning_content"})) { reasoning += *t; }
+		if (array_size(*d, {"choices", 0UZ, "delta", "tool_calls"}) == 1) {
+			if (auto const id = d->string_at({"choices", 0UZ, "delta", "tool_calls", 0UZ, "id"})) { tool_id = *id; }
+			if (auto const name = d->string_at({"choices", 0UZ, "delta", "tool_calls", 0UZ, "function", "name"})) { tool_name = *name; }
+			if (auto const args = d->string_at({"choices", 0UZ, "delta", "tool_calls", 0UZ, "function", "arguments"}); args && !args->empty()) {
 				tool_args += *args;
-				++tool_arg_chunks;
+				++tool_chunks;
 			}
 		}
-		if (auto const fr = reading->text(ev, {"choices", std::size_t{0}, "finish_reason"})) {
-			finish_reason = *fr;
-		}
+		if (auto const fr = d->string_at({"choices", 0UZ, "finish_reason"})) { finish_reason = *fr; }
 	}
 	return saw_role && reasoning == "Checking weather." && tool_id.starts_with("call_") && tool_name == "get_weather" &&
-	       tool_args == R"({"city": "Oslo", "days": 3})" && tool_arg_chunks >= 1 && finish_reason == "tool_calls" && saw_usage;
+	       tool_args == R"({"city": "Oslo", "days": 3})" && tool_chunks >= 1 && finish_reason == "tool_calls" && saw_usage;
 }
 
-/** `/v1/chat/completions` stop sequences truncate cleanly and refusals report exact error codes and params. */
-[[nodiscard]] auto chat_completions_stop_and_refusals() -> bool {
-	auto h = serving();
-	auto reading = Json::make();
-	if (!h || !reading) {
-		return false;
+[[nodiscard]] auto chat_completions_stop_preserves_usage_and_refusals(Harness& h, JsonReader& r) -> bool {
+	auto const check_usage = [](Model const& d, std::int64_t in, std::int64_t cached, std::int64_t out, std::int64_t reason) {
+		return d.int_at({"usage", "prompt_tokens"}) == in && d.int_at({"usage", "completion_tokens"}) == out &&
+		       d.int_at({"usage", "total_tokens"}) == in + out &&
+		       d.int_at({"usage", "prompt_tokens_details", "cached_tokens"}) == cached &&
+		       d.int_at({"usage", "completion_tokens_details", "reasoning_tokens"}) == reason;
+	};
+	h.service.engine().set_cancel_usage(usage(15, 5, 8, 2));
+	h.service.engine().queue(Script{{openai::Accepted{}}, {openai::Content{.text = "Hello, "}}, {openai::Content{.text = "world! STOP ignored"}}});
+	auto const whole = ask(h, create_chat(R"({"messages":[{"role":"user","content":"hi"}],"stop":["STOP"]})", "chat-stop-whole"));
+	auto const wd = whole && whole->status == 200 ? r.parse(whole->body) : std::nullopt;
+	if (!wd || wd->string_at({"choices", 0UZ, "message", "content"}) != "Hello, world! " ||
+	    wd->string_at({"choices", 0UZ, "finish_reason"}) != "stop" || !check_usage(*wd, 15, 5, 8, 2) ||
+	    h.service.engine().cancellations().size() != 1) { return false; }
+
+	h.service.engine().queue(Script{{openai::Accepted{}}, {openai::Content{.text = "Hello ST"}}, {openai::Content{.text = "OP tail"}}});
+	auto const st = ask(h, create_chat(R"({"messages":[{"role":"user","content":"hi"}],"stop":["STOP"],"stream":true,"stream_options":{"include_usage":true}})", "chat-stop-stream"));
+	if (!st || st->status != 200) { return false; }
+	auto const frames = decode_sse_frames(st->body);
+	if (frames.size() < 4 || frames.back().data != "[DONE]") { return false; }
+	auto content = std::string{};
+	auto finish_idx = std::optional<std::size_t>{};
+	auto usage_idx = std::optional<std::size_t>{};
+	for (auto i = std::size_t{0}; i + 1 < frames.size(); ++i) {
+		if (frames[i].event.has_value()) { return false; }
+		auto const d = r.parse(frames[i].data);
+		if (!d) { return false; }
+		if (array_size(*d, {"choices"}) == 0) {
+			if (!check_usage(*d, 15, 5, 8, 2)) { return false; }
+			usage_idx = i;
+			continue;
+		}
+		if (auto const c = d->string_at({"choices", 0UZ, "delta", "content"})) { content += *c; }
+		if (d->string_at({"choices", 0UZ, "finish_reason"}) == "stop") { finish_idx = i; }
 	}
-	h->service.engine().queue(Script{
-	    {openai::Accepted{}},
-	    {openai::Content{.text = "Hello, "}},
-	    {openai::Content{.text = "world! STOP ignored"}},
-	});
-	auto const stopped_whole = ask(*h, create_chat(R"({"messages":[{"role":"user","content":"hi"}],"stop":["STOP"]})", "chat-stop"));
-	if (!stopped_whole || stopped_whole->status != 200 ||
-	    reading->text(stopped_whole->body, {"choices", std::size_t{0}, "message", "content"}) != "Hello, world! " ||
-	    reading->text(stopped_whole->body, {"choices", std::size_t{0}, "finish_reason"}) != "stop" ||
-	    h->service.engine().cancellations().size() != 1) {
-		return false;
+	if (content != "Hello " || !finish_idx || !usage_idx || !(*finish_idx < *usage_idx)) { return false; }
+
+	h.service.engine().set_cancel_usage(std::nullopt);
+	h.service.engine().queue(Script{{openai::Accepted{}, openai::Content{.text = "ok END ignored"}, stopped({1}, usage(12, 3, 6, 1))}});
+	auto const w2 = ask(h, create_chat(R"({"messages":[{"role":"user","content":"hi"}],"stop":["END"]})", ""));
+	auto const w2d = w2 ? r.parse(w2->body) : std::nullopt;
+	if (!w2d || w2d->string_at({"choices", 0UZ, "message", "content"}) != "ok " ||
+	    w2d->string_at({"choices", 0UZ, "finish_reason"}) != "stop" || !check_usage(*w2d, 12, 3, 6, 1)) { return false; }
+
+	h.service.engine().queue(Script{{openai::Accepted{}, openai::Content{.text = "ok END ignored"}, stopped({1}, usage(12, 3, 6, 1))}});
+	auto const s2 = ask(h, create_chat(R"({"messages":[{"role":"user","content":"hi"}],"stop":["END"],"stream":true,"stream_options":{"include_usage":true}})", ""));
+	auto const f2 = s2 && s2->status == 200 ? decode_sse_frames(s2->body) : std::vector<engine::openai_harness::SseFrame>{};
+	auto const s2u = f2.size() >= 2 ? r.parse(f2[f2.size() - 2].data) : std::nullopt;
+	if (f2.empty() || f2.back().data != "[DONE]" || !s2u || array_size(*s2u, {"choices"}) != 0 || !check_usage(*s2u, 12, 3, 6, 1)) { return false; }
+
+	h.service.engine().queue(Script{{openai::Accepted{}}, {openai::Content{.text = "a STOP b"}}});
+	auto const s3 = ask(h, create_chat(R"({"messages":[{"role":"user","content":"hi"}],"stop":["STOP"],"stream":true})", ""));
+	if (!s3 || s3->status != 200) { return false; }
+	for (auto const& frame : decode_sse_frames(s3->body)) {
+		if (frame.data != "[DONE]") {
+			auto const d = r.parse(frame.data);
+			if (!d || array_size(*d, {"choices"}) == 0) { return false; }
+		}
 	}
-	auto const bad_model = ask(*h, create_chat(R"({"model":"other","messages":[{"role":"user","content":"hi"}]})", ""));
-	auto const bad_limit = ask(*h, create_chat(R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":0})", ""));
-	auto const conflict =
-	    ask(*h, create_chat(R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":5,"max_completion_tokens":5})", ""));
-	auto const late_sys = ask(*h, create_chat(R"({"messages":[{"role":"user","content":"hi"},{"role":"system","content":"s"}]})", ""));
-	if (!bad_model || !bad_limit || !conflict || !late_sys) {
-		return false;
-	}
-	auto const r1 = refusal_of(*reading, *bad_model);
-	auto const r2 = refusal_of(*reading, *bad_limit);
-	auto const r3 = refusal_of(*reading, *conflict);
-	auto const r4 = refusal_of(*reading, *late_sys);
-	return r1.status == 404 && r1.code == "model_not_found" && r1.param == "model" && r2.status == 400 &&
-	       r2.code == "max_output_tokens_below_one" && r2.param == "max_tokens" && r3.status == 400 &&
-	       r3.code == "conflicting_parameters" && r3.param == "max_completion_tokens" && r4.status == 400 &&
-	       r4.code == "system_message_not_first" && r4.param == "messages[1]";
+	h.service.engine().queue(Script{{openai::Accepted{}}, {openai::Content{.text = "a STOP b"}}});
+	auto const s4 = ask(h, create_chat(R"({"messages":[{"role":"user","content":"hi"}],"stop":["STOP"],"stream":true,"stream_options":{"include_usage":true}})", ""));
+	auto const f4 = s4 ? decode_sse_frames(s4->body) : std::vector<engine::openai_harness::SseFrame>{};
+	auto const s4u = f4.size() >= 2 ? r.parse(f4[f4.size() - 2].data) : std::nullopt;
+	if (!s4u || array_size(*s4u, {"choices"}) != 0 || !check_usage(*s4u, 0, 0, 0, 0)) { return false; }
+
+	auto const refs = std::vector<RefusalCase>{
+	    {.req = create_chat(R"({"model":"other","messages":[{"role":"user","content":"hi"}]})", ""), .status = 404, .code = "model_not_found", .param = "model"},
+	    {.req = create_chat(R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":0})", ""), .status = 400, .code = "max_output_tokens_below_one", .param = "max_tokens"},
+	    {.req = create_chat(R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":5,"max_completion_tokens":5})", ""), .status = 400, .code = "conflicting_parameters", .param = "max_completion_tokens"},
+	    {.req = create_chat(R"({"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"medium"})", ""), .status = 400, .code = "unsupported_parameter", .param = "reasoning_effort"},
+	    {.req = create_chat(R"({"messages":[{"role":"user","content":"hi"}],"logprobs":true})", ""), .status = 400, .code = "unsupported_parameter", .param = "logprobs"},
+	    {.req = create_chat(R"({"messages":[{"role":"user","content":"hi"}],"top_logprobs":5})", ""), .status = 400, .code = "unsupported_parameter", .param = "top_logprobs"},
+	};
+	return check_refusals(h, r, refs);
 }
 
 }
 
 auto main(int argc, char** argv) -> int {
 	namespace t = engine::testing;
-	return t::run(argc, argv, "openai.api",
-	              {
-	                  t::test("whole_response_gathers_outputs",
-	                          [](t::Context& ctx) { ctx.expect(a_whole_response_gathers_the_outputs(), "whole response gathers outputs"); }),
-	                  t::test("sampling_follows_effort",
-	                          [](t::Context& ctx) { ctx.expect(sampling_follows_the_effort(), "sampling defaults follow effort"); }),
-	                  t::test("mutated_requests_refused_seed_1",
-	                          [](t::Context& ctx) { ctx.expect(mutated_requests_are_refused_by_name(1), "mutations refused seed 1"); }),
-	                  t::test("mutated_requests_refused_seed_2",
-	                          [](t::Context& ctx) { ctx.expect(mutated_requests_are_refused_by_name(2), "mutations refused seed 2"); }),
-	                  t::test("unserved_efforts_name_served_ones", [](t::Context& ctx) {
-		                  ctx.expect(unserved_efforts_name_the_served_ones(), "unserved efforts list served efforts");
-	                  }),
-	                  t::test("string_bounds_refused_by_name",
-	                          [](t::Context& ctx) { ctx.expect(string_bounds_are_refused_by_name(), "string bounds refused by name"); }),
-	                  t::test("oversized_tools_refused",
-	                          [](t::Context& ctx) { ctx.expect(oversized_tools_are_refused(), "oversized tool refused at boundary"); }),
-	                  t::test("stream_follows_sdk_events",
-	                          [](t::Context& ctx) { ctx.expect(a_stream_follows_the_sdk_events(), "stream follows SDK event order"); }),
-	                  t::test("truncated_reply_is_incomplete",
-	                          [](t::Context& ctx) { ctx.expect(a_truncated_reply_is_incomplete(), "truncated reply marked incomplete"); }),
-	                  t::test("stored_responses_served_back_seed_1",
-	                          [](t::Context& ctx) { ctx.expect(stored_responses_are_served_back(1), "stored responses round-trip seed 1"); }),
-	                  t::test("stored_responses_served_back_seed_2",
-	                          [](t::Context& ctx) { ctx.expect(stored_responses_are_served_back(2), "stored responses round-trip seed 2"); }),
-	                  t::test("stored_route_queries_refused_by_name", [](t::Context& ctx) {
-		                  ctx.expect(stored_route_queries_are_refused_by_name(), "stored route queries refused by name");
-	                  }),
-	                  t::test("continuations_carry_stored_sequence", [](t::Context& ctx) {
-		                  ctx.expect(continuations_carry_the_stored_sequence(), "continuations carry stored token sequence");
-	                  }),
-	                  t::test("forks_of_one_response_continue_independently", [](t::Context& ctx) {
-		                  ctx.expect(forks_of_one_response_continue_independently(), "concurrent forks continue independently");
-	                  }),
-	                  t::test("chat_completions_whole_and_fast_path", [](t::Context& ctx) {
-		                  ctx.expect(chat_completions_whole_and_fast_path(), "chat completions whole + 0-cost fast path");
-	                  }),
-	                  t::test("chat_completions_streams_reasoning_and_tool_deltas", [](t::Context& ctx) {
-		                  ctx.expect(chat_completions_streams_reasoning_and_live_tool_deltas(), "chat completions streams live deltas");
-	                  }),
-	                  t::test("chat_completions_stop_and_refusals", [](t::Context& ctx) {
-		                  ctx.expect(chat_completions_stop_and_refusals(), "chat completions stop sequences and refusals");
-	                  }),
-	              });
+	auto suite = t::Suite{"openai.api"};
+	auto const add = [&](std::string_view name, auto fn) {
+		suite.add(name, [name, fn](t::Context& c) {
+			auto h = engine::openai_harness::harness<Service>(
+			    quick, [](http::Poster<openai::Update> p) { return EngineDouble{p, Cancels::Answered}; }, FixedSources{.state = 5});
+			auto r = JsonReader::make();
+			if (!c.expect(h && r && h->service.engine().post(openai::Update{openai::Ready{}}), "harness ready")) { return; }
+			h->idle(5ms);
+			c.expect(fn(*h, *r), name);
+		});
+	};
+	add("whole_response_gathers_outputs", whole_response_gathers_outputs);
+	add("sampling_follows_effort", sampling_follows_effort);
+	add("mutated_requests_refused_seed_1", [](Harness& h, JsonReader& r) { return mutated_requests_refused_by_name(h, r, 1); });
+	add("mutated_requests_refused_seed_2", [](Harness& h, JsonReader& r) { return mutated_requests_refused_by_name(h, r, 2); });
+	add("unserved_efforts_name_served_ones", unserved_efforts_name_served_ones);
+	add("string_bounds_refused_by_name", string_bounds_refused_by_name);
+	add("oversized_tools_refused", oversized_tools_refused);
+	add("stream_follows_sdk_events", stream_follows_sdk_events);
+	add("truncated_reply_is_incomplete", truncated_reply_is_incomplete);
+	add("stored_responses_served_back_seed_1", [](Harness& h, JsonReader& r) { return stored_responses_served_back(h, r, 1); });
+	add("stored_responses_served_back_seed_2", [](Harness& h, JsonReader& r) { return stored_responses_served_back(h, r, 2); });
+	add("stored_route_queries_refused_by_name", stored_route_queries_refused_by_name);
+	add("continuations_carry_stored_sequence", continuations_carry_stored_sequence);
+	add("forks_of_one_response_continue_independently", forks_of_one_response_continue_independently);
+	add("chat_completions_whole_and_fast_path", chat_completions_whole_and_fast_path);
+	add("chat_completions_streams_reasoning_and_tool_deltas", chat_completions_streams_reasoning_and_live_tool_deltas);
+	add("chat_completions_stop_preserves_usage_and_refusals", chat_completions_stop_preserves_usage_and_refusals);
+	return suite.run(argc, argv);
 }

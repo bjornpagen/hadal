@@ -224,26 +224,26 @@ prims_check_stage_ring(check::StageRingParams params) {
 	unsigned const warp = warp_in_block();
 	unsigned const lane_index = lane();
 	unsigned const first_chunk = block() * check::stage_ring_tiles_per_block * check::stage_ring_tile_chunks;
-	StageRingCheck::Cursor cursor = StageRingCheck::Cursor::start();
 	if (Producer::holds(warp)) {
+		auto cursor = StageRingCheck::Producer::start();
 		WeightStream<32> stream = {.next = source + first_chunk + lane_index, .policy = policy<Eviction::First>()};
 		for (unsigned tile = 0; tile < check::stage_ring_tiles_per_block; ++tile) {
-			ring.await_free(cursor, block_backoff);
+			auto ticket = ring.acquire_write(prims::move(cursor), block_backoff);
 			for (unsigned chunk = lane_index; chunk < check::stage_ring_tile_chunks; chunk += 32) {
-				stream.issue(shared_address(&layout.stage[cursor.stage][chunk]));
+				stream.issue(shared_address(&layout.stage[ticket.stage()][chunk]));
 			}
-			ring.filled_on_copies(cursor);
-			cursor = cursor.next();
+			cursor = ring.commit_filled(prims::move(ticket));
 		}
 		wait_all_copies();
 		return;
 	}
 	unsigned long long const start = cycles();
 	unsigned const consumer = Consumers::rank(warp) * 32 + lane_index;
+	auto cursor = StageRingCheck::Consumer::start();
 	for (unsigned tile = 0; tile < check::stage_ring_tiles_per_block; ++tile) {
-		ring.await_filled(cursor, block_backoff);
+		auto ticket = ring.acquire_read(prims::move(cursor), block_backoff);
 		for (unsigned chunk = consumer; chunk < check::stage_ring_tile_chunks; chunk += Consumers::threads) {
-			Chunk const got = load_shared(shared_address(&layout.stage[cursor.stage][chunk]));
+			Chunk const got = load_shared(shared_address(&layout.stage[ticket.stage()][chunk]));
 			unsigned const base = (first_chunk + tile * check::stage_ring_tile_chunks + chunk) * 4;
 			for (unsigned word = 0; word < 4; ++word) {
 				unsigned const expected = check::ring_word(base + word);
@@ -251,11 +251,7 @@ prims_check_stage_ring(check::StageRingParams params) {
 				              {.input = base + word, .detail = tile, .got = got.word[word], .expected = expected});
 			}
 		}
-		sync_warp();
-		if (lane_index == 0) {
-			ring.drained(cursor);
-		}
-		cursor = cursor.next();
+		cursor = ring.release_drained_warp(prims::move(ticket), lane_index);
 	}
 	if (consumer == 0) {
 		elapsed[block()] = cycles() - start;
@@ -418,10 +414,10 @@ prims_check_order(check::OrderParams params) {
 
 		PeerOutbox const outbox = {.slots = scratch->inbox, .flag = {.flag = &scratch->system_flags[me]}};
 		outbox.push(me, mine);
-		outbox.publish(1);
+		[[maybe_unused]] PeerDrained const sent = outbox.publish(1);
 		PeerInbox const inbox = {.slots = scratch->inbox, .flag = {.flag = &scratch->system_flags[previous]}};
-		inbox.await(1, remote_backoff);
-		Chunk const pushed = inbox.read(previous, once);
+		PeerArrived const arrived = inbox.await(1, remote_backoff);
+		Chunk const pushed = inbox.read(previous, once, arrived);
 		check::record(report, pushed.word[2] == previous * 5U,
 		              {.input = me, .detail = 4, .got = pushed.word[2], .expected = previous * 5U});
 

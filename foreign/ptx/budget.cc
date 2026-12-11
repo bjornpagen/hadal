@@ -18,7 +18,7 @@ namespace engine::ptx {
  * omitted. Records precede the first entry; a missing or malformed record does not compile.
  */
 export [[nodiscard]] consteval auto recorded_budget(Image image, std::string_view entry) -> device::prims::Budget {
-	auto const text = std::string_view{image.text.data(), image.text.size() - 1};
+	auto const text = image.body();
 	auto const head = text.substr(0, text.find(".entry"));
 	auto const prefix = std::string_view{"engine_budget_"};
 	auto const suffix = std::string_view{"[16] = {"};

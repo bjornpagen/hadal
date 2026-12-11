@@ -98,8 +98,8 @@ function(engine_device_ptx name)
 			OUTPUT "${stamp}"
 			COMMAND ${CMAKE_CXX_CLANG_TIDY} --quiet "${source}" -- ${ENGINE_DEVICE_FLAGS}
 			COMMAND "${CMAKE_COMMAND}" -E touch "${stamp}"
-			DEPENDS "${source}"
-			IMPLICIT_DEPENDS CXX "${source}"
+			# Ninja ignores IMPLICIT_DEPENDS; depending on ${ptx} transitively tracks device headers via ${ptx}.d.
+			DEPENDS "${ptx}"
 			COMMENT "clang-tidy device ${name}"
 			COMMAND_EXPAND_LISTS
 			VERBATIM
@@ -128,6 +128,26 @@ function(engine_embed_ptx target)
 	# PIN(clang-embed-extension): clang still calls #embed a C23 extension in C++26; see PINS.md
 	set_property(SOURCE "${arg_SOURCE}" APPEND PROPERTY COMPILE_OPTIONS -Wno-c23-extensions)
 	target_compile_options(${target} PRIVATE "--embed-dir=${ENGINE_PTX_DIR}")
+endfunction()
+
+# engine_embed_data(<target> SOURCE <unit.cc> DIR <dir> FILES <file>...)
+#
+# Lets the foreign module unit <unit.cc> of <target> `#embed` static data files from <dir>, rebuilding the unit
+# whenever any listed file changes.
+function(engine_embed_data target)
+	cmake_parse_arguments(PARSE_ARGV 1 arg "" "SOURCE;DIR" "FILES")
+	if(NOT arg_SOURCE OR NOT arg_DIR OR NOT arg_FILES OR arg_UNPARSED_ARGUMENTS)
+		message(FATAL_ERROR "engine_embed_data(<target> SOURCE <unit.cc> DIR <dir> FILES <file>...)")
+	endif()
+	set(deps "")
+	foreach(file IN LISTS arg_FILES)
+		cmake_path(ABSOLUTE_PATH file BASE_DIRECTORY "${arg_DIR}" OUTPUT_VARIABLE dep)
+		list(APPEND deps "${dep}")
+	endforeach()
+	set_property(SOURCE "${arg_SOURCE}" APPEND PROPERTY OBJECT_DEPENDS ${deps})
+	# PIN(clang-embed-extension): clang still calls #embed a C23 extension in C++26; see PINS.md
+	set_property(SOURCE "${arg_SOURCE}" APPEND PROPERTY COMPILE_OPTIONS -Wno-c23-extensions)
+	target_compile_options(${target} PRIVATE "--embed-dir=${arg_DIR}")
 endfunction()
 
 include(GoogleTest)
@@ -207,4 +227,17 @@ function(engine_compile_fail name)
 		RESOURCE_LOCK compile_fail_build
 		TIMEOUT 300
 	)
+endfunction()
+
+# engine_loc_gate(BUDGETS <zone:cap>...)
+#
+# Enforces per-zone and total physical LOC caps via cmake/loc_gate.cmake as ctest case `loc_gate`.
+function(engine_loc_gate)
+	cmake_parse_arguments(PARSE_ARGV 0 arg "" "" "BUDGETS")
+	if(NOT arg_BUDGETS OR arg_UNPARSED_ARGUMENTS)
+		message(FATAL_ERROR "engine_loc_gate(BUDGETS <zone:cap>...)")
+	endif()
+	add_test(NAME loc_gate COMMAND "${CMAKE_COMMAND}"
+		"-DSOURCE_DIR=${PROJECT_SOURCE_DIR}" "-DBUDGETS=${arg_BUDGETS}" -P "${PROJECT_SOURCE_DIR}/cmake/loc_gate.cmake")
+	set_tests_properties(loc_gate PROPERTIES TIMEOUT 30)
 endfunction()

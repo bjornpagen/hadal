@@ -128,6 +128,19 @@ enum class LayerKind : unsigned char {
 	return is_qsa_layer(layer) ? LayerKind::Qsa : LayerKind::Gdn;
 }
 
+/** Dense 0..29 GDN sub-layer index for a GDN trunk layer (`layer % 4 != 3`). */
+[[nodiscard]] constexpr auto gdn_layer_index(Count layer) -> Count {
+	return layer - (layer / 4);
+}
+
+/** Dense 0..9 QSA sub-layer index for a QSA trunk layer (`layer % 4 == 3`). */
+[[nodiscard]] constexpr auto qsa_layer_index(Count layer) -> Count {
+	return layer / 4;
+}
+
+static_assert(gdn_layer_index(0) == 0 && gdn_layer_index(2) == 2 && gdn_layer_index(4) == 3 && gdn_layer_index(38) == 29);
+static_assert(qsa_layer_index(3) == 0 && qsa_layer_index(7) == 1 && qsa_layer_index(39) == 9);
+
 [[nodiscard]] consteval auto count_qsa_layers() -> Count {
 	auto total = Count{0};
 	for (int layer = 0; layer < static_cast<int>(layers); ++layer) {
@@ -186,6 +199,30 @@ inline constexpr Count ple_seed = 1234;
 inline constexpr Count ple_prime_1 = 10'007;
 inline constexpr Count ple_base_prime = 10'000'000;
 inline constexpr Count ple_divisor = 512;
+inline constexpr Count ple_shard_count = 128;
+inline constexpr unsigned long long ple_splitmix_gamma = 0x9E3779B97F4A7C15ULL;
+inline constexpr unsigned long long ple_splitmix_m1 = 0xBF58476D1CE4E5B9ULL;
+inline constexpr unsigned long long ple_splitmix_m2 = 0x94D049BB133111EBULL;
+
+[[nodiscard]] constexpr auto ple_splitmix64(unsigned long long state) -> unsigned long long {
+	unsigned long long mixed = state;
+	mixed = (mixed ^ (mixed >> 30U)) * ple_splitmix_m1;
+	mixed = (mixed ^ (mixed >> 27U)) * ple_splitmix_m2;
+	return mixed ^ (mixed >> 31U);
+}
+
+[[nodiscard]] consteval auto compute_ple_layer_multipliers() -> Array<long long, ple_ngram_size> {
+	constexpr unsigned long long half_bound = (((1ULL << 63U) - 1ULL) / static_cast<unsigned long long>(vocab)) / 2ULL;
+	Array<long long, ple_ngram_size> mults{};
+	for (Count pos = 0; pos < ple_ngram_size; ++pos) {
+		// Qwen4 PLE draws SplitMix64 starting at step 2 (`pos + 2`) for its 3-token causal n-gram multipliers.
+		unsigned long long const mixed =
+		    ple_splitmix64(static_cast<unsigned long long>(ple_seed) + (ple_splitmix_gamma * static_cast<unsigned long long>(pos + 2)));
+		unsigned long long const odd = (2ULL * (mixed % half_bound)) + 1ULL;
+		mults[pos] = static_cast<long long>(odd);
+	}
+	return mults;
+}
 
 [[nodiscard]] consteval auto is_prime(Count candidate) -> bool {
 	if (candidate < 2) {
@@ -231,8 +268,10 @@ inline constexpr Count ple_divisor = 512;
 
 inline constexpr Array<Count, ple_num_heads> ple_primes = compute_ple_primes();
 inline constexpr Array<Count, ple_num_heads> ple_head_offsets = compute_ple_head_offsets(ple_primes);
+inline constexpr Array<long long, ple_ngram_size> ple_layer_multipliers = compute_ple_layer_multipliers();
 inline constexpr Count ple_unpadded_rows = ple_head_offsets[ple_num_heads - 1] + ple_primes[ple_num_heads - 1];
 inline constexpr Count ple_total_rows = divide_up(ple_unpadded_rows, ple_divisor) * ple_divisor;
+inline constexpr Count ple_shard_rows = ple_total_rows / ple_shard_count;
 
 inline constexpr Count ple_host_bytes_bf16 = ple_total_rows * ple_head_dim * 2;
 inline constexpr Count ple_host_bytes_fp8 = ple_total_rows * ple_head_dim;
@@ -243,6 +282,10 @@ static_assert(ple_conv_state_len == 9);
 static_assert(ple_primes[0] == 10'000'019 && ple_primes[ple_num_heads - 1] == 10'000'339);
 static_assert(ple_head_offsets[0] == 0 && ple_unpadded_rows == 160'003'086);
 static_assert(ple_total_rows == 160'003'584 && ple_total_rows % ple_divisor == 0);
+static_assert(ple_shard_rows == 1'250'028 && ple_shard_rows * ple_shard_count == ple_total_rows);
+static_assert(ple_layer_multipliers[0] == 23'703'573'157'769LL && ple_layer_multipliers[1] == 20'109'073'645'365LL &&
+                  ple_layer_multipliers[2] == 8'052'911'324'071LL,
+              "PLE layer_multipliers match Qwen4-35B-A3B safetensors metadata");
 static_assert(is_gdn_layer(static_cast<int>(ple_layer_idx)), "PLE runs on Layer 2 (index 1), a GDN layer");
 
 /** Gated DeltaNet (30 layers, TP2 head-split). */
@@ -327,6 +370,8 @@ inline constexpr Count df2_inter = 6144;
 inline constexpr Count df2_window = 2048;
 inline constexpr Count df2_conv_k = 2;
 inline constexpr Count df2_conv_group = 16;
+inline constexpr Count df2_conv_groups = hidden / df2_conv_group;
+inline constexpr Count df2_conv_proj_rows = 2 * df2_conv_k * df2_conv_groups;
 inline constexpr Count df2_sel_rank = 256;
 inline constexpr Count df2_sel_topk = 16;
 
@@ -347,6 +392,19 @@ inline constexpr Count df2_inter_per_card = df2_inter / cards;
 }
 
 static_assert(df2_taps_are_valid(), "every DFlash2 tap layer is an ascending QSA layer");
+
+/** Returns DFlash2 tap slot `0..4` if trunk `layer` feeds a tap, or `-1` otherwise. */
+[[nodiscard]] constexpr auto df2_tap_slot(Count layer) -> int {
+	for (Count slot = 0; slot < df2_layers; ++slot) {
+		if (df2_tap_layers[slot] == layer) {
+			return static_cast<int>(slot);
+		}
+	}
+	return -1;
+}
+
+static_assert(df2_tap_slot(19) == 0 && df2_tap_slot(23) == 1 && df2_tap_slot(27) == 2 && df2_tap_slot(31) == 3 &&
+              df2_tap_slot(35) == 4 && df2_tap_slot(0) == -1 && df2_tap_slot(3) == -1 && df2_tap_slot(39) == -1);
 static_assert(df2_q_heads * df2_head_dim == hidden);
 static_assert(df2_q_heads % cards == 0 && df2_kv_heads % cards == 0 && df2_inter % cards == 0);
 static_assert(df2_mask_token == 248'077 && df2_mask_token < sampled_vocabulary && sampled_vocabulary < vocab);
@@ -485,11 +543,12 @@ static_assert(max_draft_tokens == 63 && mtp_max_draft_depth >= 1 && mtp_max_draf
 	Count const qsa_proj_rows = qsa_total * ((2 * qsa_q_heads_per_card + 2 * qsa_kv_heads_per_card) * qsa_head_dim + hidden);
 	Count const shared_elems = moe_layers * 3 * shared_inter_per_card * hidden;
 	Count const shared_rows = moe_layers * (2 * shared_inter_per_card + hidden);
-	Count const hc_mixers = 2 * layers + 1;
-	Count const hc_elems = hc_mixers * (2 * hc_lowrank * hc_hidden) + (2 * layers) * (hc_count * hc_hidden);
-	Count const hc_rows = hc_mixers * (hc_lowrank + hc_hidden) + (2 * layers) * hc_count;
-	Count const mtp_fc_elems = extra_mtp * hidden * hidden;
-	Count const mtp_fc_rows = extra_mtp * hidden;
+	Count const hc_mixers = 2 * layers + 1 + extra_mtp * 3;
+	Count const hc_injects = 2 * layers + extra_mtp * 2;
+	Count const hc_elems = hc_mixers * (2 * hc_lowrank * hc_hidden) + hc_injects * (hc_count * hc_hidden);
+	Count const hc_rows = hc_mixers * (hc_lowrank + hc_hidden) + hc_injects * hc_count;
+	Count const mtp_fc_elems = extra_mtp * 2 * hidden * hidden;
+	Count const mtp_fc_rows = extra_mtp * 2 * hidden;
 
 	Count const dense_elems = gdn_proj_elems + qsa_proj_elems + shared_elems + hc_elems + mtp_fc_elems;
 	Count const dense_rows = gdn_proj_rows + qsa_proj_rows + shared_rows + hc_rows + mtp_fc_rows;
@@ -498,12 +557,12 @@ static_assert(max_draft_tokens == 63 && mtp_max_draft_depth >= 1 && mtp_max_draf
 	// Sensitive weights kept in lossless BF16/FP32 across every tier.
 	Count const router_bytes = moe_layers * num_experts * hidden * 2;
 	Count const indexer_bytes =
-	    qsa_total * ((idx_q_heads + idx_kv_heads) * idx_head_dim * hidden + (idx_q_heads + idx_kv_heads) * idx_head_dim) * 2;
+	    qsa_total * ((idx_q_heads + idx_kv_heads) * idx_head_dim * hidden + 2 * idx_head_dim) * 2;
 	Count const ple_proj_bytes = (hc_hidden * hidden + hidden * hidden + hc_hidden * ple_conv_k + 3 * hc_hidden) * 2;
 	Count const gdn_sens_bytes =
 	    gdn_layers *
 	    ((2 * gdn_v_heads_per_card * hidden + gdn_conv_channels_per_card * gdn_conv_k + gdn_head_dim) * 2 + 2 * gdn_v_heads_per_card * 4);
-	Count const norm_bytes = (hc_mixers * hc_hidden + qsa_total * 2 * qsa_head_dim + moe_layers * hidden + extra_mtp * 3 * hidden) * 2;
+	Count const norm_bytes = (hc_mixers * hc_hidden + qsa_total * 2 * qsa_head_dim + moe_layers * hidden + extra_mtp * (hidden + hc_hidden)) * 2;
 
 	return allocated(quant_bytes + router_bytes + indexer_bytes + ple_proj_bytes + gdn_sens_bytes + norm_bytes);
 }
@@ -514,16 +573,15 @@ static_assert(max_draft_tokens == 63 && mtp_max_draft_depth >= 1 && mtp_max_draf
 }
 
 [[nodiscard]] consteval auto dflash2_bytes_per_card() -> Count {
-	// BF16 5-layer body (never quantized) + tap projection + FP8 screened draft head + rank-256 selector + 2K KV ring.
-	Count const attn_elems = df2_layers * (2 * df2_q_heads_per_card + 2 * df2_kv_heads_per_card) * df2_head_dim * hidden;
-	Count const mlp_elems = df2_layers * 3 * df2_inter_per_card * hidden;
-	Count const conv_elems = df2_layers * 2 * hidden * 256;
+	// Replicated BF16 5-layer body + dynamic grouped conv + tap projection + TP2-split rank-256 successor codebook;
+	// shares target lm_head and reads single-row anchor predecessor_codebook from host-pinned RAM alongside embed_tokens.
+	Count const attn_elems = df2_layers * (2 * df2_q_heads + 2 * df2_kv_heads) * df2_head_dim * hidden;
+	Count const mlp_elems = df2_layers * 3 * df2_inter * hidden;
+	Count const conv_elems = df2_layers * 2 * (2 * df2_conv_k * hidden + df2_conv_proj_rows * hidden);
 	Count const tap_elems = df2_layers * hidden * hidden;
-	Count const body_bytes = (attn_elems + mlp_elems + conv_elems + tap_elems) * 2;
-	Count const head_bytes = vocab_per_card * hidden;
-	Count const selector_bytes = 2 * vocab_per_card * df2_sel_rank + hidden * df2_sel_rank;
-	Count const ring_bytes = df2_layers * df2_window * df2_kv_heads_per_card * 2 * df2_head_dim * 2;
-	return allocated(body_bytes + head_bytes + selector_bytes + ring_bytes);
+	Count const norm_elems = df2_layers * (2 * hidden + 2 * df2_head_dim) + 2 * hidden;
+	Count const selector_elems = df2_sel_rank * hidden + vocab_per_card * df2_sel_rank;
+	return allocated((attn_elems + mlp_elems + conv_elems + tap_elems + norm_elems + selector_elems) * 2);
 }
 
 [[nodiscard]] constexpr auto gdn_state_bytes_per_slot(GdnStateFormat format) -> Count {
@@ -589,7 +647,7 @@ static_assert(indexer_k_bytes_per_token_per_card() == 640, "640 B/tok/card compr
 	constexpr Count lm_head_top_k = 64;
 	constexpr Count qsa_max_compressed_blocks = max_positions / idx_compress_ratio;
 
-	constexpr Array<Count, 52> slices = {{
+	constexpr Array<Count, 51> slices = {{
 	    // HC stream, taps, and PLE staging.
 	    M * hc_hidden * bf16,
 	    M * hc_hidden * bf16,
@@ -641,7 +699,6 @@ static_assert(indexer_k_bytes_per_token_per_card() == 640, "640 B/tok/card compr
 	    // 3-plane screened exact TP2 lm_head scratch and 512 B NVLink top-64 merge buffers.
 	    M * vocab_per_card * f32,
 	    M * vocab_per_card * f32,
-	    M * (vocab_per_card / 32) * u32,
 	    sm86_sms * M * lm_head_top_k * 8,
 	    M * lm_head_top_k * 8,
 	    M * lm_head_top_k * 8,
@@ -701,7 +758,7 @@ static_assert(indexer_k_bytes_per_token_per_card() == 640, "640 B/tok/card compr
 	return allocated(mega > prefill ? mega : prefill);
 }
 
-// @limitKind derived: max(qwen4_mega scratch ~171.19 MiB, qwen4_prefill M_max=8192 scratch ~440.01 MiB) rounded to 2 MiB VMM pages.
+// @limitKind derived: max(qwen4_mega scratch ~170.24 MiB, qwen4_prefill M_max=8192 scratch ~440.01 MiB) rounded to 2 MiB VMM pages.
 inline constexpr Count workspace_bytes = derive_workspace_bytes();
 
 static_assert(mega_workspace_upper_bound_bytes() <= workspace_bytes, "qwen4_mega scratch fits derived workspace_bytes");

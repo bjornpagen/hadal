@@ -5,37 +5,21 @@ import std;
 import engine.prims;
 import engine.ptx;
 import :abi;
+import :error;
 import :memory;
 
 namespace engine::driver {
 
-/** A launch extent in blocks or threads. */
 export struct Dim {
-	std::uint32_t x;
-	std::uint32_t y;
-	std::uint32_t z;
-
-	[[nodiscard]] constexpr auto count() const -> std::uint64_t {
-		return std::uint64_t{x} * y * z;
-	}
+	std::uint32_t x; std::uint32_t y; std::uint32_t z;
+	[[nodiscard]] constexpr auto count() const -> std::uint64_t { return std::uint64_t{x} * y * z; }
 };
 
-/**
- * How a kernel's blocks share the card. A co-resident kernel needs every block resident at once (it waits on other
- * blocks, as the persistent decode loop does): the driver launches it only if the whole grid fits, and refuses the
- * launch otherwise instead of deadlocking.
- */
-export enum class Residency : std::uint8_t {
-	Ordinary,
-	CoResident,
-};
+export [[nodiscard]] consteval auto grid_1d(std::uint32_t blocks) -> Dim { return {.x = blocks, .y = 1U, .z = 1U}; }
 
-/**
- * A kernel as the host launches it: the image holding it, its `extern "C"` entry name, its grid, its resource budget
- * (the same `prims::Budget` the kernel `static_assert`s, whose threads and shared bytes the launch uses), how its
- * blocks share the card, and the one parameter struct it takes by value. Every one is a compile-time fact, never a
- * launch argument.
- */
+export enum class Residency : std::uint8_t { Ordinary, CoResident };
+
+/** Compile-time kernel descriptor: image, `extern "C"` entry name, grid, PTX budget, residency, and by-value `Params`. */
 export template<class K>
 concept Kernel = requires {
 	{ K::image } -> std::convertible_to<ptx::Image>;
@@ -46,15 +30,33 @@ concept Kernel = requires {
 	typename K::Params;
 } && Wire<typename K::Params>;
 
-/** The block a kernel launches with: its budget's threads, in one dimension. */
+/** Declarative C++26 NTTP kernel descriptor reading its exact resource budget from `*ImagePtr` at compile time. */
+export template<ptx::Image const* ImagePtr, Symbol EntryName, Dim Grid, Residency Mode, Wire ParamsType>
+struct KernelSpec {
+	static constexpr ptx::Image image = *ImagePtr;
+	static constexpr auto entry_storage = EntryName.text;
+	static constexpr std::string_view entry{entry_storage.data(), entry_storage.size() - 1};
+	static constexpr Dim grid = Grid;
+	static constexpr device::prims::Budget budget = ptx::recorded_budget(*ImagePtr, entry);
+	static constexpr Residency residency = Mode;
+	using Params = ParamsType;
+};
+
+export [[nodiscard]] consteval auto same_budget(device::prims::Budget left, device::prims::Budget right) -> bool {
+	return left.threads == right.threads && left.registers_per_thread == right.registers_per_thread &&
+	       left.shared_bytes == right.shared_bytes && left.blocks_per_sm == right.blocks_per_sm;
+}
+
+export template<device::prims::Budget Expected, Kernel... Ks>
+[[nodiscard]] consteval auto all_same_budget() -> bool {
+	return (same_budget(Ks::budget, Expected) && ...);
+}
+
 template<Kernel K>
 inline constexpr Dim block_of = {.x = static_cast<std::uint32_t>(K::budget.threads), .y = 1, .z = 1};
-
-/** The dynamic shared memory a kernel launches with: its budget's, all of it. */
 template<Kernel K>
 inline constexpr std::uint32_t shared_of = static_cast<std::uint32_t>(K::budget.shared_bytes);
 
-/** The static laws of one kernel's declaration; a declaration that breaks one does not compile. */
 template<Kernel K>
 consteval auto lawful() -> bool {
 	constexpr auto entry = std::string_view{K::entry};
@@ -62,10 +64,6 @@ consteval auto lawful() -> bool {
 	       ptx::Image{K::image}.header == ptx::abi.header;
 }
 
-/**
- * A co-resident kernel's grid fits the cards at its budget's occupancy, so the driver's refusal of an oversized
- * cooperative grid is a budget error caught while compiling.
- */
 template<Kernel K>
 consteval auto co_resident() -> bool {
 	constexpr auto resident = static_cast<std::uint64_t>(device::prims::sm86.sms) * static_cast<std::uint64_t>(K::budget.blocks_per_sm);
@@ -74,70 +72,43 @@ consteval auto co_resident() -> bool {
 
 export class Context;
 
-/**
- * One loaded ptx image and the kernels the engine launches from it, looked up when it loads. Every kernel of one
- * program comes from the same image, so a kernel and its module share one lifetime by construction.
- */
+struct ModuleState {
+	decltype(Api::module_unload) unload{};
+	CUdevice ordinal = 0;
+	CUmodule module = nullptr;
+};
+
+auto release_module(ModuleState& m) noexcept -> void {
+	if (m.unload.function != nullptr) {
+		std::ignore = m.unload(m.module);
+	}
+}
+
+/** One loaded PTX image and every verified `CUfunction` handle declared for it under one lifetime. */
 export template<Kernel... Ks>
     requires(sizeof...(Ks) > 0)
 class Program {
 public:
-	static_assert((lawful<Ks>() && ...), "a kernel's entry is a NUL-terminated name, its budget fits an sm_86 SM, and "
-	                                     "its image shares the engine's header");
-	static_assert((co_resident<Ks>() && ...), "a co-resident grid fits the cards at its budget's occupancy");
-	/** The image every kernel of the program comes from. */
-	static constexpr ptx::Image image = std::tuple_element_t<0, std::tuple<Ks...>>::image;
+	static_assert((lawful<Ks>() && ...), "a kernel's entry is NUL-terminated, its budget fits sm_86, and its image matches engine ABI");
+	static_assert((co_resident<Ks>() && ...), "a co-resident grid fits the card at its budget's occupancy");
 
+	static constexpr ptx::Image image = Ks...[0]::image;
 	static_assert(((ptx::Image{Ks::image}.text.data() == image.text.data()) && ...), "one program is one image");
 
-	Program(Program const&) = delete;
-	auto operator=(Program const&) -> Program& = delete;
+	[[nodiscard]] auto ordinal() const -> CUdevice { return mod_->ordinal; }
 
-	Program(Program&& other) noexcept
-	    : unload_{std::exchange(other.unload_, {})},
-	      ordinal_{other.ordinal_},
-	      module_{std::exchange(other.module_, nullptr)},
-	      functions_{other.functions_} {}
-
-	auto operator=(Program&& other) noexcept -> Program& {
-		std::swap(unload_, other.unload_);
-		std::swap(ordinal_, other.ordinal_);
-		std::swap(module_, other.module_);
-		std::swap(functions_, other.functions_);
-		return *this;
-	}
-
-	~Program() {
-		// A moved-from program holds nothing; a failed unload at teardown has no remedy.
-		if (unload_.function != nullptr) {
-			std::ignore = unload_(module_);
-		}
-	}
-
-	[[nodiscard]] auto ordinal() const -> CUdevice {
-		return ordinal_;
-	}
-
-	/** Where `K` sits among the program's kernels; naming a kernel the program does not hold does not compile. */
 	template<Kernel K>
 	[[nodiscard]] static consteval auto position() -> std::size_t {
 		constexpr auto matches = std::array{std::same_as<K, Ks>...};
 		static_assert(std::ranges::count(matches, true) == 1, "the kernel is in the program exactly once");
-		return core_position(matches);
+		return static_cast<std::size_t>(std::ranges::find(matches, true) - matches.begin());
 	}
 
 private:
 	friend class Context;
-
-	[[nodiscard]] static consteval auto core_position(std::array<bool, sizeof...(Ks)> matches) -> std::size_t {
-		return static_cast<std::size_t>(std::ranges::find(matches, true) - matches.begin());
-	}
-
-	Program(Api const& api, CUdevice ordinal, CUmodule module) : unload_{api.module_unload}, ordinal_{ordinal}, module_{module} {}
-
-	decltype(Api::module_unload) unload_;
-	CUdevice ordinal_;
-	CUmodule module_;
+	Program(Api const& api, CUdevice ordinal, CUmodule module) noexcept
+	    : mod_{{.unload = api.module_unload, .ordinal = ordinal, .module = module}} {}
+	Owned<ModuleState, release_module> mod_;
 	std::array<CUfunction, sizeof...(Ks)> functions_{};
 };
 

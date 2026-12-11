@@ -11,66 +11,39 @@ namespace json = engine::json;
 namespace model = engine::json_model;
 namespace t = engine::testing;
 
-using json::ParseFault;
-using Reader = json::Reader<json::request_bounds>;
+[[nodiscard]] auto byte(std::uint32_t v) -> char { return std::bit_cast<char>(static_cast<std::uint8_t>(v)); }
+[[nodiscard]] auto unit(std::uint32_t v) -> std::string { return std::format("\\u{:04x}", v); }
 
-[[nodiscard]] auto make_reader() -> std::unique_ptr<Reader> {
-	auto reader = Reader::make();
-	engine::core::invariant(reader.has_value());
-	return std::make_unique<Reader>(std::move(*reader));
-}
-
-[[nodiscard]] auto byte(std::uint32_t value) -> char {
-	return std::bit_cast<char>(static_cast<std::uint8_t>(value));
-}
-
-/**
- * Raw bytes inside a string read back as themselves exactly when the independent decoder calls them well-formed
- * UTF-8 and none is a quote or a control; when they are refused for their encoding alone, the fault is invalid
- * UTF-8. Backslashes are left out of the search: they begin escapes, which the escape cases cover.
- */
-[[nodiscard]] auto agrees(Reader& reader, std::string_view bytes) -> bool {
-	auto const special = std::ranges::any_of(bytes, [](char each) { return each == '"' || std::bit_cast<std::uint8_t>(each) < 0x20; });
+[[nodiscard]] auto agrees(json::Reader<json::request_bounds>& reader, std::string_view bytes) -> bool {
+	auto const special = std::ranges::any_of(bytes, [](char ch) { return ch == '"' || std::bit_cast<std::uint8_t>(ch) < 0x20U; });
 	auto const well_formed = model::decode_utf8(bytes).has_value();
 	auto const read = model::read_model(reader, "\"" + std::string{bytes} + "\"");
-	if (well_formed && !special) {
-		return read && std::get<std::string>(read->value) == bytes;
-	}
-	if (read) {
-		return false;
-	}
-	return special || model::fault_of(read.error()) == ParseFault::InvalidUtf8;
+	return well_formed && !special ? (read && std::get<std::string>(read->value) == bytes)
+	                               : (!read && (special || model::fault_of(read.error()) == json::ParseFault::InvalidUtf8));
 }
 
-/** Every one- and two-byte string, and every three-byte string with a lead byte of 0xC0 or more. */
 auto short_sequences_exhaustive(t::Context& ctx) -> void {
-	auto reader = make_reader();
-	for (auto first = std::uint32_t{0}; first < 256; ++first) {
-		if (first == '\\') {
+	auto reader = model::make_reader();
+	for (auto a = std::uint32_t{0}; a < 256; ++a) {
+		if (a == '\\') {
 			continue;
 		}
-		if (!agrees(*reader, std::string{byte(first)})) {
-			ctx.fail(std::format("disagreement at {:02X}", first));
+		if (!agrees(*reader, std::string{byte(a)})) {
+			ctx.fail(std::format("disagreement at {:02X}", a));
 			return;
 		}
-		for (auto second = std::uint32_t{0}; second < 256; ++second) {
-			if (second == '\\') {
-				continue;
-			}
-			if (!agrees(*reader, std::string{byte(first), byte(second)})) {
-				ctx.fail(std::format("disagreement at {:02X} {:02X}", first, second));
+		for (auto b = std::uint32_t{0}; b < 256; ++b) {
+			if (b != '\\' && !agrees(*reader, std::string{byte(a), byte(b)})) {
+				ctx.fail(std::format("disagreement at {:02X} {:02X}", a, b));
 				return;
 			}
 		}
 	}
-	for (auto first = std::uint32_t{0xC0}; first < 256; ++first) {
-		for (auto second = std::uint32_t{0}; second < 256; ++second) {
-			for (auto third = std::uint32_t{0}; third < 256; ++third) {
-				if (second == '\\' || third == '\\') {
-					continue;
-				}
-				if (!agrees(*reader, std::string{byte(first), byte(second), byte(third)})) {
-					ctx.fail(std::format("disagreement at {:02X} {:02X} {:02X}", first, second, third));
+	for (auto a = std::uint32_t{0xC0}; a < 256; ++a) {
+		for (auto b = std::uint32_t{0}; b < 256; ++b) {
+			for (auto c = std::uint32_t{0}; c < 256; ++c) {
+				if (b != '\\' && c != '\\' && !agrees(*reader, std::string{byte(a), byte(b), byte(c)})) {
+					ctx.fail(std::format("disagreement at {:02X} {:02X} {:02X}", a, b, c));
 					return;
 				}
 			}
@@ -78,18 +51,16 @@ auto short_sequences_exhaustive(t::Context& ctx) -> void {
 	}
 }
 
-/** Four-byte sequences: every lead and second byte, with continuation bytes drawn around their boundaries. */
 auto long_sequences(t::Context& ctx, std::uint64_t seed) -> void {
 	auto rng = t::generator(seed);
-	auto reader = make_reader();
+	auto reader = model::make_reader();
 	auto constexpr edges = std::array<std::uint32_t, 6>{0x7F, 0x80, 0x8F, 0x90, 0xBF, 0xC0};
-	for (auto first = std::uint32_t{0xE0}; first < 256; ++first) {
-		for (auto second = std::uint32_t{0x70}; second < 0xD0; ++second) {
+	auto const pick = [&] { return model::coin(rng) ? edges[rng() % edges.size()] : static_cast<std::uint32_t>(0x60 + (rng() % 0x80)); };
+	for (auto a = std::uint32_t{0xE0}; a < 256; ++a) {
+		for (auto b = std::uint32_t{0x70}; b < 0xD0; ++b) {
 			for (auto draw = 0; draw < 4; ++draw) {
-				auto const third = (rng() % 2) == 0 ? edges[rng() % edges.size()] : static_cast<std::uint32_t>(0x60 + rng() % 0x80);
-				auto const fourth = (rng() % 2) == 0 ? edges[rng() % edges.size()] : static_cast<std::uint32_t>(0x60 + rng() % 0x80);
-				auto const bytes = std::string{byte(first), byte(second), byte(third), byte(fourth)};
-				if (bytes.find('\\') == std::string::npos && !ctx.expect(agrees(*reader, bytes), "four-byte UTF-8 matches oracle")) {
+				auto const bytes = std::string{byte(a), byte(b), byte(pick()), byte(pick())};
+				if (bytes.find('\\') == std::string::npos && !ctx.expect(agrees(*reader, bytes), "four-byte UTF-8")) {
 					return;
 				}
 			}
@@ -97,43 +68,34 @@ auto long_sequences(t::Context& ctx, std::uint64_t seed) -> void {
 	}
 }
 
-[[nodiscard]] auto unit(std::uint32_t value) -> std::string {
-	return std::format("\\u{:04x}", value);
-}
-
-/** Every scalar value, spelled as a `\u` escape or surrogate pair, reads as its UTF-8 encoding. */
 auto every_escape_reads_as_its_scalar(t::Context& ctx) -> void {
-	auto reader = make_reader();
-	for (auto value = std::uint32_t{0}; value <= 0x10FFFF; ++value) {
-		if (value >= 0xD800 && value <= 0xDFFF) {
+	auto reader = model::make_reader();
+	for (auto v = std::uint32_t{0}; v <= 0x10FFFFU; ++v) {
+		if (v >= 0xD800U && v <= 0xDFFFU) {
 			continue;
 		}
-		auto const spelled =
-		    value < 0x10000 ? unit(value) : unit(0xD800 + ((value - 0x10000) >> 10U)) + unit(0xDC00 + ((value - 0x10000) & 0x3FFU));
+		auto const spelled = v < 0x10000U ? unit(v) : unit(0xD800U + ((v - 0x10000U) >> 10U)) + unit(0xDC00U + ((v - 0x10000U) & 0x3FFU));
 		auto const read = model::read_model(*reader, "\"" + spelled + "\"");
-		if (!read || std::get<std::string>(read->value) != model::utf8(char32_t{value})) {
-			ctx.fail(std::format("escape of U+{:04X} misread", value));
+		if (!read || std::get<std::string>(read->value) != model::utf8(char32_t{v})) {
+			ctx.fail(std::format("escape of U+{:04X} misread", v));
 			return;
 		}
 	}
 }
 
-/** A surrogate escape that is not the high half of a high-low pair is refused as an invalid string, never replaced. */
 auto lone_surrogates_refused(t::Context& ctx, std::uint64_t seed) -> void {
 	auto rng = t::generator(seed);
-	auto reader = make_reader();
+	auto reader = model::make_reader();
 	auto const refused = [&reader](std::string const& spelled) {
 		auto const read = model::read_model(*reader, "\"" + spelled + "\"");
-		return !read && model::fault_of(read.error()) == ParseFault::InvalidString;
+		return !read && model::fault_of(read.error()) == json::ParseFault::InvalidString;
 	};
-	for (auto value = std::uint32_t{0xD800}; value <= 0xDFFF; ++value) {
-		if (!ctx.expect(refused(unit(value)) && refused(unit(value) + "x"), "lone surrogate refused")) {
+	for (auto v = std::uint32_t{0xD800}; v <= 0xDFFF; ++v) {
+		if (!ctx.expect(refused(unit(v)) && refused(unit(v) + "x"), "lone surrogate refused")) {
 			return;
 		}
-		auto const after = static_cast<std::uint32_t>(rng() % 0x10000);
-		// A high half followed by anything but a low half; a low half followed by anything at all.
-		if ((value <= 0xDBFF ? (after < 0xDC00 || after > 0xDFFF) : true) &&
-		    !ctx.expect(refused(unit(value) + unit(after)), "invalid surrogate pair refused")) {
+		auto const after = static_cast<std::uint32_t>(rng() % 0x10000U);
+		if ((v > 0xDBFFU || after < 0xDC00U || after > 0xDFFFU) && !ctx.expect(refused(unit(v) + unit(after)), "invalid surrogate pair")) {
 			return;
 		}
 	}

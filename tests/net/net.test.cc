@@ -282,6 +282,20 @@ auto a_mailbox_delivers_in_order_within_its_bound(t::Context& ctx) -> void {
 	ctx.expect_eq(drained, std::vector{10});
 }
 
+auto rewatching_an_armed_socket_reports_readiness(t::Context& ctx) -> void {
+	auto poller = net::Poller::open();
+	auto pair = poller ? connected_pair(*poller) : std::nullopt;
+	if (!pair) {
+		ctx.fail("connected_pair succeeds");
+		return;
+	}
+	if (!ctx.expect(poller->watch(pair->server, server_token, net::Interest::Read).has_value(), "initial watch succeeds") ||
+	    !ctx.expect(poller->watch(pair->server, server_token, net::Interest::ReadWrite).has_value(), "re-watch succeeds")) {
+		return;
+	}
+	ctx.expect(await_fact(*poller, ready_on(server_token)), "re-watched socket reports readiness");
+}
+
 auto stop_signals_arrive_first_in_the_batch(t::Context& ctx, net::StopSignal signal) -> void {
 	auto poller = net::Poller::open();
 	if (!ctx.expect(poller.has_value() && poller->stop_on_signals().has_value(), "poller listens for stop signals")) {
@@ -312,6 +326,7 @@ auto main(int argc, char** argv) -> int {
 	                  t::test("wait_ends_at_deadline", a_wait_ends_at_its_deadline),
 	                  t::test("wakes_between_waits_coalesce", wakes_between_waits_coalesce),
 	                  t::test("mailbox_delivers_in_order_within_bound", a_mailbox_delivers_in_order_within_its_bound),
+	                  t::test("rewatching_armed_socket_reports_readiness", rewatching_an_armed_socket_reports_readiness),
 	                  t::test("sigterm_arrives_first_in_batch",
 	                          [](t::Context& ctx) { stop_signals_arrive_first_in_the_batch(ctx, net::StopSignal::Terminate); }),
 	                  t::test("sigint_arrives_first_in_batch",

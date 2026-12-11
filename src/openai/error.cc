@@ -10,409 +10,217 @@ import engine.regex;
 
 namespace engine::openai {
 
-/**
- * Every refusal the api answers, one case per condition a client can tell apart. The wire spelling is the error's
- * `code`, stable across releases: clients branch on it, never on the message.
- */
+/** Every refusal the api answers, one case per condition a client can tell apart; its `code` is stable on the wire. */
 export enum class Code : std::uint8_t {
-	/** The body is not one JSON document within the request's bounds. */
-	InvalidJson,
-	/** The parser could not get memory for the body: the server is short, not the request wrong. */
-	OutOfMemory,
-	MissingRequiredParameter,
-	UnknownParameter,
-	/** A parameter or value the sdk defines that the engine does not serve; never approximated. */
-	UnsupportedParameter,
-	DeprecatedParameter,
-	InvalidValue,
-	InvalidType,
-	ConflictingParameters,
-	TooManyItems,
-	StringTooLong,
-	ModelNotFound,
-	InvalidToolName,
-	DuplicateToolName,
-	/** A tool's definition is longer than one JSON text the chat format reads back may be. */
-	ToolTooLarge,
-	UnknownTool,
-	ToolChoiceWithoutTools,
-	MaxOutputTokensBelowOne,
-	MaxOutputTokensAboveContext,
-	TemperatureOutOfRange,
-	TopPOutOfRange,
-	SystemMessageNotFirst,
-	NoUserQuery,
-	ResponseNotFound,
-	PreviousResponseIncomplete,
-	PreviousResponseMismatch,
-	/** A continuation asked of a caller that keeps no stored responses (the cli). */
-	PreviousResponseUnavailable,
-	/** The rendered prompt and the requested output do not fit the context. */
-	ContextLengthExceeded,
-	/** The request's grammar outgrew the engine's bounds while the reply was decoded; the reply ended there. */
-	GrammarOverrun,
-	/** The engine is still loading; the same request succeeds once it serves. */
-	EngineLoading,
-	/** The engine failed and serves nothing more; a restart is the operator's call. */
-	EngineFailed,
-	/** The engine failed while it answered this request. */
-	ServerError,
-	/** The engine holds as many requests as its intake bound allows; the same request succeeds once some end. */
-	EngineBusy,
-	/** A response grew past what one body or one event may carry. */
-	ResponseTooLarge,
-	/** A streaming client read so much slower than the model wrote that the unsent text reached its bound. */
-	StreamBacklog,
+	InvalidJson, OutOfMemory, MissingRequiredParameter, UnknownParameter, UnsupportedParameter, DeprecatedParameter, InvalidValue,
+	InvalidType, ConflictingParameters, TooManyItems, StringTooLong, ModelNotFound, InvalidToolName, DuplicateToolName, ToolTooLarge,
+	UnknownTool, ToolChoiceWithoutTools, MaxOutputTokensBelowOne, MaxOutputTokensAboveContext, TemperatureOutOfRange, TopPOutOfRange,
+	ResponseNotFound, PreviousResponseIncomplete, PreviousResponseMismatch, PreviousResponseUnavailable, ContextLengthExceeded,
+	GrammarOverrun, EngineLoading, EngineFailed, ServerError, EngineBusy, ResponseTooLarge, StreamBacklog,
 };
 
-export [[nodiscard]] constexpr auto spelling(Code code) -> std::string_view {
-	switch (code) {
-	case Code::InvalidJson:
-		return "invalid_json";
-	case Code::OutOfMemory:
-		return "out_of_memory";
-	case Code::MissingRequiredParameter:
-		return "missing_required_parameter";
-	case Code::UnknownParameter:
-		return "unknown_parameter";
-	case Code::UnsupportedParameter:
-		return "unsupported_parameter";
-	case Code::DeprecatedParameter:
-		return "deprecated_parameter";
-	case Code::InvalidValue:
-		return "invalid_value";
-	case Code::InvalidType:
-		return "invalid_type";
-	case Code::ConflictingParameters:
-		return "conflicting_parameters";
-	case Code::TooManyItems:
-		return "too_many_items";
-	case Code::StringTooLong:
-		return "string_too_long";
-	case Code::ModelNotFound:
-		return "model_not_found";
-	case Code::InvalidToolName:
-		return "invalid_tool_name";
-	case Code::DuplicateToolName:
-		return "duplicate_tool_name";
-	case Code::ToolTooLarge:
-		return "tool_too_large";
-	case Code::UnknownTool:
-		return "unknown_tool";
-	case Code::ToolChoiceWithoutTools:
-		return "tool_choice_without_tools";
-	case Code::MaxOutputTokensBelowOne:
-		return "max_output_tokens_below_one";
-	case Code::MaxOutputTokensAboveContext:
-		return "max_output_tokens_above_context";
-	case Code::TemperatureOutOfRange:
-		return "temperature_out_of_range";
-	case Code::TopPOutOfRange:
-		return "top_p_out_of_range";
-	case Code::SystemMessageNotFirst:
-		return "system_message_not_first";
-	case Code::NoUserQuery:
-		return "no_user_query";
-	case Code::ResponseNotFound:
-		return "response_not_found";
-	case Code::PreviousResponseIncomplete:
-		return "previous_response_incomplete";
-	case Code::PreviousResponseMismatch:
-		return "previous_response_mismatch";
-	case Code::PreviousResponseUnavailable:
-		return "previous_response_unavailable";
-	case Code::ContextLengthExceeded:
-		return "context_length_exceeded";
-	case Code::GrammarOverrun:
-		return "grammar_overrun";
-	case Code::EngineLoading:
-		return "engine_loading";
-	case Code::EngineFailed:
-		return "engine_failed";
-	case Code::ServerError:
-		return "server_error";
-	case Code::EngineBusy:
-		return "engine_busy";
-	case Code::ResponseTooLarge:
-		return "response_too_large";
-	case Code::StreamBacklog:
-		return "stream_backlog";
+struct CodeMeta { Code code; std::string_view spelling; http::StatusCode status; core::Retry retry; };
+struct RefusalMeta { grammar::Refusal refusal; std::string_view spelling; std::string_view meaning; };
+struct RegexMeta { regex::Fault fault; std::string_view spelling; };
+
+constexpr auto bad = http::StatusCode::BadRequest;
+constexpr auto nf = http::StatusCode::NotFound;
+constexpr auto unavail = http::StatusCode::ServiceUnavailable;
+constexpr auto ise = http::StatusCode::InternalServerError;
+constexpr auto perm = core::Retry::Permanent;
+constexpr auto tran = core::Retry::Transient;
+
+inline constexpr auto code_table = std::array<CodeMeta, 33>{{
+    {.code = Code::InvalidJson, .spelling = "invalid_json", .status = bad, .retry = perm},
+    {.code = Code::OutOfMemory, .spelling = "out_of_memory", .status = unavail, .retry = tran},
+    {.code = Code::MissingRequiredParameter, .spelling = "missing_required_parameter", .status = bad, .retry = perm},
+    {.code = Code::UnknownParameter, .spelling = "unknown_parameter", .status = bad, .retry = perm},
+    {.code = Code::UnsupportedParameter, .spelling = "unsupported_parameter", .status = bad, .retry = perm},
+    {.code = Code::DeprecatedParameter, .spelling = "deprecated_parameter", .status = bad, .retry = perm},
+    {.code = Code::InvalidValue, .spelling = "invalid_value", .status = bad, .retry = perm},
+    {.code = Code::InvalidType, .spelling = "invalid_type", .status = bad, .retry = perm},
+    {.code = Code::ConflictingParameters, .spelling = "conflicting_parameters", .status = bad, .retry = perm},
+    {.code = Code::TooManyItems, .spelling = "too_many_items", .status = bad, .retry = perm},
+    {.code = Code::StringTooLong, .spelling = "string_too_long", .status = bad, .retry = perm},
+    {.code = Code::ModelNotFound, .spelling = "model_not_found", .status = nf, .retry = perm},
+    {.code = Code::InvalidToolName, .spelling = "invalid_tool_name", .status = bad, .retry = perm},
+    {.code = Code::DuplicateToolName, .spelling = "duplicate_tool_name", .status = bad, .retry = perm},
+    {.code = Code::ToolTooLarge, .spelling = "tool_too_large", .status = bad, .retry = perm},
+    {.code = Code::UnknownTool, .spelling = "unknown_tool", .status = bad, .retry = perm},
+    {.code = Code::ToolChoiceWithoutTools, .spelling = "tool_choice_without_tools", .status = bad, .retry = perm},
+    {.code = Code::MaxOutputTokensBelowOne, .spelling = "max_output_tokens_below_one", .status = bad, .retry = perm},
+    {.code = Code::MaxOutputTokensAboveContext, .spelling = "max_output_tokens_above_context", .status = bad, .retry = perm},
+    {.code = Code::TemperatureOutOfRange, .spelling = "temperature_out_of_range", .status = bad, .retry = perm},
+    {.code = Code::TopPOutOfRange, .spelling = "top_p_out_of_range", .status = bad, .retry = perm},
+    {.code = Code::ResponseNotFound, .spelling = "response_not_found", .status = nf, .retry = perm},
+    {.code = Code::PreviousResponseIncomplete, .spelling = "previous_response_incomplete", .status = bad, .retry = perm},
+    {.code = Code::PreviousResponseMismatch, .spelling = "previous_response_mismatch", .status = bad, .retry = perm},
+    {.code = Code::PreviousResponseUnavailable, .spelling = "previous_response_unavailable", .status = bad, .retry = perm},
+    {.code = Code::ContextLengthExceeded, .spelling = "context_length_exceeded", .status = bad, .retry = perm},
+    {.code = Code::GrammarOverrun, .spelling = "grammar_overrun", .status = bad, .retry = perm},
+    {.code = Code::EngineLoading, .spelling = "engine_loading", .status = unavail, .retry = tran},
+    {.code = Code::EngineFailed, .spelling = "engine_failed", .status = unavail, .retry = perm},
+    {.code = Code::ServerError, .spelling = "server_error", .status = ise, .retry = perm},
+    {.code = Code::EngineBusy, .spelling = "engine_busy", .status = unavail, .retry = tran},
+    {.code = Code::ResponseTooLarge, .spelling = "response_too_large", .status = ise, .retry = perm},
+    {.code = Code::StreamBacklog, .spelling = "stream_backlog", .status = bad, .retry = perm},
+}};
+
+inline constexpr auto refusal_table = std::array<RefusalMeta, 33>{{
+    {.refusal = grammar::Refusal::SchemaShape, .spelling = "schema_shape", .meaning = "a schema is neither an object nor a boolean"},
+    {.refusal = grammar::Refusal::SchemaKeyword, .spelling = "schema_keyword", .meaning = "a schema keyword the engine does not implement"},
+    {.refusal = grammar::Refusal::SchemaValue, .spelling = "schema_value", .meaning = "a schema keyword's value has the wrong shape"},
+    {.refusal = grammar::Refusal::SchemaType, .spelling = "schema_type", .meaning = "a schema type names no JSON type"},
+    {.refusal = grammar::Refusal::SchemaReference, .spelling = "schema_reference", .meaning = "a $ref that is not '#', '#/$defs/<name>' or '#/definitions/<name>', or names no definition"},
+    {.refusal = grammar::Refusal::SchemaFormat, .spelling = "schema_format", .meaning = "a string format the engine does not implement"},
+    {.refusal = grammar::Refusal::SchemaOneOf, .spelling = "schema_one_of", .meaning = "oneOf whose choices the engine cannot prove disjoint"},
+    {.refusal = grammar::Refusal::SchemaMultipleOf, .spelling = "schema_multiple_of", .meaning = "multipleOf, which the engine does not implement"},
+    {.refusal = grammar::Refusal::SchemaBound, .spelling = "schema_bound", .meaning = "a numeric bound the engine cannot hold exactly"},
+    {.refusal = grammar::Refusal::Empty, .spelling = "grammar_empty", .meaning = "the grammar admits no output at all"},
+    {.refusal = grammar::Refusal::SchemaOpenArgument, .spelling = "schema_open_argument", .meaning = "a tool argument may hold an object with additional properties, whose repeated keys the chat format refuses"},
+    {.refusal = grammar::Refusal::SchemaStringUnion, .spelling = "schema_string_union", .meaning = "a tool argument's type list mixes string with a type the chat format would read the text as"},
+    {.refusal = grammar::Refusal::SchemaRecursiveArgument, .spelling = "schema_recursive_argument", .meaning = "a tool argument's schema is recursive"},
+    {.refusal = grammar::Refusal::ToolParameters, .spelling = "tool_parameters", .meaning = "a function tool's parameters is not an object schema"},
+    {.refusal = grammar::Refusal::ToolName, .spelling = "tool_name", .meaning = "a tool or parameter name the chat format cannot write"},
+    {.refusal = grammar::Refusal::ToolDuplicate, .spelling = "tool_duplicate", .meaning = "two tools share a name"},
+    {.refusal = grammar::Refusal::ToolUnknown, .spelling = "tool_unknown", .meaning = "the tool choice names no tool the request defines, or requires a call no tool may make"},
+    {.refusal = grammar::Refusal::LarkSyntax, .spelling = "lark_syntax", .meaning = "lark text that does not parse"},
+    {.refusal = grammar::Refusal::LarkUndefined, .spelling = "lark_undefined", .meaning = "a lark rule or terminal used but never defined, or defined twice"},
+    {.refusal = grammar::Refusal::LarkRecursiveTerminal, .spelling = "lark_recursive_terminal", .meaning = "a lark terminal defined in terms of itself"},
+    {.refusal = grammar::Refusal::LarkNoStart, .spelling = "lark_no_start", .meaning = "a lark grammar without a start rule"},
+    {.refusal = grammar::Refusal::LarkPriority, .spelling = "lark_priority", .meaning = "lark priorities, which the engine does not implement"},
+    {.refusal = grammar::Refusal::LarkTemplate, .spelling = "lark_template", .meaning = "lark templates, which the engine does not implement"},
+    {.refusal = grammar::Refusal::LarkDirective, .spelling = "lark_directive", .meaning = "a lark directive the engine does not implement"},
+    {.refusal = grammar::Refusal::LarkToken, .spelling = "lark_token", .meaning = "a lark special-token or grammar reference"},
+    {.refusal = grammar::Refusal::LarkOption, .spelling = "lark_option", .meaning = "a lark lexeme option the engine does not implement"},
+    {.refusal = grammar::Refusal::LarkOperator, .spelling = "lark_operator", .meaning = "a lark '&' or '~' outside a terminal definition"},
+    {.refusal = grammar::Refusal::Regex, .spelling = "regex", .meaning = "a regular expression refused"},
+    {.refusal = grammar::Refusal::SchemaTooLarge, .spelling = "schema_too_large", .meaning = "a schema too long or too deep, or a string bound past what the engine's automata hold"},
+    {.refusal = grammar::Refusal::SchemaTooMany, .spelling = "schema_too_many", .meaning = "more properties, enum values or definitions than the engine's bounds"},
+    {.refusal = grammar::Refusal::LarkTooLarge, .spelling = "lark_too_large", .meaning = "a lark grammar or regular expression longer than the engine's bounds"},
+    {.refusal = grammar::Refusal::AutomatonTooLarge, .spelling = "automaton_too_large", .meaning = "a pattern whose automaton grows past the engine's bounds"},
+    {.refusal = grammar::Refusal::GrammarTooLarge, .spelling = "grammar_too_large", .meaning = "a grammar with more lexemes, rules or symbols than the engine's bounds"},
+}};
+
+inline constexpr auto regex_table = std::array<RegexMeta, 19>{{
+    {.fault = regex::Fault::UnexpectedEnd, .spelling = "regex_unexpected_end"}, {.fault = regex::Fault::UnbalancedGroup, .spelling = "regex_unbalanced_group"},
+    {.fault = regex::Fault::NothingToRepeat, .spelling = "regex_nothing_to_repeat"}, {.fault = regex::Fault::BadRepetition, .spelling = "regex_bad_repetition"},
+    {.fault = regex::Fault::RepetitionTooLarge, .spelling = "regex_repetition_too_large"}, {.fault = regex::Fault::BadEscape, .spelling = "regex_bad_escape"},
+    {.fault = regex::Fault::BadClass, .spelling = "regex_bad_class"}, {.fault = regex::Fault::BadCharacter, .spelling = "regex_bad_character"},
+    {.fault = regex::Fault::TooDeep, .spelling = "regex_too_deep"}, {.fault = regex::Fault::TooLarge, .spelling = "regex_too_large"},
+    {.fault = regex::Fault::Lookaround, .spelling = "regex_lookaround"}, {.fault = regex::Fault::LazyQuantifier, .spelling = "regex_lazy_quantifier"},
+    {.fault = regex::Fault::Anchor, .spelling = "regex_anchor"}, {.fault = regex::Fault::WordBoundary, .spelling = "regex_word_boundary"},
+    {.fault = regex::Fault::Backreference, .spelling = "regex_backreference"}, {.fault = regex::Fault::UnicodeProperty, .spelling = "regex_unicode_property"},
+    {.fault = regex::Fault::UnicodeCase, .spelling = "regex_unicode_case"}, {.fault = regex::Fault::ClassSyntax, .spelling = "regex_class_syntax"},
+    {.fault = regex::Fault::GroupSyntax, .spelling = "regex_group_syntax"},
+}};
+
+template<class Entry, class Key, std::size_t N>
+[[nodiscard]] consteval auto table_valid(std::array<Entry, N> const& table, Key Entry::* key) -> bool {
+	for (auto i = std::size_t{0}; i < N; ++i) {
+		if (std::to_underlying(table[i].*key) != i) { return false; }
+		for (auto j = i + 1; j < N; ++j) {
+			if (table[i].spelling == table[j].spelling) { return false; }
+		}
 	}
-	std::unreachable();
+	return true;
 }
 
-/** The status a whole refusal is answered with. */
-export [[nodiscard]] constexpr auto status_of(Code code) -> http::StatusCode {
-	switch (code) {
-	case Code::ModelNotFound:
-	case Code::ResponseNotFound:
-		return http::StatusCode::NotFound;
-	case Code::OutOfMemory:
-	case Code::EngineLoading:
-	case Code::EngineFailed:
-	case Code::EngineBusy:
-		return http::StatusCode::ServiceUnavailable;
-	case Code::ServerError:
-	case Code::ResponseTooLarge:
-		return http::StatusCode::InternalServerError;
-	case Code::InvalidJson:
-	case Code::MissingRequiredParameter:
-	case Code::UnknownParameter:
-	case Code::UnsupportedParameter:
-	case Code::DeprecatedParameter:
-	case Code::InvalidValue:
-	case Code::InvalidType:
-	case Code::ConflictingParameters:
-	case Code::TooManyItems:
-	case Code::StringTooLong:
-	case Code::InvalidToolName:
-	case Code::DuplicateToolName:
-	case Code::ToolTooLarge:
-	case Code::UnknownTool:
-	case Code::ToolChoiceWithoutTools:
-	case Code::MaxOutputTokensBelowOne:
-	case Code::MaxOutputTokensAboveContext:
-	case Code::TemperatureOutOfRange:
-	case Code::TopPOutOfRange:
-	case Code::SystemMessageNotFirst:
-	case Code::NoUserQuery:
-	case Code::PreviousResponseIncomplete:
-	case Code::PreviousResponseMismatch:
-	case Code::PreviousResponseUnavailable:
-	case Code::ContextLengthExceeded:
-	case Code::GrammarOverrun:
-	case Code::StreamBacklog:
-		return http::StatusCode::BadRequest;
+// Exhaustive switches without `default` guarantee `-Werror=switch` rejects new enumerators until tabulated.
+[[nodiscard]] constexpr auto check_exhaustive(Code c) -> bool {
+	switch (c) {
+	case Code::InvalidJson: case Code::OutOfMemory: case Code::MissingRequiredParameter: case Code::UnknownParameter:
+	case Code::UnsupportedParameter: case Code::DeprecatedParameter: case Code::InvalidValue: case Code::InvalidType:
+	case Code::ConflictingParameters: case Code::TooManyItems: case Code::StringTooLong: case Code::ModelNotFound:
+	case Code::InvalidToolName: case Code::DuplicateToolName: case Code::ToolTooLarge: case Code::UnknownTool:
+	case Code::ToolChoiceWithoutTools: case Code::MaxOutputTokensBelowOne: case Code::MaxOutputTokensAboveContext:
+	case Code::TemperatureOutOfRange: case Code::TopPOutOfRange: case Code::ResponseNotFound:
+	case Code::PreviousResponseIncomplete: case Code::PreviousResponseMismatch: case Code::PreviousResponseUnavailable:
+	case Code::ContextLengthExceeded: case Code::GrammarOverrun: case Code::EngineLoading: case Code::EngineFailed:
+	case Code::ServerError: case Code::EngineBusy: case Code::ResponseTooLarge: case Code::StreamBacklog:
+		return std::to_underlying(c) < code_table.size();
 	}
-	std::unreachable();
+	return false;
 }
 
-/** Whether the same request, sent again unchanged, could be served: only when the server was short or not yet up. */
-export [[nodiscard]] constexpr auto retry_of(Code code) -> core::Retry {
-	switch (code) {
-	case Code::OutOfMemory:
-	case Code::EngineLoading:
-	case Code::EngineBusy:
-		return core::Retry::Transient;
-	case Code::InvalidJson:
-	case Code::MissingRequiredParameter:
-	case Code::UnknownParameter:
-	case Code::UnsupportedParameter:
-	case Code::DeprecatedParameter:
-	case Code::InvalidValue:
-	case Code::InvalidType:
-	case Code::ConflictingParameters:
-	case Code::TooManyItems:
-	case Code::StringTooLong:
-	case Code::ModelNotFound:
-	case Code::InvalidToolName:
-	case Code::DuplicateToolName:
-	case Code::ToolTooLarge:
-	case Code::UnknownTool:
-	case Code::ToolChoiceWithoutTools:
-	case Code::MaxOutputTokensBelowOne:
-	case Code::MaxOutputTokensAboveContext:
-	case Code::TemperatureOutOfRange:
-	case Code::TopPOutOfRange:
-	case Code::SystemMessageNotFirst:
-	case Code::NoUserQuery:
-	case Code::ResponseNotFound:
-	case Code::PreviousResponseIncomplete:
-	case Code::PreviousResponseMismatch:
-	case Code::PreviousResponseUnavailable:
-	case Code::ContextLengthExceeded:
-	case Code::GrammarOverrun:
-	case Code::EngineFailed:
-	case Code::ServerError:
-	case Code::ResponseTooLarge:
-	case Code::StreamBacklog:
-		return core::Retry::Permanent;
+[[nodiscard]] constexpr auto check_exhaustive(grammar::Refusal r) -> bool {
+	switch (r) {
+	case grammar::Refusal::SchemaShape: case grammar::Refusal::SchemaKeyword: case grammar::Refusal::SchemaValue:
+	case grammar::Refusal::SchemaType: case grammar::Refusal::SchemaReference: case grammar::Refusal::SchemaFormat:
+	case grammar::Refusal::SchemaOneOf: case grammar::Refusal::SchemaMultipleOf: case grammar::Refusal::SchemaBound:
+	case grammar::Refusal::Empty: case grammar::Refusal::SchemaOpenArgument: case grammar::Refusal::SchemaStringUnion:
+	case grammar::Refusal::SchemaRecursiveArgument: case grammar::Refusal::ToolParameters: case grammar::Refusal::ToolName:
+	case grammar::Refusal::ToolDuplicate: case grammar::Refusal::ToolUnknown: case grammar::Refusal::LarkSyntax:
+	case grammar::Refusal::LarkUndefined: case grammar::Refusal::LarkRecursiveTerminal: case grammar::Refusal::LarkNoStart:
+	case grammar::Refusal::LarkPriority: case grammar::Refusal::LarkTemplate: case grammar::Refusal::LarkDirective:
+	case grammar::Refusal::LarkToken: case grammar::Refusal::LarkOption: case grammar::Refusal::LarkOperator:
+	case grammar::Refusal::Regex: case grammar::Refusal::SchemaTooLarge: case grammar::Refusal::SchemaTooMany:
+	case grammar::Refusal::LarkTooLarge: case grammar::Refusal::AutomatonTooLarge: case grammar::Refusal::GrammarTooLarge:
+		return std::to_underlying(r) < refusal_table.size();
 	}
-	std::unreachable();
+	return false;
 }
 
-/** A grammar the request's tools or format compile to, refused: each case its own code. */
-export [[nodiscard]] constexpr auto spelling(grammar::Refusal refusal) -> std::string_view {
-	switch (refusal) {
-	case grammar::Refusal::SchemaShape:
-		return "schema_shape";
-	case grammar::Refusal::SchemaKeyword:
-		return "schema_keyword";
-	case grammar::Refusal::SchemaValue:
-		return "schema_value";
-	case grammar::Refusal::SchemaType:
-		return "schema_type";
-	case grammar::Refusal::SchemaReference:
-		return "schema_reference";
-	case grammar::Refusal::SchemaFormat:
-		return "schema_format";
-	case grammar::Refusal::SchemaOneOf:
-		return "schema_one_of";
-	case grammar::Refusal::SchemaMultipleOf:
-		return "schema_multiple_of";
-	case grammar::Refusal::SchemaBound:
-		return "schema_bound";
-	case grammar::Refusal::Empty:
-		return "grammar_empty";
-	case grammar::Refusal::SchemaOpenArgument:
-		return "schema_open_argument";
-	case grammar::Refusal::SchemaStringUnion:
-		return "schema_string_union";
-	case grammar::Refusal::SchemaRecursiveArgument:
-		return "schema_recursive_argument";
-	case grammar::Refusal::ToolParameters:
-		return "tool_parameters";
-	case grammar::Refusal::ToolName:
-		return "tool_name";
-	case grammar::Refusal::ToolDuplicate:
-		return "tool_duplicate";
-	case grammar::Refusal::ToolUnknown:
-		return "tool_unknown";
-	case grammar::Refusal::LarkSyntax:
-		return "lark_syntax";
-	case grammar::Refusal::LarkUndefined:
-		return "lark_undefined";
-	case grammar::Refusal::LarkRecursiveTerminal:
-		return "lark_recursive_terminal";
-	case grammar::Refusal::LarkNoStart:
-		return "lark_no_start";
-	case grammar::Refusal::LarkPriority:
-		return "lark_priority";
-	case grammar::Refusal::LarkTemplate:
-		return "lark_template";
-	case grammar::Refusal::LarkDirective:
-		return "lark_directive";
-	case grammar::Refusal::LarkToken:
-		return "lark_token";
-	case grammar::Refusal::LarkOption:
-		return "lark_option";
-	case grammar::Refusal::LarkOperator:
-		return "lark_operator";
-	case grammar::Refusal::Regex:
-		return "regex";
-	case grammar::Refusal::SchemaTooLarge:
-		return "schema_too_large";
-	case grammar::Refusal::SchemaTooMany:
-		return "schema_too_many";
-	case grammar::Refusal::LarkTooLarge:
-		return "lark_too_large";
-	case grammar::Refusal::AutomatonTooLarge:
-		return "automaton_too_large";
-	case grammar::Refusal::GrammarTooLarge:
-		return "grammar_too_large";
+[[nodiscard]] constexpr auto check_exhaustive(regex::Fault f) -> bool {
+	switch (f) {
+	case regex::Fault::UnexpectedEnd: case regex::Fault::UnbalancedGroup: case regex::Fault::NothingToRepeat:
+	case regex::Fault::BadRepetition: case regex::Fault::RepetitionTooLarge: case regex::Fault::BadEscape:
+	case regex::Fault::BadClass: case regex::Fault::BadCharacter: case regex::Fault::TooDeep: case regex::Fault::TooLarge:
+	case regex::Fault::Lookaround: case regex::Fault::LazyQuantifier: case regex::Fault::Anchor:
+	case regex::Fault::WordBoundary: case regex::Fault::Backreference: case regex::Fault::UnicodeProperty:
+	case regex::Fault::UnicodeCase: case regex::Fault::ClassSyntax: case regex::Fault::GroupSyntax:
+		return std::to_underlying(f) < regex_table.size();
 	}
-	std::unreachable();
+	return false;
 }
 
-/** A custom tool's regular expression, refused: each fault its own code. */
-export [[nodiscard]] constexpr auto spelling(regex::Fault fault) -> std::string_view {
-	switch (fault) {
-	case regex::Fault::UnexpectedEnd:
-		return "regex_unexpected_end";
-	case regex::Fault::UnbalancedGroup:
-		return "regex_unbalanced_group";
-	case regex::Fault::NothingToRepeat:
-		return "regex_nothing_to_repeat";
-	case regex::Fault::BadRepetition:
-		return "regex_bad_repetition";
-	case regex::Fault::RepetitionTooLarge:
-		return "regex_repetition_too_large";
-	case regex::Fault::BadEscape:
-		return "regex_bad_escape";
-	case regex::Fault::BadClass:
-		return "regex_bad_class";
-	case regex::Fault::BadCharacter:
-		return "regex_bad_character";
-	case regex::Fault::TooDeep:
-		return "regex_too_deep";
-	case regex::Fault::TooLarge:
-		return "regex_too_large";
-	case regex::Fault::Lookaround:
-		return "regex_lookaround";
-	case regex::Fault::LazyQuantifier:
-		return "regex_lazy_quantifier";
-	case regex::Fault::Anchor:
-		return "regex_anchor";
-	case regex::Fault::WordBoundary:
-		return "regex_word_boundary";
-	case regex::Fault::Backreference:
-		return "regex_backreference";
-	case regex::Fault::UnicodeProperty:
-		return "regex_unicode_property";
-	case regex::Fault::UnicodeCase:
-		return "regex_unicode_case";
-	case regex::Fault::ClassSyntax:
-		return "regex_class_syntax";
-	case regex::Fault::GroupSyntax:
-		return "regex_group_syntax";
-	}
-	std::unreachable();
-}
+static_assert(table_valid(code_table, &CodeMeta::code) && check_exhaustive(Code::StreamBacklog));
+static_assert(table_valid(refusal_table, &RefusalMeta::refusal) && check_exhaustive(grammar::Refusal::GrammarTooLarge));
+static_assert(table_valid(regex_table, &RegexMeta::fault) && check_exhaustive(regex::Fault::GroupSyntax));
 
-/** A grammar refusal is the request as written: a 400, refused again if sent again. */
-[[nodiscard]] constexpr auto status_of(grammar::Refusal /*refusal*/) -> http::StatusCode {
-	return http::StatusCode::BadRequest;
-}
+export [[nodiscard]] constexpr auto spelling(Code code) -> std::string_view { return code_table[std::to_underlying(code)].spelling; }
+export [[nodiscard]] constexpr auto status_of(Code code) -> http::StatusCode { return code_table[std::to_underlying(code)].status; }
+export [[nodiscard]] constexpr auto retry_of(Code code) -> core::Retry { return code_table[std::to_underlying(code)].retry; }
+export [[nodiscard]] constexpr auto spelling(grammar::Refusal refusal) -> std::string_view { return refusal_table[std::to_underlying(refusal)].spelling; }
+export [[nodiscard]] constexpr auto spelling(regex::Fault fault) -> std::string_view { return regex_table[std::to_underlying(fault)].spelling; }
+[[nodiscard]] constexpr auto meaning(grammar::Refusal refusal) -> std::string_view { return refusal_table[std::to_underlying(refusal)].meaning; }
 
-[[nodiscard]] constexpr auto status_of(regex::Fault /*fault*/) -> http::StatusCode {
-	return http::StatusCode::BadRequest;
-}
-
-/**
- * A refusal's stable `code`: the api's own, or one per grammar refusal and per regular expression fault, so a client
- * can tell every condition apart.
- */
 export using ErrorCode = std::variant<Code, grammar::Refusal, regex::Fault>;
 
 export [[nodiscard]] constexpr auto spelling(ErrorCode const& code) -> std::string_view {
-	return std::visit(
-	    [](auto chosen) {
-		    return spelling(chosen);
-	    },
-	    code);
+	return std::visit([](auto chosen) { return spelling(chosen); }, code);
 }
 
 export [[nodiscard]] constexpr auto status_of(ErrorCode const& code) -> http::StatusCode {
-	return std::visit(
-	    [](auto chosen) {
-		    return status_of(chosen);
-	    },
-	    code);
+	auto const own = core::alternative<Code>(code);
+	return own ? status_of(*own) : http::StatusCode::BadRequest;
 }
 
 [[nodiscard]] constexpr auto type_of(ErrorCode const& code) -> std::string_view {
-	auto const status = status_of(code);
-	return status == http::StatusCode::ServiceUnavailable || status == http::StatusCode::InternalServerError ? "server_error"
-	                                                                                                         : "invalid_request_error";
+	auto const s = status_of(code);
+	return s == http::StatusCode::ServiceUnavailable || s == http::StatusCode::InternalServerError ? "server_error" : "invalid_request_error";
 }
 
-/** A refusal: its code, a sentence a person reads, and the request member at fault in OpenAI's `param` spelling. */
+/** A refusal: its code, human message, and OpenAI `param` path. */
 export struct [[nodiscard]] ApiError {
 	ErrorCode code;
 	std::string message;
 	std::optional<std::string> param;
 
 	[[nodiscard]] constexpr auto retry() const -> core::Retry {
-		// A grammar or regex refusal is of the request as written; the api's own codes say for themselves.
 		auto const own = core::alternative<Code>(code);
 		return own ? retry_of(*own) : core::Retry::Permanent;
 	}
-
 	[[nodiscard]] auto operator==(ApiError const&) const -> bool = default;
 };
 
-/** OpenAI's error object, `{"error": {"message", "type", "param", "code"}}`. */
 export [[nodiscard]] auto error_body(ApiError const& error) -> std::string {
 	return json::encode([&error](auto& out) {
-		json::write_object(out, [&error]<class O>(json::Members<O>& document) {
-			document.object("error", [&error](json::Members<O>& inner) {
+		json::write_object(out, [&error]<class O>(json::Members<O>& doc) {
+			doc.object("error", [&error](json::Members<O>& inner) {
 				inner.string("message", error.message);
 				inner.string("type", type_of(error.code));
-				if (error.param) {
-					inner.string("param", *error.param);
-				} else {
-					inner.null("param");
-				}
+				inner.nullable("param", error.param);
 				inner.string("code", spelling(error.code));
 			});
 		});
@@ -423,61 +231,29 @@ export [[nodiscard]] auto error_response(ApiError const& error) -> http::Respons
 	return http::Response{.status = status_of(error.code), .content_type = http::ContentType::Json, .body = error_body(error)};
 }
 
-[[nodiscard]] constexpr auto code_of(json::Violation violation) -> Code {
-	switch (violation) {
-	case json::Violation::MissingField:
-		return Code::MissingRequiredParameter;
-	case json::Violation::UnknownField:
-		return Code::UnknownParameter;
-	case json::Violation::Unsupported:
-		return Code::UnsupportedParameter;
-	case json::Violation::Deprecated:
-		return Code::DeprecatedParameter;
-	case json::Violation::UnknownValue:
-		return Code::InvalidValue;
+[[nodiscard]] constexpr auto code_of(json::Violation v) -> Code {
+	switch (v) {
+	case json::Violation::MissingField: return Code::MissingRequiredParameter;
+	case json::Violation::UnknownField: return Code::UnknownParameter;
+	case json::Violation::Unsupported: return Code::UnsupportedParameter;
+	case json::Violation::Deprecated: return Code::DeprecatedParameter;
+	case json::Violation::UnknownValue: return Code::InvalidValue;
 	}
 	std::unreachable();
 }
 
-struct FaultCode {
-	[[nodiscard]] auto operator()(json::ParseError const& error) const -> Code {
-		// Memory the parser could not get is the server's shortage; every other fault is the text's.
-		return error.fault == json::ParseFault::OutOfMemory ? Code::OutOfMemory : Code::InvalidJson;
-	}
-
-	[[nodiscard]] auto operator()(json::Violation violation) const -> Code {
-		return code_of(violation);
-	}
-
-	[[nodiscard]] auto operator()(json::WrongShape const& /*shape*/) const -> Code {
-		return Code::InvalidType;
-	}
-
-	[[nodiscard]] auto operator()(json::Conflict const& /*conflict*/) const -> Code {
-		return Code::ConflictingParameters;
-	}
-
-	[[nodiscard]] auto operator()(json::TooMany const& /*many*/) const -> Code {
-		return Code::TooManyItems;
-	}
-
-	[[nodiscard]] auto operator()(json::TooLong const& /*long_text*/) const -> Code {
-		return Code::StringTooLong;
-	}
-
-	[[nodiscard]] auto operator()(json::UnsupportedValue const& /*value*/) const -> Code {
-		return Code::UnsupportedParameter;
-	}
-};
-
-/** A request the decoder refused, as the api answers it. */
 export [[nodiscard]] auto refusal(json::DecodeError const& error) -> ApiError {
 	auto param = json::param(error);
-	return ApiError{
-	    .code = std::visit(FaultCode{}, error.fault),
-	    .message = json::describe(error),
-	    .param = param.empty() ? std::nullopt : std::optional{std::move(param)},
-	};
+	auto const code = core::match(
+	    error.fault,
+	    [](json::ParseError const& p) { return p.fault == json::ParseFault::OutOfMemory ? Code::OutOfMemory : Code::InvalidJson; },
+	    [](json::Violation v) { return code_of(v); },
+	    [](json::WrongShape const&) { return Code::InvalidType; },
+	    [](json::Conflict const&) { return Code::ConflictingParameters; },
+	    [](json::TooMany const&) { return Code::TooManyItems; },
+	    [](json::TooLong const&) { return Code::StringTooLong; },
+	    [](json::UnsupportedValue const&) { return Code::UnsupportedParameter; });
+	return ApiError{.code = code, .message = json::describe(error), .param = param.empty() ? std::nullopt : std::optional{std::move(param)}};
 }
 
 }

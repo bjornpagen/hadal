@@ -4,60 +4,19 @@ export module engine_test_chat.fixtures;
 import std;
 import engine.core;
 import engine.json;
+import engine.json_model;
 import engine.tokenizer;
 import engine.chat;
 import engine.chat_fixtures;
 
 namespace engine_test_chat {
 
+namespace chat = engine::chat;
+namespace core = engine::core;
+namespace jm = engine::json_model;
 namespace json = engine::json;
 using engine::tokenizer::Id;
-
-struct Node;
-struct Field;
-
-struct Null {
-	[[nodiscard]] auto operator==(Null const&) const -> bool = default;
-};
-
-using Nodes = std::vector<Node>;
-using Fields = std::vector<Field>;
-
-/** A fixture file's JSON, read whole: the fixtures hold only nulls, booleans, integers, strings, arrays and objects. */
-struct Node {
-	std::variant<Null, bool, std::int64_t, std::string, Nodes, Fields> value;
-
-	[[nodiscard]] auto at(std::string_view name) const -> std::optional<Node const&>;
-
-	[[nodiscard]] auto text() const -> std::string {
-		return std::holds_alternative<std::string>(value) ? std::get<std::string>(value) : std::string{};
-	}
-
-	[[nodiscard]] auto items() const -> std::span<Node const> {
-		return std::holds_alternative<Nodes>(value) ? std::span<Node const>{std::get<Nodes>(value)} : std::span<Node const>{};
-	}
-
-	[[nodiscard]] auto flag() const -> bool {
-		return std::holds_alternative<bool>(value) && std::get<bool>(value);
-	}
-};
-
-struct Field {
-	std::string name;
-	Node value;
-};
-
-auto Node::at(std::string_view name) const -> std::optional<Node const&> {
-	if (!std::holds_alternative<Fields>(value)) {
-		return std::nullopt;
-	}
-	auto const& fields = std::get<Fields>(value);
-	auto const found = std::ranges::find(fields, name, &Field::name);
-	if (found == fields.end()) {
-		return std::nullopt;
-	}
-	return found->value;
-}
+using Fragments = json::Reader<json::fragment_bounds>;
 
 inline constexpr json::Bounds fixture_bounds{
     .document_bytes = std::size_t{8} << 20U,
@@ -67,234 +26,17 @@ inline constexpr json::Bounds fixture_bounds{
     .number_chars = 32,
 };
 
-using Value = json::Value<fixture_bounds>;
+export struct RenderCase { std::string name; std::string request; std::string text; std::vector<Id> ids; };
+export struct ParseCase { std::string name; chat::Thinking thinking; std::vector<std::string> tools; std::string output; chat::Reply expected; };
+export struct NumberCase { std::string literal; std::optional<std::string> dumps; };
 
-[[nodiscard]] auto read_node(Value value) -> std::optional<Node> {
-	auto const kind = value.kind();
-	if (!kind) {
-		return std::nullopt;
-	}
-	switch (*kind) {
-	case json::Kind::Null:
-		return value.as_null() ? std::optional{Node{.value = Null{}}} : std::nullopt;
-	case json::Kind::Boolean: {
-		auto const read = value.as_boolean();
-		return read ? std::optional{Node{.value = *read}} : std::nullopt;
-	}
-	case json::Kind::Integer: {
-		auto const read = value.as_integer();
-		return read ? std::optional{Node{.value = *read}} : std::nullopt;
-	}
-	case json::Kind::Real:
-		return std::nullopt;
-	case json::Kind::String: {
-		auto const read = value.as_string();
-		return read ? std::optional{Node{.value = std::string{*read}}} : std::nullopt;
-	}
-	case json::Kind::Array: {
-		auto array = value.as_array();
-		auto nodes = Nodes{};
-		while (array) {
-			auto element = array->next();
-			if (!element) {
-				return std::nullopt;
-			}
-			if (!*element) {
-				return Node{.value = std::move(nodes)};
-			}
-			auto node = read_node(std::move(**element));
-			if (!node) {
-				return std::nullopt;
-			}
-			nodes.push_back(std::move(*node));
-		}
-		return std::nullopt;
-	}
-	case json::Kind::Object: {
-		auto object = value.as_object();
-		auto fields = Fields{};
-		while (object) {
-			auto member = object->next();
-			if (!member) {
-				return std::nullopt;
-			}
-			if (!*member) {
-				return Node{.value = std::move(fields)};
-			}
-			auto name = std::string{(*member)->name};
-			auto node = read_node(std::move((*member)->value));
-			if (!node) {
-				return std::nullopt;
-			}
-			fields.push_back(Field{.name = std::move(name), .value = std::move(*node)});
-		}
-		return std::nullopt;
-	}
-	}
-	std::unreachable();
-}
-
-[[nodiscard]] auto read_document(std::string_view text) -> std::optional<Node> {
-	auto reader = json::Reader<fixture_bounds>::make();
-	if (!reader) {
-		return std::nullopt;
-	}
-	auto root = reader->read_copy(text);
-	if (!root) {
-		return std::nullopt;
-	}
-	auto node = read_node(std::move(*root));
-	if (!node || !reader->finish()) {
-		return std::nullopt;
-	}
-	return node;
-}
-
-[[nodiscard]] auto ids_of(std::optional<Node const&> node) -> std::vector<Id> {
-	auto out = std::vector<Id>{};
-	if (!node) {
-		return out;
-	}
-	for (auto const& item : node->items()) {
-		if (std::holds_alternative<std::int64_t>(item.value)) {
-			out.push_back(engine::core::narrow<Id>(std::get<std::int64_t>(item.value)));
-		}
-	}
-	return out;
-}
-
-/** What a case's client text does with added-token spellings. */
-export enum class Spellings : std::uint8_t {
-	/** None is spelled where the reference would read a token the engine does not place. */
-	Absent,
-	/** Some client text spells one, which the reference reads as the token and the engine as characters. */
-	Forged,
-};
-
-/** A chat request, the template's text for it, and the ids: the engine's model of its pieces, and the reference's. */
-export struct RenderCase {
-	std::string name;
-	std::string request;
-	/** The template's refusal, named as `RenderFault` names it; the rest of the case is empty then. */
-	std::optional<std::string> error;
-	std::string text;
-	std::vector<Id> ids;
-	std::vector<Id> reference_ids;
-	Spellings spellings;
-};
-
-/** A model's reply to a request with `tools`, and the reference's parse of it. */
-export struct ParseCase {
-	std::string name;
-	engine::chat::Thinking thinking;
-	std::vector<std::string> tools;
-	std::string output;
-	engine::chat::Reply expected;
-};
-
-/** A JSON number literal and the text `tojson` writes for it, or nothing where Python reads an infinity. */
-export struct NumberCase {
-	std::string literal;
-	std::optional<std::string> dumps;
-};
-
-/** A fixture file: the SHA-256s of the checkpoint files it was made from, as lowercase hex, and its cases. */
 export template<class Case>
 struct Fixture {
-	/** `chat_template.jinja`, which renders chats. */
 	std::string template_sha256;
-	/** `tokenizer_config.json`, whose response template parses replies. */
 	std::string tokenizer_config_sha256;
 	std::vector<Case> cases;
 };
 
-[[nodiscard]] auto text_at(Node const& node, std::string_view name) -> std::string {
-	auto const found = node.at(name);
-	return found ? found->text() : std::string{};
-}
-
-[[nodiscard]] auto items_at(Node const& node, std::string_view name) -> std::span<Node const> {
-	auto const found = node.at(name);
-	return found ? found->items() : std::span<Node const>{};
-}
-
-[[nodiscard]] auto flag_at(Node const& node, std::string_view name) -> bool {
-	auto const found = node.at(name);
-	return found && found->flag();
-}
-
-template<class Case, class F>
-[[nodiscard]] auto read_fixture(std::string_view text, F const& read_case) -> std::optional<Fixture<Case>> {
-	auto const document = read_document(text);
-	if (!document) {
-		return std::nullopt;
-	}
-	auto fixture = Fixture<Case>{
-	    .template_sha256 = text_at(*document, "template_sha256"),
-	    .tokenizer_config_sha256 = text_at(*document, "tokenizer_config_sha256"),
-	    .cases = {},
-	};
-	auto const cases = document->at("cases");
-	if (!cases) {
-		return std::nullopt;
-	}
-	for (auto const& node : cases->items()) {
-		fixture.cases.push_back(read_case(node));
-	}
-	return fixture;
-}
-
-export [[nodiscard]] auto render_fixture() -> std::optional<Fixture<RenderCase>> {
-	return read_fixture<RenderCase>(engine::chat_fixtures::render(), [](Node const& node) {
-		auto const error = node.at("error");
-		return RenderCase{
-		    .name = text_at(node, "name"),
-		    .request = text_at(node, "request"),
-		    .error = error ? std::optional{error->text()} : std::nullopt,
-		    .text = text_at(node, "text"),
-		    .ids = ids_of(node.at("ids")),
-		    .reference_ids = ids_of(node.at("reference_ids")),
-		    .spellings = flag_at(node, "forged") ? Spellings::Forged : Spellings::Absent,
-		};
-	});
-}
-
-export [[nodiscard]] auto parse_fixture() -> std::optional<Fixture<ParseCase>> {
-	return read_fixture<ParseCase>(engine::chat_fixtures::parse(), [](Node const& node) {
-		auto tools = std::vector<std::string>{};
-		for (auto const& tool : items_at(node, "tools")) {
-			tools.push_back(tool.text());
-		}
-		auto calls = std::vector<engine::chat::ParsedCall>{};
-		for (auto const& call : items_at(node, "calls")) {
-			calls.push_back(engine::chat::ParsedCall{.name = text_at(call, "name"), .arguments = text_at(call, "arguments")});
-		}
-		return ParseCase{
-		    .name = text_at(node, "name"),
-		    .thinking = flag_at(node, "thinking") ? engine::chat::Thinking::Enabled : engine::chat::Thinking::Disabled,
-		    .tools = std::move(tools),
-		    .output = text_at(node, "output"),
-		    .expected = engine::chat::Reply{.reasoning = text_at(node, "reasoning"),
-			                                .content = text_at(node, "content"),
-			                                .calls = std::move(calls)},
-		};
-	});
-}
-
-export [[nodiscard]] auto number_fixture() -> std::optional<Fixture<NumberCase>> {
-	return read_fixture<NumberCase>(engine::chat_fixtures::numbers(), [](Node const& node) {
-		auto const dumps = node.at("dumps");
-		return NumberCase{.literal = text_at(node, "literal"), .dumps = dumps ? std::optional{dumps->text()} : std::nullopt};
-	});
-}
-
-namespace chat = engine::chat;
-
-/**
- * A chat-format request body as the chat template takes it, read here from the template's own input format: its
- * turns, its tools as written (the template's `tools`), its options from `chat_template_kwargs`, and the tools a
- * reply parser casts by.
- */
 export struct TemplateInput {
 	std::vector<chat::Turn> turns;
 	std::vector<std::string> tools;
@@ -302,371 +44,297 @@ export struct TemplateInput {
 	std::vector<json::Tool> parser_tools;
 };
 
-using Fragments = json::Reader<json::fragment_bounds>;
-
-/** Message content: a string, `null`, or text parts read as their concatenation. */
-[[nodiscard]] auto content_of(Value value) -> std::optional<std::string> {
-	auto const kind = value.kind();
-	if (!kind) {
-		return std::nullopt;
-	}
-	if (*kind == json::Kind::Null) {
-		return value.as_null() ? std::optional{std::string{}} : std::nullopt;
-	}
-	if (*kind == json::Kind::String) {
-		auto const read = value.as_string();
-		return read ? std::optional{std::string{*read}} : std::nullopt;
-	}
-	auto parts = value.as_array();
-	auto joined = std::string{};
-	while (parts) {
-		auto part = parts->next();
-		if (!part) {
-			return std::nullopt;
-		}
-		if (!*part) {
-			return joined;
-		}
-		auto object = (*part)->as_object();
-		auto text = object.and_then([](auto& fields) {
-			return fields.member("text");
-		});
-		auto const read = text.and_then([](auto& field) {
-			return field.as_string();
-		});
-		if (!read) {
-			return std::nullopt;
-		}
-		joined += *read;
-	}
-	return std::nullopt;
+template<class T>
+[[nodiscard]] auto as(json::DomValue const& val) -> std::optional<T const&> {
+	return core::alternative<T>(val.held);
 }
 
-/** A past call's arguments: an object as written, or a string holding one (empty for none). */
-[[nodiscard]] auto arguments_of(Value value, Fragments& fragments) -> std::optional<json::JsonText> {
-	auto const kind = value.kind();
-	if (!kind) {
+template<class T>
+[[nodiscard]] auto field_as(json::DomObject const& obj, std::string_view key) -> std::optional<T const&> {
+	auto const v = obj.find(key);
+	return v ? core::alternative<T>(v->held) : std::nullopt;
+}
+
+[[nodiscard]] auto str_at(jm::Model const& node, std::string_view key) -> std::string { return std::string{node.string_at(key).value_or("")}; }
+
+template<class Case, class F>
+[[nodiscard]] auto read_fixture(std::string_view text, F const& read_case) -> std::optional<Fixture<Case>> {
+	auto reader = json::Reader<fixture_bounds>::make();
+	auto const doc = reader ? jm::read_model(*reader, text) : std::unexpected(reader.error());
+	auto const cases = doc ? doc->array_at("cases") : std::nullopt;
+	if (!cases) {
 		return std::nullopt;
 	}
-	if (*kind == json::Kind::Object) {
-		auto held = value.capture();
-		return held ? std::optional{std::move(*held)} : std::nullopt;
+	auto out = Fixture<Case>{
+	    .template_sha256 = str_at(*doc, "template_sha256"),
+	    .tokenizer_config_sha256 = str_at(*doc, "tokenizer_config_sha256"),
+	    .cases = {},
+	};
+	out.cases.reserve(cases->size());
+	for (auto const& node : *cases) {
+		out.cases.push_back(read_case(node));
 	}
-	auto const text = value.as_string();
+	return out;
+}
+
+export [[nodiscard]] auto render_fixture() -> std::optional<Fixture<RenderCase>> {
+	return read_fixture<RenderCase>(engine::chat_fixtures::render(), [](jm::Model const& node) {
+		auto ids = std::vector<Id>{};
+		if (auto const list = node.array_at("ids")) {
+			ids.reserve(list->size());
+			for (auto const& item : *list) {
+				if (auto const id = item.int_at({})) {
+					ids.push_back(core::narrow<Id>(*id));
+				}
+			}
+		}
+		return RenderCase{.name = str_at(node, "name"), .request = str_at(node, "request"), .text = str_at(node, "text"), .ids = std::move(ids)};
+	});
+}
+
+export [[nodiscard]] auto parse_fixture() -> std::optional<Fixture<ParseCase>> {
+	return read_fixture<ParseCase>(engine::chat_fixtures::parse(), [](jm::Model const& node) {
+		auto tools = std::vector<std::string>{};
+		for (auto const& t : node.array_at("tools").value_or(jm::Elements{})) {
+			tools.emplace_back(t.string_at({}).value_or(""));
+		}
+		auto calls = std::vector<chat::ParsedCall>{};
+		for (auto const& c : node.array_at("calls").value_or(jm::Elements{})) {
+			calls.push_back(chat::ParsedCall{.name = str_at(c, "name"), .arguments = str_at(c, "arguments")});
+		}
+		return ParseCase{
+		    .name = str_at(node, "name"),
+		    .thinking = node.bool_at("thinking").value_or(false) ? chat::Thinking::Enabled : chat::Thinking::Disabled,
+		    .tools = std::move(tools),
+		    .output = str_at(node, "output"),
+		    .expected = chat::Reply{.reasoning = str_at(node, "reasoning"), .content = str_at(node, "content"), .calls = std::move(calls)},
+		};
+	});
+}
+
+export [[nodiscard]] auto number_fixture() -> std::optional<Fixture<NumberCase>> {
+	return read_fixture<NumberCase>(engine::chat_fixtures::numbers(), [](jm::Model const& node) {
+		return NumberCase{.literal = str_at(node, "literal"),
+		                  .dumps = node.string_at("dumps").transform([](std::string_view s) { return std::string{s}; })};
+	});
+}
+
+[[nodiscard]] auto content_of(json::DomValue const& value) -> std::optional<std::string> {
+	return core::match(
+	    value.held,
+	    [](json::DomNull) -> std::optional<std::string> { return std::string{}; },
+	    [](std::string const& s) -> std::optional<std::string> { return s; },
+	    [](json::DomArray const& parts) -> std::optional<std::string> {
+		    auto joined = std::string{};
+		    for (auto const& part : parts) {
+			    auto const obj = as<json::DomObject>(part);
+			    auto const str = obj ? field_as<std::string>(*obj, "text") : std::nullopt;
+			    if (!str) {
+				    return std::nullopt;
+			    }
+			    joined.append(*str);
+		    }
+		    return joined;
+	    },
+	    [](auto const&) -> std::optional<std::string> { return std::nullopt; });
+}
+
+[[nodiscard]] auto arguments_of(json::DomValue const& value, Fragments& fragments) -> std::optional<json::JsonText> {
+	auto text = std::optional<std::string>{};
+	if (std::holds_alternative<json::DomObject>(value.held)) {
+		text = json::encode_dom(value, json::DomFormat::Compact);
+	} else if (auto const s = as<std::string>(value)) {
+		text = s->empty() ? std::string{"{}"} : *s;
+	}
 	if (!text) {
 		return std::nullopt;
 	}
-	auto held = json::JsonText::from(fragments, text->empty() ? std::string_view{"{}"} : *text);
+	auto held = json::JsonText::from(fragments, *text);
 	return held ? std::optional{std::move(*held)} : std::nullopt;
 }
 
-[[nodiscard]] auto calls_of(Value value, Fragments& fragments) -> std::optional<std::vector<chat::Call>> {
-	auto const kind = value.kind();
-	if (kind && *kind == json::Kind::Null) {
+[[nodiscard]] auto calls_of(json::DomValue const& value, Fragments& fragments) -> std::optional<std::vector<chat::Call>> {
+	if (std::holds_alternative<json::DomNull>(value.held)) {
 		return std::vector<chat::Call>{};
 	}
-	auto list = value.as_array();
+	auto const list = as<json::DomArray>(value);
+	if (!list) {
+		return std::nullopt;
+	}
 	auto calls = std::vector<chat::Call>{};
-	while (list) {
-		auto element = list->next();
-		if (!element) {
-			return std::nullopt;
-		}
-		if (!*element) {
-			return calls;
-		}
-		auto call = (*element)->as_object();
-		auto function = call.and_then([](auto& members) {
-			return members.member("function");
-		});
-		auto fields = function.and_then([](auto& inner) {
-			return inner.as_object();
-		});
-		if (!fields) {
-			return std::nullopt;
-		}
-		auto name = std::optional<std::string>{};
-		auto arguments = std::optional<json::JsonText>{};
-		while (true) {
-			auto member = fields->next();
-			if (!member) {
-				return std::nullopt;
-			}
-			if (!*member) {
-				break;
-			}
-			/* PIN(clang-tidy-optional-merged-record): binding the member by name avoids clang-tidy's optional-access crash. */
-			auto& [field_name, field_value] = **member;
-			if (field_name == "name") {
-				auto const read = field_value.as_string();
-				if (!read) {
-					return std::nullopt;
-				}
-				name = std::string{*read};
-			} else if (field_name == "arguments") {
-				arguments = arguments_of(std::move(field_value), fragments);
-				if (!arguments) {
-					return std::nullopt;
-				}
-			}
-		}
+	for (auto const& entry : *list) {
+		auto const obj = as<json::DomObject>(entry);
+		auto const fn = obj ? field_as<json::DomObject>(*obj, "function") : std::nullopt;
+		auto const name = fn ? field_as<std::string>(*fn, "name") : std::nullopt;
 		if (!name) {
 			return std::nullopt;
 		}
-		if (!arguments) {
-			arguments = json::JsonText::from(fragments, "{}").value();
+		auto id = std::optional<std::string>{};
+		if (auto const id_val = obj->find("id")) {
+			auto const str = as<std::string>(*id_val);
+			if (!str) {
+				return std::nullopt;
+			}
+			id = *str;
 		}
-		calls.push_back(chat::Call{.name = std::move(*name), .arguments = std::move(*arguments)});
+		auto const arg_val = fn->find("arguments");
+		auto args = arg_val ? arguments_of(*arg_val, fragments) : std::optional{json::JsonText::from(fragments, "{}").value()};
+		if (!args) {
+			return std::nullopt;
+		}
+		calls.push_back(chat::Call{.id = std::move(id), .name = *name, .arguments = std::move(*args)});
 	}
-	return std::nullopt;
+	return calls;
 }
 
-[[nodiscard]] auto turn_of(Value value, Fragments& fragments) -> std::optional<chat::Turn> {
-	auto message = value.as_object();
-	if (!message) {
+[[nodiscard]] auto turn_of(json::DomValue const& value, Fragments& fragments) -> std::optional<chat::Turn> {
+	auto const obj = as<json::DomObject>(value);
+	auto const role = obj ? field_as<std::string>(*obj, "role") : std::nullopt;
+	if (!role) {
 		return std::nullopt;
 	}
-	auto role = std::string{};
 	auto content = std::string{};
 	auto reasoning = std::string{};
+	auto tool_call_id = std::optional<std::string>{};
 	auto calls = std::vector<chat::Call>{};
-	while (true) {
-		auto member = message->next();
-		if (!member) {
-			return std::nullopt;
+	auto const load_opt = [&](std::string_view key, auto& target, auto const& decode) -> bool {
+		auto const v = obj->find(key);
+		if (!v) {
+			return true;
 		}
-		if (!*member) {
-			break;
+		auto read = decode(*v);
+		if (!read) {
+			return false;
 		}
-		/* PIN(clang-tidy-optional-merged-record): binding the member by name avoids clang-tidy's optional-access crash. */
-		auto& [name, field] = **member;
-		if (name == "role") {
-			auto const read = field.as_string();
-			if (!read) {
-				return std::nullopt;
-			}
-			role = std::string{*read};
-		} else if (name == "content") {
-			auto read = content_of(std::move(field));
-			if (!read) {
-				return std::nullopt;
-			}
-			content = std::move(*read);
-		} else if (name == "reasoning_content") {
-			auto read = content_of(std::move(field));
-			if (!read) {
-				return std::nullopt;
-			}
-			reasoning = std::move(*read);
-		} else if (name == "tool_calls") {
-			auto read = calls_of(std::move(field), fragments);
-			if (!read) {
-				return std::nullopt;
-			}
-			calls = std::move(*read);
-		}
+		target = std::move(*read);
+		return true;
+	};
+	if (!load_opt("content", content, content_of) || !load_opt("reasoning_content", reasoning, content_of) ||
+	    !load_opt("tool_call_id", tool_call_id, [](json::DomValue const& v) { return as<std::string>(v).transform([](auto const& s) { return std::optional<std::string>{s}; }); }) ||
+	    !load_opt("tool_calls", calls, [&](json::DomValue const& v) { return calls_of(v, fragments); })) {
+		return std::nullopt;
 	}
-	if (role == "system" || role == "developer") {
+	if (*role == "system" || *role == "developer") {
 		return chat::SystemTurn{.text = std::move(content)};
 	}
-	if (role == "user") {
+	if (*role == "user") {
 		return chat::UserTurn{.text = std::move(content)};
 	}
-	if (role == "assistant") {
+	if (*role == "assistant") {
 		return chat::AssistantTurn{.reasoning = std::move(reasoning), .content = std::move(content), .calls = std::move(calls)};
 	}
-	if (role == "tool") {
-		return chat::ToolTurn{.content = std::move(content)};
+	if (*role == "tool") {
+		return chat::ToolTurn{.call_id = std::move(tool_call_id), .content = std::move(content)};
 	}
 	return std::nullopt;
 }
 
-/** The tool a reply parser casts by: a chat-format tool's name and parameter schema. */
-export [[nodiscard]] auto parser_tool(std::string_view definition, Fragments& fragments) -> std::optional<json::Tool> {
-	auto root = fragments.read_copy(definition);
-	auto tool = root.and_then([](auto& inner) {
-		return inner.as_object();
-	});
-	auto function = tool.and_then([](auto& members) {
-		return members.member("function");
-	});
-	auto fields = function.and_then([](auto& inner) {
-		return inner.as_object();
-	});
-	if (!fields) {
-		return std::nullopt;
-	}
-	auto name = std::optional<std::string>{};
-	auto parameters = std::optional<json::JsonText>{};
-	while (true) {
-		auto member = fields->next();
-		if (!member) {
-			return std::nullopt;
-		}
-		if (!*member) {
-			break;
-		}
-		/* PIN(clang-tidy-optional-merged-record): binding the member by name avoids clang-tidy's optional-access crash. */
-		auto& [field_name, field_value] = **member;
-		if (field_name == "name") {
-			auto const read = field_value.as_string();
-			if (!read) {
-				return std::nullopt;
-			}
-			name = std::string{*read};
-		} else if (field_name == "parameters") {
-			auto const kind = field_value.kind();
-			if (kind && *kind == json::Kind::Object) {
-				auto held = field_value.capture();
-				if (!held) {
-					return std::nullopt;
-				}
-				parameters = std::move(*held);
-			}
-		}
-	}
+[[nodiscard]] auto parser_tool_of(json::DomValue const& dom, Fragments& fragments) -> std::optional<json::Tool> {
+	auto const root = as<json::DomObject>(dom);
+	auto const fn = root ? field_as<json::DomObject>(*root, "function") : std::nullopt;
+	auto const name = fn ? field_as<std::string>(*fn, "name") : std::nullopt;
 	if (!name) {
 		return std::nullopt;
 	}
-	return json::Tool{
-	    .name = std::move(*name), .description = std::nullopt, .input = json::FunctionTool{.parameters = std::move(parameters)}};
-}
-
-[[nodiscard]] auto options_of(Value value) -> std::optional<chat::Options> {
-	auto options =
-	    chat::Options{.thinking = chat::Thinking::Enabled, .effort = chat::Effort::XHigh, .past_thinking = chat::PastThinking::Preserved};
-	auto kwargs = value.as_object();
-	while (kwargs) {
-		auto member = kwargs->next();
-		if (!member) {
+	auto parameters = std::optional<json::JsonText>{};
+	if (auto const p = fn->find("parameters"); p && std::holds_alternative<json::DomObject>(p->held)) {
+		auto held = json::JsonText::from(fragments, json::encode_dom(*p, json::DomFormat::Compact));
+		if (!held) {
 			return std::nullopt;
 		}
-		if (!*member) {
-			return options;
-		}
-		/* PIN(clang-tidy-optional-merged-record): binding the member by name avoids clang-tidy's optional-access crash. */
-		auto& [name, field] = **member;
+		parameters = std::move(*held);
+	}
+	return json::Tool{.name = *name, .description = std::nullopt, .input = json::FunctionTool{.parameters = std::move(parameters)}};
+}
+
+export [[nodiscard]] auto parser_tool(std::string_view definition, Fragments& fragments) -> std::optional<json::Tool> {
+	auto const dom = json::parse_dom(fragments, definition, json::RawNumber{});
+	return dom ? parser_tool_of(*dom, fragments) : std::nullopt;
+}
+
+inline constexpr auto effort_names = core::EnumMap<chat::Effort, 4>{{{
+    {"off", chat::Effort::Off}, {"low", chat::Effort::Low}, {"high", chat::Effort::High}, {"xhigh", chat::Effort::XHigh},
+}}};
+static_assert(effort_names.valid_unique());
+
+[[nodiscard]] auto options_of(json::DomValue const& value) -> std::optional<chat::Options> {
+	auto const obj = as<json::DomObject>(value);
+	if (!obj) {
+		return std::nullopt;
+	}
+	auto options = chat::Options{.effort = chat::Effort::High, .past_thinking = chat::PastThinking::Preserved};
+	for (auto const& [name, field] : obj->members) {
 		if (name == "enable_thinking" || name == "preserve_thinking") {
-			auto const flag = field.as_boolean();
+			auto const flag = as<bool>(field);
 			if (!flag) {
 				return std::nullopt;
 			}
 			if (name == "enable_thinking" && !*flag) {
-				options.thinking = chat::Thinking::Disabled;
+				options.effort = chat::Effort::Off;
 			}
 			if (name == "preserve_thinking" && !*flag) {
 				options.past_thinking = chat::PastThinking::Dropped;
 			}
 		} else if (name == "reasoning_effort") {
-			auto const effort = field.as_string();
-			if (!effort) {
+			auto const effort = as<std::string>(field);
+			auto const parsed = effort ? effort_names.parse(*effort) : std::nullopt;
+			if (!parsed) {
 				return std::nullopt;
 			}
-			if (*effort == "low") {
-				options.effort = chat::Effort::Low;
-			} else if (*effort == "medium") {
-				options.effort = chat::Effort::Medium;
-			} else if (*effort == "high") {
-				options.effort = chat::Effort::High;
-			} else if (*effort == "xhigh") {
-				options.effort = chat::Effort::XHigh;
-			} else {
-				return std::nullopt;
-			}
+			options.effort = *parsed;
 		}
 	}
-	return std::nullopt;
+	return options;
 }
 
 export [[nodiscard]] auto template_input(std::string_view body) -> std::optional<TemplateInput> {
 	auto reader = json::Reader<fixture_bounds>::make();
 	auto fragments = Fragments::make();
-	if (!reader || !fragments) {
-		return std::nullopt;
-	}
-	auto root = reader->read_copy(body);
-	auto request = root.and_then([](auto& inner) {
-		return inner.as_object();
-	});
-	if (!request) {
+	auto const dom = reader && fragments ? json::parse_dom(*reader, body, json::RawNumber{}) : std::unexpected(reader ? fragments.error() : reader.error());
+	auto const root = dom ? as<json::DomObject>(*dom) : std::nullopt;
+	if (!root) {
 		return std::nullopt;
 	}
 	auto input = TemplateInput{
-	    .turns = {},
-	    .tools = {},
-	    .options = {.thinking = chat::Thinking::Enabled, .effort = chat::Effort::XHigh, .past_thinking = chat::PastThinking::Preserved},
-	    .parser_tools = {},
+	    .turns = {}, .tools = {}, .options = {.effort = chat::Effort::High, .past_thinking = chat::PastThinking::Preserved}, .parser_tools = {},
 	};
-	while (true) {
-		auto member = request->next();
-		if (!member) {
+	if (auto const v = root->find("messages")) {
+		auto const msgs = as<json::DomArray>(*v);
+		if (!msgs) {
 			return std::nullopt;
 		}
-		if (!*member) {
-			break;
-		}
-		/* PIN(clang-tidy-optional-merged-record): binding the member by name avoids clang-tidy's optional-access crash. */
-		auto& [name, field] = **member;
-		if (name == "messages") {
-			auto messages = field.as_array();
-			while (messages) {
-				auto message = messages->next();
-				if (!message) {
-					return std::nullopt;
-				}
-				if (!*message) {
-					break;
-				}
-				auto turn = turn_of(std::move(**message), *fragments);
-				if (!turn) {
-					return std::nullopt;
-				}
-				input.turns.push_back(std::move(*turn));
-			}
-			if (!messages) {
+		for (auto const& msg : *msgs) {
+			auto turn = turn_of(msg, *fragments);
+			if (!turn) {
 				return std::nullopt;
 			}
-		} else if (name == "tools") {
-			auto tools = field.as_array();
-			while (tools) {
-				auto tool = tools->next();
-				if (!tool) {
-					return std::nullopt;
-				}
-				if (!*tool) {
-					break;
-				}
-				auto held = (*tool)->capture();
-				if (!held) {
-					return std::nullopt;
-				}
-				input.tools.emplace_back(held->text());
-			}
-			if (!tools) {
-				return std::nullopt;
-			}
-		} else if (name == "chat_template_kwargs") {
-			auto options = options_of(std::move(field));
-			if (!options) {
-				return std::nullopt;
-			}
-			input.options = *options;
+			input.turns.push_back(std::move(*turn));
 		}
 	}
-	if (!reader->finish()) {
-		return std::nullopt;
-	}
-	for (auto const& definition : input.tools) {
-		auto tool = parser_tool(definition, *fragments);
-		if (!tool) {
+	if (auto const v = root->find("tools")) {
+		auto const tools = as<json::DomArray>(*v);
+		if (!tools) {
 			return std::nullopt;
 		}
-		input.parser_tools.push_back(std::move(*tool));
+		for (auto const& tool_dom : *tools) {
+			input.tools.push_back(json::encode_dom(tool_dom, json::DomFormat::Compact));
+			auto parsed = parser_tool_of(tool_dom, *fragments);
+			if (!parsed) {
+				return std::nullopt;
+			}
+			input.parser_tools.push_back(std::move(*parsed));
+		}
+	}
+	if (auto const v = root->find("chat_template_kwargs")) {
+		auto options = options_of(*v);
+		if (!options) {
+			return std::nullopt;
+		}
+		input.options = *options;
 	}
 	return input;
 }
 
-/** The tools a parse case's reply answers, as a reply parser takes them. */
 export [[nodiscard]] auto parser_tools(ParseCase const& parse) -> std::optional<std::vector<json::Tool>> {
 	auto fragments = Fragments::make();
 	if (!fragments) {

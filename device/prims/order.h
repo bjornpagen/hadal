@@ -7,11 +7,41 @@
 // no peer atomics.
 #pragma once
 
+#if defined(__CUDA_ARCH__)
 #include "prims/isa.h"
 #include "prims/memory.h"
 #include "prims/sync.h"
+#endif
 
 namespace engine::device::prims {
+
+namespace nvlink {
+struct PeerWitnessGrant;
+}
+
+/** Non-forgeable zero-overhead witness proving a peer's NVLink4 release was observed via `ld.acquire.sys`. */
+class [[nodiscard]] PeerArrived {
+	constexpr PeerArrived() noexcept = default;
+	friend struct PeerInbox;
+	friend struct nvlink::PeerWitnessGrant;
+
+public:
+	constexpr PeerArrived(PeerArrived const&) noexcept = default;
+	constexpr auto operator=(PeerArrived const&) noexcept -> PeerArrived& = default;
+};
+
+/** Non-forgeable zero-overhead witness proving prior peer stores were published via `st.release.sys`. */
+class [[nodiscard]] PeerDrained {
+	constexpr PeerDrained() noexcept = default;
+	friend struct PeerOutbox;
+	friend struct nvlink::PeerWitnessGrant;
+
+public:
+	constexpr PeerDrained(PeerDrained const&) noexcept = default;
+	constexpr auto operator=(PeerDrained const&) noexcept -> PeerDrained& = default;
+};
+
+#if defined(__CUDA_ARCH__)
 
 static_assert(available(isa::scoped_memory_order) && available(isa::scoped_fence));
 
@@ -174,24 +204,28 @@ struct PeerOutbox {
 	}
 
 	/** Releases every chunk this thread pushed, as item `epoch`. */
-	__attribute__((device)) void publish(unsigned long long epoch) const {
+	[[nodiscard]] __attribute__((device)) auto publish(unsigned long long epoch) const -> PeerDrained {
 		flag.publish(epoch);
+		return PeerDrained{};
 	}
 };
 
-/** The peer's receive slots in this card's memory, read after the peer's flag says an item arrived. */
+/** The peer's receive slots in this card's memory, read only with a `PeerArrived` witness from `await`. */
 struct PeerInbox {
 	Chunk const* slots;
 	EpochReader<Scope::System> flag;
 
-	__attribute__((device)) void await(unsigned long long epoch, Backoff backoff) const {
+	[[nodiscard]] __attribute__((device)) auto await(unsigned long long epoch, Backoff backoff) const -> PeerArrived {
 		flag.await(epoch, backoff);
+		return PeerArrived{};
 	}
 
-	/** Slot `index`, read once: evict-first. */
-	[[nodiscard]] __attribute__((device)) auto read(unsigned index, Policy<Eviction::First> policy) const -> Chunk {
+	/** Slot `index`, read once: evict-first, structurally gated on `PeerArrived`. */
+	[[nodiscard]] __attribute__((device)) auto read(unsigned index, Policy<Eviction::First> policy, PeerArrived) const -> Chunk {
 		return load(slots + index, policy);
 	}
 };
+
+#endif
 
 }

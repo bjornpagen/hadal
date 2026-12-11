@@ -5,6 +5,8 @@
 // `engine.prims`) launches with exactly the budget's threads and shared bytes, so neither side can disagree.
 #pragma once
 
+#include "prims/fragment.h"
+
 namespace engine::device::prims {
 
 /** The limits of one sm_86 SM (rtx 3090: 82 of GA102's 84 enabled). Counts, bytes and registers are 32-bit words. */
@@ -63,6 +65,8 @@ struct Budget {
 	int registers_per_thread;
 	int shared_bytes;
 	int blocks_per_sm;
+
+	[[nodiscard]] constexpr auto operator==(Budget const&) const -> bool = default;
 };
 
 /** The first limit a budget breaks, or `Fits`; `static_assert(check(b) == Fit::Fits)` names it in the diagnostic. */
@@ -150,5 +154,56 @@ enum class Fit : unsigned char {
 static_assert(sm86.max_warps_per_sm * sm86.warp_threads == sm86.max_threads_per_sm);
 static_assert(sm86.registers_per_scheduler * sm86.schedulers_per_sm == sm86.registers_per_sm);
 static_assert(sm86.max_shared_per_block + sm86.shared_reserved_per_block == sm86.shared_per_sm);
+
+/** A role: warps [first, first + count) of the block (host- and device-visible for compile-time schedule concepts). */
+template<int first_, int count_>
+struct Warps {
+	static constexpr int first = first_;
+	static constexpr int count = count_;
+	static constexpr int threads = count * 32;
+	static_assert(first >= 0 && count >= 1, "a role is a nonempty range of warps");
+
+#if defined(__CUDA_ARCH__)
+	[[nodiscard]] __attribute__((device)) static auto holds(unsigned warp) -> bool {
+		return warp >= static_cast<unsigned>(first) && warp < static_cast<unsigned>(first + count);
+	}
+
+	/** The warp's index within the role. */
+	[[nodiscard]] __attribute__((device)) static auto rank(unsigned warp) -> unsigned {
+		return warp - static_cast<unsigned>(first);
+	}
+#endif
+};
+
+/** Whether the roles, in order, tile warps [0, budget.threads / 32) without gap or overlap. */
+template<class... Roles>
+[[nodiscard]] consteval auto tiles(Budget const& budget) -> bool {
+	int next = 0;
+	bool contiguous = true;
+	((contiguous = contiguous && Roles::first == next, next += Roles::count), ...);
+	return contiguous && next == warps(budget);
+}
+
+/** Structural contract for any sm_86 kernel schedule: budget fits, SMEM fits budget, named barriers within hardware limit. */
+template<class S>
+concept ValidKernelSchedule = requires {
+	{ auto(S::budget) } -> fragment::detail::SameAs<Budget>;
+	{ +S::smem_bytes } -> fragment::detail::SameAs<int>;
+	{ +S::named_barriers_used } -> fragment::detail::SameAs<int>;
+} && fits(S::budget) && (S::smem_bytes >= 0) && (S::smem_bytes <= S::budget.shared_bytes) &&
+    (S::named_barriers_used >= 0) && (S::named_barriers_used < sm86.named_barriers);
+
+/** Structural contract for a warp-specialized `StageRing` kernel schedule on sm_86. */
+template<class S>
+concept WarpSpecializedSchedule =
+    ValidKernelSchedule<S> &&
+    requires {
+	    typename S::Producers;
+	    typename S::Consumers;
+	    typename S::ActSwizzle;
+	    { +S::stages } -> fragment::detail::SameAs<int>;
+    } && fragment::SwizzleLayout<typename S::ActSwizzle> &&
+    tiles<typename S::Producers, typename S::Consumers>(S::budget) && (S::stages >= 2) &&
+    fragment::conflict_free<typename S::ActSwizzle>();
 
 }

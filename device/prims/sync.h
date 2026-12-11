@@ -132,6 +132,10 @@ struct StageRing {
 	static constexpr unsigned fill_arrivals = fill_arrivals_;
 	static constexpr unsigned drain_arrivals = drain_arrivals_;
 	using Cursor = StageCursor<stages>;
+	using Producer = ProducerCursor<stages>;
+	using Consumer = ConsumerCursor<stages>;
+	using Write = WriteTicket<stages>;
+	using Read = ReadTicket<stages>;
 
 	/** The barriers' storage, a member of the kernel's shared layout. */
 	using Storage = StageBarriers<stages>;
@@ -159,24 +163,39 @@ struct StageRing {
 		}
 	}
 
-	/** The producer: waits until the stage is free to refill. */
-	__attribute__((device)) void await_free(Cursor cursor, Backoff backoff) const {
-		empty(cursor).wait(cursor.empty_parity(), backoff);
+	/** Releases every barrier for reuse; one thread, after every waiter has finished and a block-wide barrier. */
+	__attribute__((device)) void invalidate() const {
+		for (unsigned stage = 0; stage < static_cast<unsigned>(stages); ++stage) {
+			Mbarrier{.address = full_base.plus(8U * stage)}.invalidate();
+			Mbarrier{.address = empty_base.plus(8U * stage)}.invalidate();
+		}
 	}
 
-	/** A consumer: waits until the stage's fill has landed. */
-	__attribute__((device)) void await_filled(Cursor cursor, Backoff backoff) const {
-		full(cursor).wait(cursor.full_parity(), backoff);
+	/** Linear producer typestate: awaits a free stage and grants an exclusive `WriteTicket` for it. */
+	[[nodiscard]] __attribute__((device, always_inline)) auto acquire_write(Producer&& cursor, Backoff backoff) const -> Write {
+		empty(cursor.inner_).wait(cursor.inner_.empty_parity(), backoff);
+		return Write{cursor.inner_};
 	}
 
-	/** The producer thread's arrival: completes when the copies it issued for this stage land. */
-	__attribute__((device)) void filled_on_copies(Cursor cursor) const {
-		full(cursor).arrive_on_copies();
+	/** Linear producer typestate: binds prior `cp.async` copies to the stage's full barrier and advances the cursor. */
+	[[nodiscard]] __attribute__((device, always_inline)) auto commit_filled(Write&& ticket) const -> Producer {
+		full(ticket.inner_).arrive_on_copies();
+		return Producer{ticket.inner_.next()};
 	}
 
-	/** A consumer is done reading the stage. */
-	__attribute__((device)) void drained(Cursor cursor) const {
-		empty(cursor).arrive();
+	/** Linear consumer typestate: awaits a filled stage and grants a `ReadTicket` for it. */
+	[[nodiscard]] __attribute__((device, always_inline)) auto acquire_read(Consumer&& cursor, Backoff backoff) const -> Read {
+		full(cursor.inner_).wait(cursor.inner_.full_parity(), backoff);
+		return Read{cursor.inner_};
+	}
+
+	/** Linear consumer typestate: reconverges the warp, arrives once on lane 0, and advances the consumer cursor. */
+	[[nodiscard]] __attribute__((device, always_inline)) auto release_drained_warp(Read&& ticket, unsigned lane_id) const -> Consumer {
+		sync_warp();
+		if (lane_id == 0U) {
+			empty(ticket.inner_).arrive();
+		}
+		return Consumer{ticket.inner_.next()};
 	}
 };
 

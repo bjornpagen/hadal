@@ -9,7 +9,7 @@ import :stream;
 
 namespace engine::driver {
 
-/** What a finished transfer hands back: both owners, and whether the copy happened. */
+/** Finished transfer outcome: both moved-in owners plus whether the copy succeeded. */
 export template<class Destination, class Source>
 struct Delivered {
 	Destination destination;
@@ -20,21 +20,15 @@ struct Delivered {
 export class Context;
 
 /**
- * An asynchronous copy in flight, holding both of its buffers. The copy reads and writes them after the call that
- * enqueued it has returned, so the buffers are moved in when it is enqueued and handed back only once its completion
- * event has fired: a buffer cannot be freed, reused or written by the host under a running copy, because nothing else
- * holds it. Destroying a transfer whose copy is still running is an invariant violation; once complete, dropping it
- * frees both buffers.
- *
- * A transfer whose copy could not be enqueued is complete at once, with the failure, and still hands both buffers
- * back: enqueueing never loses an owner.
+ * In-flight async copy owning both buffers until its completion event fires, preventing host use or deallocation under
+ * active DMA. Destroying a still-pending transfer is an invariant violation; failed enqueues finish immediately and
+ * still return both owners.
  */
 export template<class Destination, class Source>
 class Transfer {
 public:
 	Transfer(Transfer const&) = delete;
 	auto operator=(Transfer const&) -> Transfer& = delete;
-
 	Transfer(Transfer&& other) noexcept : owners_{std::exchange(other.owners_, std::nullopt)}, progress_{std::move(other.progress_)} {}
 
 	auto operator=(Transfer&& other) noexcept -> Transfer& {
@@ -50,7 +44,6 @@ public:
 		}
 	}
 
-	/** Whether the copy has finished (or failed); a failed query ends the copy with that failure. */
 	[[nodiscard]] auto poll() -> EventState {
 		auto const* const event = std::get_if<Event>(&progress_);
 		if (event == nullptr) {
@@ -64,19 +57,11 @@ public:
 		return *state;
 	}
 
-	/** Polls until the copy has finished or `deadline` passes; the state when it stopped. */
 	[[nodiscard]] auto wait_until(std::chrono::steady_clock::time_point deadline) -> EventState {
-		constexpr auto interval = std::chrono::microseconds{50};
-		for (;;) {
-			auto const state = poll();
-			if (state == EventState::Complete || std::chrono::steady_clock::now() >= deadline) {
-				return state;
-			}
-			std::this_thread::sleep_until(std::min(std::chrono::steady_clock::now() + interval, deadline));
-		}
+		return poll_until(
+		    deadline, [&] { return poll(); }, [](EventState state) { return state == EventState::Complete; });
 	}
 
-	/** Both buffers and the copy's outcome once it has finished; nullopt while it runs or after they were taken. */
 	[[nodiscard]] auto try_finish() -> std::optional<Delivered<Destination, Source>> {
 		if (!owners_ || poll() == EventState::Pending) {
 			return std::nullopt;

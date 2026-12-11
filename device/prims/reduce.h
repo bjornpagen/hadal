@@ -7,6 +7,7 @@
 #pragma once
 
 #include "prims/isa.h"
+#include "prims/thread.h"
 
 namespace engine::device::prims {
 
@@ -26,6 +27,14 @@ inline constexpr unsigned full_warp = 0xffffffffU;
 [[nodiscard]] __attribute__((device)) inline auto broadcast(unsigned value, unsigned source) -> unsigned {
 	unsigned received = 0;
 	asm volatile("shfl.sync.idx.b32 %0, %1, %2, 0x1f, 0xffffffff;" : "=r"(received) : "r"(value), "r"(source));
+	return received;
+}
+
+/** Lane `lane - delta`'s value (clamped at 0 for `lane < delta`); used for warp Hillis-Steele scans. */
+[[nodiscard]] __attribute__((device)) inline auto shuffle_up(unsigned value, unsigned delta) -> unsigned {
+	unsigned received = 0;
+	// Why ptx: the shuffle builtins are gated at ptx 9.3.
+	asm volatile("shfl.sync.up.b32 %0, %1, %2, 0x0, 0xffffffff;" : "=r"(received) : "r"(value), "r"(delta));
 	return received;
 }
 
@@ -98,6 +107,57 @@ inline constexpr unsigned full_warp = 0xffffffffU;
 		most = __builtin_fmaxf(most, partner);
 	}
 	return most;
+}
+
+/**
+ * Deterministic block-wide FP32 sum across `Warps` warps using `warp_scratch[Warps]`: reduces each warp via butterfly
+ * shuffle, then sums warps in strict ascending index order `0..Warps-1` so result bits are independent of scheduling.
+ */
+template<unsigned Warps, class Sync>
+[[nodiscard]] __attribute__((device, always_inline)) inline auto block_sum_f32(float value, float* warp_scratch, Sync& sync)
+    -> float {
+	static_assert(Warps >= 1U && Warps <= 32U, "block_sum_f32 supports 1..32 warps");
+	float const wsum = warp_sum(value);
+	if constexpr (Warps == 1U) {
+		return wsum;
+	} else {
+		if (lane() == 0U) {
+			warp_scratch[warp_in_block()] = wsum;
+		}
+		sync.sync();
+		float total = 0.0F;
+#pragma unroll
+		for (unsigned w = 0U; w < Warps; ++w) {
+			total += warp_scratch[w];
+		}
+		sync.sync();
+		return total;
+	}
+}
+
+/**
+ * Deterministic block-wide FP32 maximum across `Warps` warps using `warp_scratch[Warps]` in strict ascending warp order.
+ */
+template<unsigned Warps, class Sync>
+[[nodiscard]] __attribute__((device, always_inline)) inline auto block_max_f32(float value, float* warp_scratch, Sync& sync)
+    -> float {
+	static_assert(Warps >= 1U && Warps <= 32U, "block_max_f32 supports 1..32 warps");
+	float const wmax = warp_max(value);
+	if constexpr (Warps == 1U) {
+		return wmax;
+	} else {
+		if (lane() == 0U) {
+			warp_scratch[warp_in_block()] = wmax;
+		}
+		sync.sync();
+		float best = warp_scratch[0];
+#pragma unroll
+		for (unsigned w = 1U; w < Warps; ++w) {
+			best = __builtin_fmaxf(best, warp_scratch[w]);
+		}
+		sync.sync();
+		return best;
+	}
 }
 
 }

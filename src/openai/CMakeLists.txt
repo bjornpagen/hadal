@@ -9,7 +9,6 @@ target_sources(engine_openai PUBLIC FILE_SET CXX_MODULES FILES
 	validate.cc
 	assembly.cc
 	stream.cc
-	chat_session.cc
 	routes.cc
 	service.cc
 )

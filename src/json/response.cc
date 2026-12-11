@@ -3,94 +3,36 @@ export module engine.json:response;
 
 import std;
 import engine.core;
-import :text;
+import :core;
 import :write;
-import :request;
+import :schema;
 
-/**
- * The openai Responses objects as the engine writes them: one whole `response`, the events of a streamed one, the
- * input items of a stored one, and a deletion. Each is appended to a caller's bounded buffer whole or not at all,
- * or encoded into a string of exactly its size; the http layer frames events.
- */
+/** OpenAI Responses wire types and bounded writers (whole responses, SSE stream events, input item lists, deletions). */
 namespace engine::json {
 
-export enum class ItemStatus : std::uint8_t {
-	InProgress,
-	Completed,
-	Incomplete,
-};
+export enum class ItemStatus : std::uint8_t { InProgress, Completed, Incomplete };
+export enum class ResponseStatus : std::uint8_t { InProgress, Completed, Incomplete };
+export enum class Lifecycle : std::uint8_t { Created, InProgress, Completed, Incomplete };
+export enum class PartKind : std::uint8_t { OutputText, ReasoningText };
+export enum class Stream : std::uint8_t { OutputText, ReasoningText, Arguments, CustomInput };
 
-[[nodiscard]] constexpr auto spelling(ItemStatus status) -> std::string_view {
-	switch (status) {
-	case ItemStatus::InProgress:
-		return "in_progress";
-	case ItemStatus::Completed:
-		return "completed";
-	case ItemStatus::Incomplete:
-		return "incomplete";
-	}
-	std::unreachable();
-}
-
-export struct ReasoningOutput {
-	std::string id;
-	std::string text;
-	ItemStatus status;
-
-	[[nodiscard]] auto operator==(ReasoningOutput const&) const -> bool = default;
-};
-
-export struct MessageOutput {
-	std::string id;
-	std::string text;
-	ItemStatus status;
-
-	[[nodiscard]] auto operator==(MessageOutput const&) const -> bool = default;
-};
-
-export struct FunctionCallOutput {
-	std::string id;
-	std::string call_id;
-	std::string name;
-	std::string arguments;
-	ItemStatus status;
-
-	[[nodiscard]] auto operator==(FunctionCallOutput const&) const -> bool = default;
-};
-
-/** The sdk's custom tool call has no status. */
-export struct CustomCallOutput {
-	std::string id;
-	std::string call_id;
-	std::string name;
-	std::string input;
-
-	[[nodiscard]] auto operator==(CustomCallOutput const&) const -> bool = default;
-};
-
+export struct ReasoningOutput { std::string id; std::string text; ItemStatus status; [[nodiscard]] auto operator==(ReasoningOutput const&) const -> bool = default; };
+export struct MessageOutput { std::string id; std::string text; ItemStatus status; [[nodiscard]] auto operator==(MessageOutput const&) const -> bool = default; };
+export struct FunctionCallOutput { std::string id; std::string call_id; std::string name; std::string arguments; ItemStatus status; [[nodiscard]] auto operator==(FunctionCallOutput const&) const -> bool = default; };
+export struct CustomCallOutput { std::string id; std::string call_id; std::string name; std::string input; [[nodiscard]] auto operator==(CustomCallOutput const&) const -> bool = default; };
 export using OutputItem = std::variant<ReasoningOutput, MessageOutput, FunctionCallOutput, CustomCallOutput>;
 
-/** Token counts; the total is written, never held. Cached tokens are part of the input's, reasoning of the output's. */
+/** Token counts; total is derived on write. Cached counts are part of input, reasoning of output. */
 export struct Usage {
 	std::uint64_t input_tokens;
 	std::uint64_t cached_tokens;
 	std::uint64_t output_tokens;
 	std::uint64_t reasoning_tokens;
-
 	[[nodiscard]] auto operator==(Usage const&) const -> bool = default;
 };
 
-/** `in_progress` only while a stream opens; a finished response ran to its end or out of budget. */
-export enum class ResponseStatus : std::uint8_t {
-	InProgress,
-	Completed,
-	Incomplete,
-};
-
-/** A `response`, and the request members it echoes. */
 export struct Response {
 	std::string id;
-	/** Unix seconds. */
 	std::int64_t created_at;
 	std::optional<std::int64_t> completed_at;
 	ResponseStatus status;
@@ -107,263 +49,197 @@ export struct Response {
 	std::optional<std::int64_t> max_output_tokens;
 	std::optional<std::string> previous_response_id;
 	Storage storage;
-	/** Absent until the response finishes. */
 	std::optional<Usage> usage;
-
 	[[nodiscard]] auto operator==(Response const&) const -> bool = default;
 };
 
-/** An input item as a stored response keeps it: with the id the input items list shows. */
-export struct StoredInput {
-	std::string id;
-	InputItem item;
+export struct StoredInput { std::string id; InputItem item; [[nodiscard]] auto operator==(StoredInput const&) const -> bool = default; };
+export struct Failure { std::string_view code; std::string_view message; };
+export struct ResponseEvent { Lifecycle lifecycle; Response const& response; };
+export struct FailedEvent { Response const& response; Failure failure; };
+export struct ItemAdded { std::uint32_t output_index; OutputItem const& item; };
+export struct ItemDone { std::uint32_t output_index; OutputItem const& item; };
+export struct PartAdded { std::string_view item_id; std::uint32_t output_index; PartKind kind; };
+export struct PartDone { std::string_view item_id; std::uint32_t output_index; PartKind kind; std::string_view text; };
+export struct TextDelta { Stream stream; std::string_view item_id; std::uint32_t output_index; std::string_view delta; };
+export struct TextDone { Stream stream; std::string_view item_id; std::uint32_t output_index; std::string_view text; };
+export struct ErrorEvent { std::string_view code; std::string_view message; std::optional<std::string_view> param; };
 
-	[[nodiscard]] auto operator==(StoredInput const&) const -> bool = default;
-};
+export using StreamEvent =
+    std::variant<ResponseEvent, FailedEvent, ItemAdded, ItemDone, PartAdded, PartDone, TextDelta, TextDone, ErrorEvent>;
 
-[[nodiscard]] constexpr auto spelling(Effort effort) -> std::string_view {
-	switch (effort) {
-	case Effort::None:
-		return "none";
-	case Effort::Low:
-		return "low";
-	case Effort::Medium:
-		return "medium";
-	case Effort::High:
-		return "high";
-	case Effort::XHigh:
-		return "xhigh";
-	}
-	std::unreachable();
+inline constexpr auto item_status_names = core::EnumMap<ItemStatus, 3>{{{
+    {"in_progress", ItemStatus::InProgress}, {"completed", ItemStatus::Completed}, {"incomplete", ItemStatus::Incomplete},
+}}};
+inline constexpr auto response_status_names = core::EnumMap<ResponseStatus, 3>{{{
+    {"in_progress", ResponseStatus::InProgress}, {"completed", ResponseStatus::Completed}, {"incomplete", ResponseStatus::Incomplete},
+}}};
+inline constexpr auto lifecycle_names = core::EnumMap<Lifecycle, 4>{{{
+    {"response.created", Lifecycle::Created}, {"response.in_progress", Lifecycle::InProgress},
+    {"response.completed", Lifecycle::Completed}, {"response.incomplete", Lifecycle::Incomplete},
+}}};
+
+enum class StreamScope : std::uint8_t { Part, Item };
+struct StreamMeta { std::string_view delta; std::string_view done; std::string_view member; StreamScope scope; };
+
+inline constexpr auto stream_meta = std::array<StreamMeta, 4>{{
+    {.delta = "response.output_text.delta", .done = "response.output_text.done", .member = "text", .scope = StreamScope::Part},
+    {.delta = "response.reasoning_text.delta", .done = "response.reasoning_text.done", .member = "text", .scope = StreamScope::Part},
+    {.delta = "response.function_call_arguments.delta", .done = "response.function_call_arguments.done", .member = "arguments", .scope = StreamScope::Item},
+    {.delta = "response.custom_tool_call_input.delta", .done = "response.custom_tool_call_input.done", .member = "input", .scope = StreamScope::Item},
+}};
+static_assert(item_status_names.valid_unique() && response_status_names.valid_unique() && lifecycle_names.valid_unique());
+static_assert(std::to_underlying(Stream::CustomInput) + 1 == stream_meta.size());
+
+auto check_usage_invariants(Usage const& usage) -> void {
+	core::invariant(usage.cached_tokens <= usage.input_tokens && usage.reasoning_tokens <= usage.output_tokens);
+	core::invariant(usage.output_tokens <= std::numeric_limits<std::uint64_t>::max() - usage.input_tokens);
 }
 
-[[nodiscard]] constexpr auto spelling(ResponseStatus status) -> std::string_view {
-	switch (status) {
-	case ResponseStatus::InProgress:
-		return "in_progress";
-	case ResponseStatus::Completed:
-		return "completed";
-	case ResponseStatus::Incomplete:
-		return "incomplete";
-	}
-	std::unreachable();
-}
-
-[[nodiscard]] constexpr auto spelling(Role role) -> std::string_view {
-	switch (role) {
-	case Role::User:
-		return "user";
-	case Role::Assistant:
-		return "assistant";
-	case Role::System:
-		return "system";
-	case Role::Developer:
-		return "developer";
-	}
-	std::unreachable();
-}
-
-/** How much of an item a write shows: an item just added has no content yet, as the sdk's `added` events show it. */
-enum class Shown : std::uint8_t {
-	Opening,
-	Whole,
-};
+enum class Shown : std::uint8_t { Opening, Whole };
 
 template<Sink O>
-struct WriteItem {
-	Members<O>& item;
-	Shown shown;
-
-	auto status(ItemStatus status) const -> void {
-		item.string("status", shown == Shown::Opening ? spelling(ItemStatus::InProgress) : spelling(status));
+auto put_content_part(Members<O>& part, PartKind kind, std::string_view text) -> void {
+	part.string("type", kind == PartKind::OutputText ? "output_text" : "reasoning_text");
+	part.string("text", text);
+	if (kind == PartKind::OutputText) {
+		part.array("annotations", [](Elements<O>&) {});
+		part.array("logprobs", [](Elements<O>&) {});
 	}
+}
 
-	auto operator()(ReasoningOutput const& reasoning) const -> void {
-		item.string("id", reasoning.id);
-		item.string("type", "reasoning");
-		item.array("summary", [](Elements<O>&) {});
-		item.array("content", [&](Elements<O>& parts) {
-			if (shown == Shown::Whole) {
-				parts.object([&](Members<O>& part) {
-					part.string("type", "reasoning_text");
-					part.string("text", reasoning.text);
-				});
-			}
-		});
-		status(reasoning.status);
+template<Sink O>
+auto put_call_fields(Members<O>& item, std::string_view type, std::string_view call_id, std::string_view name, std::string_view key,
+                     std::string_view payload, std::optional<ItemStatus> status) -> void {
+	item.string("type", type);
+	item.string("call_id", call_id);
+	item.string("name", name);
+	item.string(key, payload);
+	if (status) {
+		item.string("status", item_status_names.name(*status));
 	}
+}
 
-	auto operator()(MessageOutput const& message) const -> void {
-		item.string("id", message.id);
-		item.string("type", "message");
-		item.string("role", "assistant");
-		status(message.status);
-		item.array("content", [&](Elements<O>& parts) {
-			if (shown == Shown::Whole) {
-				parts.object([&](Members<O>& part) {
-					part.string("type", "output_text");
-					part.string("text", message.text);
-					part.array("annotations", [](Elements<O>&) {});
-					part.array("logprobs", [](Elements<O>&) {});
-				});
-			}
-		});
-	}
-
-	auto operator()(FunctionCallOutput const& call) const -> void {
-		item.string("id", call.id);
-		item.string("type", "function_call");
-		item.string("call_id", call.call_id);
-		item.string("name", call.name);
-		item.string("arguments", shown == Shown::Opening ? std::string_view{} : std::string_view{call.arguments});
-		status(call.status);
-	}
-
-	auto operator()(CustomCallOutput const& call) const -> void {
-		item.string("id", call.id);
-		item.string("type", "custom_tool_call");
-		item.string("call_id", call.call_id);
-		item.string("name", call.name);
-		item.string("input", shown == Shown::Opening ? std::string_view{} : std::string_view{call.input});
-	}
-};
+template<Sink O>
+auto put_output_item(Members<O>& item, OutputItem const& output, Shown shown) -> void {
+	auto const whole = shown == Shown::Whole;
+	auto const status = [whole](ItemStatus s) { return whole ? s : ItemStatus::InProgress; };
+	auto const payload = [whole](std::string_view text) { return whole ? text : std::string_view{}; };
+	core::match(
+	    output,
+	    [&](ReasoningOutput const& r) {
+		    item.string("id", r.id);
+		    item.string("type", "reasoning");
+		    item.array("summary", [](Elements<O>&) {});
+		    item.array("content", [&](Elements<O>& parts) {
+			    if (whole) {
+				    parts.object([&](Members<O>& part) { put_content_part(part, PartKind::ReasoningText, r.text); });
+			    }
+		    });
+		    item.string("status", item_status_names.name(status(r.status)));
+	    },
+	    [&](MessageOutput const& m) {
+		    item.string("id", m.id);
+		    item.string("type", "message");
+		    item.string("role", "assistant");
+		    item.string("status", item_status_names.name(status(m.status)));
+		    item.array("content", [&](Elements<O>& parts) {
+			    if (whole) {
+				    parts.object([&](Members<O>& part) { put_content_part(part, PartKind::OutputText, m.text); });
+			    }
+		    });
+	    },
+	    [&](FunctionCallOutput const& c) {
+		    item.string("id", c.id);
+		    put_call_fields(item, "function_call", c.call_id, c.name, "arguments", payload(c.arguments), status(c.status));
+	    },
+	    [&](CustomCallOutput const& c) {
+		    item.string("id", c.id);
+		    put_call_fields(item, "custom_tool_call", c.call_id, c.name, "input", payload(c.input), std::nullopt);
+	    });
+}
 
 template<Sink O>
 auto put_tool(Elements<O>& tools, Tool const& tool) -> void {
 	tools.object([&tool](Members<O>& written) {
-		if (auto const function = core::alternative<FunctionTool>(tool.input)) {
-			written.string("type", "function");
-			written.string("name", tool.name);
-			if (tool.description) {
-				written.string("description", *tool.description);
-			} else {
-				written.null("description");
-			}
-			if (function->parameters) {
-				written.json("parameters", *function->parameters);
-			} else {
-				written.null("parameters");
-			}
-			// Every function tool is enforced, so the effective strictness is always true.
-			written.boolean("strict", true);
-			return;
-		}
-		auto const& custom = std::get<CustomTool>(tool.input);
-		written.string("type", "custom");
-		written.string("name", tool.name);
-		if (tool.description) {
-			written.string("description", *tool.description);
-		}
-		written.object("format", [&custom](Members<O>& format) {
-			if (!custom.grammar) {
-				format.string("type", "text");
-				return;
-			}
-			format.string("type", "grammar");
-			format.string("syntax", custom.grammar->syntax == GrammarSyntax::Lark ? "lark" : "regex");
-			format.string("definition", custom.grammar->definition);
-		});
+		core::match(
+		    tool.input,
+		    [&](FunctionTool const& fn) {
+			    written.string("type", "function");
+			    written.string("name", tool.name);
+			    written.nullable("description", tool.description);
+			    written.nullable("parameters", fn.parameters);
+			    written.boolean("strict", true);
+		    },
+		    [&](CustomTool const& custom) {
+			    written.string("type", "custom");
+			    written.string("name", tool.name);
+			    if (tool.description) {
+				    written.string("description", *tool.description);
+			    }
+			    written.object("format", [&custom](Members<O>& format) {
+				    if (!custom.grammar) {
+					    format.string("type", "text");
+					    return;
+				    }
+				    format.string("type", "grammar");
+				    format.string("syntax", grammar_syntax_names.name(custom.grammar->syntax));
+				    format.string("definition", custom.grammar->definition);
+			    });
+		    });
 	});
 }
 
 template<Sink O>
 auto put_tool_choice(Members<O>& members, ToolChoice const& choice) -> void {
-	if (auto const mode = core::alternative<ToolChoiceMode>(choice)) {
-		auto constexpr modes = std::array<std::string_view, 3>{"none", "auto", "required"};
-		members.string("tool_choice", modes[std::to_underlying(*mode)]);
-		return;
-	}
-	members.object("tool_choice", [&choice](Members<O>& forced) {
-		if (auto const function = core::alternative<ForcedFunction>(choice)) {
-			forced.string("type", "function");
-			forced.string("name", function->name);
-		} else {
-			forced.string("type", "custom");
-			forced.string("name", std::get<ForcedCustom>(choice).name);
-		}
-	});
+	auto const put_forced = [&](std::string_view type, std::string_view name) {
+		members.object("tool_choice", [type, name](Members<O>& f) { f.string("type", type); f.string("name", name); });
+	};
+	core::match(
+	    choice,
+	    [&](ToolChoiceMode mode) { members.string("tool_choice", tool_choice_names.name(mode)); },
+	    [&](ForcedFunction const& fn) { put_forced("function", fn.name); },
+	    [&](ForcedCustom const& custom) { put_forced("custom", custom.name); });
 }
 
 template<Sink O>
 auto put_format(Members<O>& text, TextFormat const& format) -> void {
 	text.object("format", [&format](Members<O>& written) {
-		if (auto const mode = core::alternative<TextFormatMode>(format)) {
-			written.string("type", *mode == TextFormatMode::Text ? "text" : "json_object");
-			return;
-		}
-		auto const& schema = std::get<JsonSchemaFormat>(format);
-		written.string("type", "json_schema");
-		written.string("name", schema.name);
-		if (schema.description) {
-			written.string("description", *schema.description);
-		}
-		written.json("schema", schema.schema);
-		written.boolean("strict", true);
+		core::match(
+		    format,
+		    [&](TextFormatMode mode) { written.string("type", text_format_names.name(mode)); },
+		    [&](JsonSchemaFormat const& schema) {
+			    written.string("type", "json_schema");
+			    written.string("name", schema.name);
+			    if (schema.description) {
+				    written.string("description", *schema.description);
+			    }
+			    written.json("schema", schema.schema);
+			    written.boolean("strict", true);
+		    });
 	});
 	text.string("verbosity", "medium");
 }
 
 template<Sink O>
-auto put_usage(Members<O>& members, Usage const& usage) -> void {
-	core::invariant(usage.cached_tokens <= usage.input_tokens && usage.reasoning_tokens <= usage.output_tokens);
-	core::invariant(usage.output_tokens <= std::numeric_limits<std::uint64_t>::max() - usage.input_tokens);
-	members.object("usage", [&usage](Members<O>& inner) {
-		inner.integer("input_tokens", usage.input_tokens);
-		inner.object("input_tokens_details", [&usage](Members<O>& details) {
-			details.integer("cached_tokens", usage.cached_tokens);
-			// There are no explicit cache breakpoints, so nothing is written to a cache on the client's request.
-			details.integer("cache_write_tokens", 0);
-		});
-		inner.integer("output_tokens", usage.output_tokens);
-		inner.object("output_tokens_details", [&usage](Members<O>& details) {
-			details.integer("reasoning_tokens", usage.reasoning_tokens);
-		});
-		inner.integer("total_tokens", usage.input_tokens + usage.output_tokens);
-	});
-}
-
-/**
- * Why a response being streamed failed: the sdk's `ResponseError`, whose `code` is one of the sdk's error codes. Only
- * the `response.failed` event writes one; a failed response is never stored or answered whole.
- */
-export struct Failure {
-	std::string_view code;
-	std::string_view message;
-};
-
-/** Writes `response`, as its own status has it, or as failed when `failure` is present. */
-template<Sink O>
 auto put_response(Members<O>& members, Response const& response, std::optional<Failure> failure) -> void {
 	members.string("id", response.id);
 	members.string("object", "response");
 	members.integer("created_at", response.created_at);
-	if (response.completed_at) {
-		members.integer("completed_at", *response.completed_at);
-	} else {
-		members.null("completed_at");
-	}
+	members.nullable("completed_at", response.completed_at);
 	if (failure) {
 		members.string("status", "failed");
-		members.object("error", [&failure](Members<O>& error) {
-			error.string("code", failure->code);
-			error.string("message", failure->message);
-		});
+		members.object("error", [&failure](Members<O>& err) { err.string("code", failure->code); err.string("message", failure->message); });
 	} else {
-		members.string("status", spelling(response.status));
+		members.string("status", response_status_names.name(response.status));
 		members.null("error");
 	}
 	if (!failure && response.status == ResponseStatus::Incomplete) {
-		members.object("incomplete_details", [](Members<O>& details) {
-			details.string("reason", "max_output_tokens");
-		});
+		members.object("incomplete_details", [](Members<O>& d) { d.string("reason", "max_output_tokens"); });
 	} else {
 		members.null("incomplete_details");
 	}
-	if (response.instructions) {
-		members.string("instructions", *response.instructions);
-	} else {
-		members.null("instructions");
-	}
+	members.nullable("instructions", response.instructions);
 	members.object("metadata", [&response](Members<O>& pairs) {
 		for (auto const& pair : response.metadata) {
 			pairs.string(pair.key, pair.value);
@@ -372,9 +248,7 @@ auto put_response(Members<O>& members, Response const& response, std::optional<F
 	members.string("model", response.model);
 	members.array("output", [&response](Elements<O>& items) {
 		for (auto const& item : response.output) {
-			items.object([&item](Members<O>& written) {
-				std::visit(WriteItem<O>{.item = written, .shown = Shown::Whole}, item);
-			});
+			items.object([&item](Members<O>& written) { put_output_item(written, item, Shown::Whole); });
 		}
 	});
 	members.boolean("parallel_tool_calls", true);
@@ -387,419 +261,150 @@ auto put_response(Members<O>& members, Response const& response, std::optional<F
 	});
 	members.real("top_p", response.top_p);
 	members.boolean("background", false);
-	if (response.max_output_tokens) {
-		members.integer("max_output_tokens", *response.max_output_tokens);
-	} else {
-		members.null("max_output_tokens");
-	}
-	if (response.previous_response_id) {
-		members.string("previous_response_id", *response.previous_response_id);
-	} else {
-		members.null("previous_response_id");
-	}
-	members.object("reasoning", [&response](Members<O>& reasoning) {
-		reasoning.string("effort", spelling(response.effort));
-		reasoning.null("summary");
-	});
+	members.nullable("max_output_tokens", response.max_output_tokens);
+	members.nullable("previous_response_id", response.previous_response_id);
+	members.object("reasoning", [&response](Members<O>& r) { r.string("effort", effort_names.name(response.effort)); r.null("summary"); });
 	members.string("service_tier", "default");
 	members.boolean("store", response.storage == Storage::Stored);
-	members.object("text", [&response](Members<O>& text) {
-		put_format(text, response.format);
-	});
+	members.object("text", [&response](Members<O>& text) { put_format(text, response.format); });
 	members.integer("top_logprobs", 0);
 	members.string("truncation", "disabled");
 	if (response.usage) {
-		put_usage(members, *response.usage);
+		auto const& u = *response.usage;
+		check_usage_invariants(u);
+		members.object("usage", [&u](Members<O>& inner) {
+			inner.integer("input_tokens", u.input_tokens);
+			inner.object("input_tokens_details", [&u](Members<O>& d) { d.integer("cached_tokens", u.cached_tokens); d.integer("cache_write_tokens", 0); });
+			inner.integer("output_tokens", u.output_tokens);
+			inner.object("output_tokens_details", [&u](Members<O>& d) { d.integer("reasoning_tokens", u.reasoning_tokens); });
+			inner.integer("total_tokens", u.input_tokens + u.output_tokens);
+		});
 	} else {
 		members.null("usage");
 	}
 }
 
-/** Appends a whole response's JSON. */
+template<Sink O>
+auto put_event(Members<O>& members, StreamEvent const& event, std::uint64_t sequence) -> void {
+	auto const put_resp = [&](std::string_view type, Response const& resp, std::optional<Failure> fail) {
+		members.string("type", type);
+		members.object("response", [&](Members<O>& r) { put_response(r, resp, fail); });
+	};
+	auto const put_item = [&](std::string_view type, std::uint32_t idx, OutputItem const& item, Shown shown) {
+		members.string("type", type);
+		members.integer("output_index", idx);
+		members.object("item", [&](Members<O>& written) { put_output_item(written, item, shown); });
+	};
+	auto const put_part = [&](std::string_view type, std::string_view id, std::uint32_t idx, PartKind kind, std::string_view text) {
+		members.string("type", type);
+		members.string("item_id", id);
+		members.integer("output_index", idx);
+		members.integer("content_index", 0);
+		members.object("part", [kind, text](Members<O>& part) { put_content_part(part, kind, text); });
+	};
+	auto const put_text = [&](Stream stream, std::string_view type, std::string_view id, std::uint32_t idx, std::string_view key,
+	                          std::string_view text) {
+		members.string("type", type);
+		members.string("item_id", id);
+		members.integer("output_index", idx);
+		if (stream_meta[std::to_underlying(stream)].scope == StreamScope::Part) {
+			members.integer("content_index", 0);
+		}
+		members.string(key, text);
+		if (stream == Stream::OutputText) {
+			members.array("logprobs", [](Elements<O>&) {});
+		}
+	};
+	core::match(
+	    event,
+	    [&](ResponseEvent const& e) { put_resp(lifecycle_names.name(e.lifecycle), e.response, std::nullopt); },
+	    [&](FailedEvent const& e) { put_resp("response.failed", e.response, e.failure); },
+	    [&](ItemAdded const& e) { put_item("response.output_item.added", e.output_index, e.item, Shown::Opening); },
+	    [&](ItemDone const& e) { put_item("response.output_item.done", e.output_index, e.item, Shown::Whole); },
+	    [&](PartAdded const& e) { put_part("response.content_part.added", e.item_id, e.output_index, e.kind, {}); },
+	    [&](PartDone const& e) { put_part("response.content_part.done", e.item_id, e.output_index, e.kind, e.text); },
+	    [&](TextDelta const& e) { put_text(e.stream, stream_meta[std::to_underlying(e.stream)].delta, e.item_id, e.output_index, "delta", e.delta); },
+	    [&](TextDone const& e) {
+		    auto const& meta = stream_meta[std::to_underlying(e.stream)];
+		    put_text(e.stream, meta.done, e.item_id, e.output_index, meta.member, e.text);
+	    },
+	    [&](ErrorEvent const& e) {
+		    members.string("type", "error");
+		    members.string("code", e.code);
+		    members.string("message", e.message);
+		    members.nullable("param", e.param);
+	    });
+	members.integer("sequence_number", sequence);
+}
+
+template<Sink O>
+auto put_stored_input(Members<O>& item, InputItem const& input) -> void {
+	auto const put_output = [&](std::string_view type, std::string_view call_id, std::string_view output, std::optional<ItemStatus> status) {
+		item.string("type", type);
+		item.string("call_id", call_id);
+		item.string("output", output);
+		if (status) {
+			item.string("status", item_status_names.name(*status));
+		}
+	};
+	core::match(
+	    input,
+	    [&](MessageItem const& m) {
+		    item.string("type", "message");
+		    item.string("role", role_names.name(m.role));
+		    item.string("status", "completed");
+		    item.array("content", [&m](Elements<O>& parts) {
+			    parts.object([&m](Members<O>& part) {
+				    part.string("type", m.role == Role::Assistant ? "output_text" : "input_text");
+				    part.string("text", m.text);
+				    if (m.role == Role::Assistant) {
+					    part.array("annotations", [](Elements<O>&) {});
+				    }
+			    });
+		    });
+	    },
+	    [&](FunctionCallItem const& c) { put_call_fields(item, "function_call", c.call_id, c.name, "arguments", c.arguments.text(), ItemStatus::Completed); },
+	    [&](FunctionOutputItem const& o) { put_output("function_call_output", o.call_id, o.output, ItemStatus::Completed); },
+	    [&](CustomCallItem const& c) { put_call_fields(item, "custom_tool_call", c.call_id, c.name, "input", c.input, std::nullopt); },
+	    [&](CustomOutputItem const& o) { put_output("custom_tool_call_output", o.call_id, o.output, std::nullopt); },
+	    [&](ReasoningItem const& r) {
+		    item.string("type", "reasoning");
+		    item.array("summary", [](Elements<O>&) {});
+		    item.array("content", [&r](Elements<O>& parts) {
+			    parts.object([&r](Members<O>& part) { put_content_part(part, PartKind::ReasoningText, r.text); });
+		    });
+	    });
+}
+
 export [[nodiscard]] auto append(Buffer& buffer, Response const& response) -> core::Result<void, Overflow> {
-	return buffer.append([&response](auto& out) {
-		write_object(out, [&response](auto& members) {
-			put_response(members, response, std::nullopt);
-		});
-	});
+	return append_object(buffer, [&response](auto& members) { put_response(members, response, std::nullopt); });
 }
-
-/** A whole response's JSON, in a string of exactly its size. */
 export [[nodiscard]] auto encode(Response const& response) -> std::string {
-	return encode([&response](auto& out) {
-		write_object(out, [&response](auto& members) {
-			put_response(members, response, std::nullopt);
-		});
-	});
+	return encode_object([&response](auto& members) { put_response(members, response, std::nullopt); });
 }
-
-export enum class Lifecycle : std::uint8_t {
-	Created,
-	InProgress,
-	Completed,
-	Incomplete,
-};
-
-/** `response.created`, `.in_progress`, `.completed` or `.incomplete`, carrying the response as it stands. */
-export struct ResponseEvent {
-	Lifecycle lifecycle;
-	Response const& response;
-};
-
-/** `response.failed`: the response as it stood when the engine behind it failed, with why. */
-export struct FailedEvent {
-	Response const& response;
-	Failure failure;
-};
-
-/** `response.output_item.added`: the item at `output_index`, before any of its content. */
-export struct ItemAdded {
-	std::uint32_t output_index;
-	OutputItem const& item;
-};
-
-/** `response.output_item.done`: the item whole. */
-export struct ItemDone {
-	std::uint32_t output_index;
-	OutputItem const& item;
-};
-
-/** The content part a message or a reasoning item holds (always its first, `content_index` 0). */
-export enum class PartKind : std::uint8_t {
-	OutputText,
-	ReasoningText,
-};
-
-/** `response.content_part.added`: the part, still empty. */
-export struct PartAdded {
-	std::string_view item_id;
-	std::uint32_t output_index;
-	PartKind kind;
-};
-
-/** `response.content_part.done`: the part whole. */
-export struct PartDone {
-	std::string_view item_id;
-	std::uint32_t output_index;
-	PartKind kind;
-	std::string_view text;
-};
-
-/** The text an item grows by: a message's, a reasoning item's, a function call's arguments, a custom call's input. */
-export enum class Stream : std::uint8_t {
-	OutputText,
-	ReasoningText,
-	Arguments,
-	CustomInput,
-};
-
-/** The `.delta` event of a stream: the next piece of an item's text. */
-export struct TextDelta {
-	Stream stream;
-	std::string_view item_id;
-	std::uint32_t output_index;
-	std::string_view delta;
-};
-
-/** The `.done` event of a stream: the item's whole text. */
-export struct TextDone {
-	Stream stream;
-	std::string_view item_id;
-	std::uint32_t output_index;
-	std::string_view text;
-};
-
-/** The `error` event: the stream ends without its response. */
-export struct ErrorEvent {
-	std::string_view code;
-	std::string_view message;
-	std::optional<std::string_view> param;
-};
-
-/** One event of a streamed response. Its members are views, alive for the one call that writes it. */
-export using StreamEvent =
-    std::variant<ResponseEvent, FailedEvent, ItemAdded, ItemDone, PartAdded, PartDone, TextDelta, TextDone, ErrorEvent>;
-
-[[nodiscard]] constexpr auto event_type(Lifecycle lifecycle) -> std::string_view {
-	switch (lifecycle) {
-	case Lifecycle::Created:
-		return "response.created";
-	case Lifecycle::InProgress:
-		return "response.in_progress";
-	case Lifecycle::Completed:
-		return "response.completed";
-	case Lifecycle::Incomplete:
-		return "response.incomplete";
-	}
-	std::unreachable();
-}
-
-[[nodiscard]] constexpr auto delta_type(Stream stream) -> std::string_view {
-	switch (stream) {
-	case Stream::OutputText:
-		return "response.output_text.delta";
-	case Stream::ReasoningText:
-		return "response.reasoning_text.delta";
-	case Stream::Arguments:
-		return "response.function_call_arguments.delta";
-	case Stream::CustomInput:
-		return "response.custom_tool_call_input.delta";
-	}
-	std::unreachable();
-}
-
-[[nodiscard]] constexpr auto done_type(Stream stream) -> std::string_view {
-	switch (stream) {
-	case Stream::OutputText:
-		return "response.output_text.done";
-	case Stream::ReasoningText:
-		return "response.reasoning_text.done";
-	case Stream::Arguments:
-		return "response.function_call_arguments.done";
-	case Stream::CustomInput:
-		return "response.custom_tool_call_input.done";
-	}
-	std::unreachable();
-}
-
-/** The member a `.done` event names its whole text by. */
-[[nodiscard]] constexpr auto done_member(Stream stream) -> std::string_view {
-	switch (stream) {
-	case Stream::OutputText:
-	case Stream::ReasoningText:
-		return "text";
-	case Stream::Arguments:
-		return "arguments";
-	case Stream::CustomInput:
-		return "input";
-	}
-	std::unreachable();
-}
-
-/** Whether a stream's events carry a content index: text lives in a content part, calls do not. */
-[[nodiscard]] constexpr auto in_part(Stream stream) -> bool {
-	return stream == Stream::OutputText || stream == Stream::ReasoningText;
-}
-
-template<Sink O>
-auto put_part(Members<O>& members, PartKind kind, std::string_view text) -> void {
-	members.object("part", [kind, text](Members<O>& part) {
-		if (kind == PartKind::OutputText) {
-			part.string("type", "output_text");
-			part.string("text", text);
-			part.array("annotations", [](Elements<O>&) {});
-			part.array("logprobs", [](Elements<O>&) {});
-		} else {
-			part.string("type", "reasoning_text");
-			part.string("text", text);
-		}
-	});
-}
-
-template<Sink O>
-struct WriteEvent {
-	Members<O>& members;
-
-	auto operator()(ResponseEvent const& event) const -> void {
-		members.string("type", event_type(event.lifecycle));
-		members.object("response", [&event](Members<O>& response) {
-			put_response(response, event.response, std::nullopt);
-		});
-	}
-
-	auto operator()(FailedEvent const& event) const -> void {
-		members.string("type", "response.failed");
-		members.object("response", [&event](Members<O>& response) {
-			put_response(response, event.response, event.failure);
-		});
-	}
-
-	auto operator()(ItemAdded const& event) const -> void {
-		members.string("type", "response.output_item.added");
-		members.integer("output_index", event.output_index);
-		members.object("item", [&event](Members<O>& item) {
-			std::visit(WriteItem<O>{.item = item, .shown = Shown::Opening}, event.item);
-		});
-	}
-
-	auto operator()(ItemDone const& event) const -> void {
-		members.string("type", "response.output_item.done");
-		members.integer("output_index", event.output_index);
-		members.object("item", [&event](Members<O>& item) {
-			std::visit(WriteItem<O>{.item = item, .shown = Shown::Whole}, event.item);
-		});
-	}
-
-	auto operator()(PartAdded const& event) const -> void {
-		members.string("type", "response.content_part.added");
-		members.string("item_id", event.item_id);
-		members.integer("output_index", event.output_index);
-		members.integer("content_index", 0);
-		put_part(members, event.kind, {});
-	}
-
-	auto operator()(PartDone const& event) const -> void {
-		members.string("type", "response.content_part.done");
-		members.string("item_id", event.item_id);
-		members.integer("output_index", event.output_index);
-		members.integer("content_index", 0);
-		put_part(members, event.kind, event.text);
-	}
-
-	auto operator()(TextDelta const& event) const -> void {
-		members.string("type", delta_type(event.stream));
-		members.string("item_id", event.item_id);
-		members.integer("output_index", event.output_index);
-		if (in_part(event.stream)) {
-			members.integer("content_index", 0);
-		}
-		members.string("delta", event.delta);
-		if (event.stream == Stream::OutputText) {
-			members.array("logprobs", [](Elements<O>&) {});
-		}
-	}
-
-	auto operator()(TextDone const& event) const -> void {
-		members.string("type", done_type(event.stream));
-		members.string("item_id", event.item_id);
-		members.integer("output_index", event.output_index);
-		if (in_part(event.stream)) {
-			members.integer("content_index", 0);
-		}
-		members.string(done_member(event.stream), event.text);
-		if (event.stream == Stream::OutputText) {
-			members.array("logprobs", [](Elements<O>&) {});
-		}
-	}
-
-	auto operator()(ErrorEvent const& event) const -> void {
-		members.string("type", "error");
-		members.string("code", event.code);
-		members.string("message", event.message);
-		if (event.param) {
-			members.string("param", *event.param);
-		} else {
-			members.null("param");
-		}
-	}
-};
-
-/** Appends one event's JSON, numbered `sequence` in its stream. */
 export [[nodiscard]] auto append(Buffer& buffer, StreamEvent const& event, std::uint64_t sequence) -> core::Result<void, Overflow> {
-	return buffer.append([&](auto& out) {
-		write_object(out, [&]<class O>(Members<O>& members) {
-			std::visit(WriteEvent<O>{.members = members}, event);
-			members.integer("sequence_number", sequence);
-		});
-	});
+	return append_object(buffer, [&](auto& members) { put_event(members, event, sequence); });
 }
-
-/** The bytes one event takes, as `append` would write it. */
 export [[nodiscard]] auto measure(StreamEvent const& event, std::uint64_t sequence) -> std::size_t {
-	auto measured = Measure{};
-	write_object(measured, [&](Members<Measure>& members) {
-		std::visit(WriteEvent<Measure>{.members = members}, event);
-		members.integer("sequence_number", sequence);
-	});
-	return measured.bytes();
+	return measure_object([&](auto& members) { put_event(members, event, sequence); });
 }
 
-template<Sink O>
-struct WriteInput {
-	Members<O>& item;
-
-	auto operator()(MessageItem const& message) const -> void {
-		item.string("type", "message");
-		item.string("role", spelling(message.role));
-		item.string("status", "completed");
-		item.array("content", [&message](Elements<O>& parts) {
-			parts.object([&message](Members<O>& part) {
-				if (message.role == Role::Assistant) {
-					part.string("type", "output_text");
-					part.string("text", message.text);
-					part.array("annotations", [](Elements<O>&) {});
-				} else {
-					part.string("type", "input_text");
-					part.string("text", message.text);
-				}
-			});
-		});
-	}
-
-	auto operator()(FunctionCallItem const& call) const -> void {
-		item.string("type", "function_call");
-		item.string("call_id", call.call_id);
-		item.string("name", call.name);
-		item.string("arguments", call.arguments.text());
-		item.string("status", "completed");
-	}
-
-	auto operator()(FunctionOutputItem const& output) const -> void {
-		item.string("type", "function_call_output");
-		item.string("call_id", output.call_id);
-		item.string("output", output.output);
-		item.string("status", "completed");
-	}
-
-	auto operator()(CustomCallItem const& call) const -> void {
-		item.string("type", "custom_tool_call");
-		item.string("call_id", call.call_id);
-		item.string("name", call.name);
-		item.string("input", call.input);
-	}
-
-	auto operator()(CustomOutputItem const& output) const -> void {
-		item.string("type", "custom_tool_call_output");
-		item.string("call_id", output.call_id);
-		item.string("output", output.output);
-	}
-
-	auto operator()(ReasoningItem const& reasoning) const -> void {
-		item.string("type", "reasoning");
-		item.array("summary", [](Elements<O>&) {});
-		item.array("content", [&reasoning](Elements<O>& parts) {
-			parts.object([&reasoning](Members<O>& part) {
-				part.string("type", "reasoning_text");
-				part.string("text", reasoning.text);
-			});
-		});
-	}
-};
-
-/** `GET /v1/responses/{id}/input_items`: one page of a stored response's input items. */
 export [[nodiscard]] auto encode_input_items(std::span<StoredInput const> page, bool more) -> std::string {
-	return encode([&](auto& out) {
-		write_object(out, [&]<class O>(Members<O>& list) {
-			list.string("object", "list");
-			list.array("data", [&page](Elements<O>& items) {
-				for (auto const& stored : page) {
-					items.object([&stored](Members<O>& item) {
-						item.string("id", stored.id);
-						std::visit(WriteInput<O>{.item = item}, stored.item);
-					});
-				}
-			});
-			if (page.empty()) {
-				list.null("first_id");
-				list.null("last_id");
-			} else {
-				list.string("first_id", page.front().id);
-				list.string("last_id", page.back().id);
+	return encode_object([&]<class O>(Members<O>& list) {
+		list.string("object", "list");
+		list.array("data", [&page](Elements<O>& items) {
+			for (auto const& stored : page) {
+				items.object([&stored](Members<O>& item) { item.string("id", stored.id); put_stored_input(item, stored.item); });
 			}
-			list.boolean("has_more", more);
 		});
+		list.nullable("first_id", page.empty() ? std::nullopt : std::optional<std::string_view>{page.front().id});
+		list.nullable("last_id", page.empty() ? std::nullopt : std::optional<std::string_view>{page.back().id});
+		list.boolean("has_more", more);
 	});
 }
 
-/** `DELETE /v1/responses/{id}`. */
 export [[nodiscard]] auto encode_deleted(std::string_view id) -> std::string {
-	return encode([id](auto& out) {
-		write_object(out, [id](auto& deleted) {
-			deleted.string("id", id);
-			deleted.string("object", "response.deleted");
-			deleted.boolean("deleted", true);
-		});
-	});
+	return encode_object([id](auto& d) { d.string("id", id); d.string("object", "response.deleted"); d.boolean("deleted", true); });
 }
 
 }

@@ -139,7 +139,7 @@ foreach(dir IN LISTS ENGINE_RUNTIME_DIRS)
 endforeach()
 
 if(ENGINE_BUILD STREQUAL "release" OR ENGINE_BUILD STREQUAL "profile")
-	string(APPEND CMAKE_CXX_FLAGS " -O3")
+	string(APPEND CMAKE_CXX_FLAGS " -O3 -fvisibility=hidden")
 	set(CMAKE_INTERPROCEDURAL_OPTIMIZATION ON)
 	set(ENGINE_DEVICE_CHECKS Off)
 elseif(ENGINE_BUILD STREQUAL "asan-ubsan")
@@ -244,3 +244,17 @@ foreach(zone IN ITEMS device foreign unsafe src apps tests bench)
 		endforeach()
 	endforeach()
 endforeach()
+
+# Hard physical LOC cap enforced on every ctest run (preventing bloat creep across zones).
+engine_loc_gate(BUDGETS
+	apps:2600
+	bench:2750
+	cmake:750
+	device:15500
+	foreign:5250
+	linux:860
+	src:30000
+	tests:23200
+	unsafe:3250
+	TOTAL:83500
+)

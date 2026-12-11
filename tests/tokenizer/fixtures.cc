@@ -11,43 +11,37 @@ namespace engine_test_tokenizer {
 using engine::tokenizer::Id;
 using engine::tokenizer::Spelling;
 
-/** A text and the ids the reference encodes it to, reading added-token spellings as `spelling` says. */
 export struct EncodeCase {
 	std::string text;
 	Spelling spelling;
 	std::vector<Id> ids;
 };
 
-/** Ids and the text the reference decodes them to. */
 export struct DecodeCase {
 	std::vector<Id> ids;
 	std::string text;
 };
 
-/** Reads little-endian words and padded byte strings from a fixture file, which the test trusts. */
 class Cursor {
 public:
 	explicit Cursor(std::span<std::byte const> bytes) : bytes_{bytes} {}
 
 	[[nodiscard]] auto word() -> std::uint32_t {
-		auto value = std::uint32_t{0};
-		for (auto shift = 0U; shift < 32U; shift += 8U) {
-			value |= std::to_integer<std::uint32_t>(bytes_[at_]) << shift;
-			++at_;
-		}
+		auto const value = engine::core::read_le<std::uint32_t>(bytes_, at_);
+		at_ += 4;
 		return value;
 	}
 
 	[[nodiscard]] auto words(std::size_t count) -> std::vector<Id> {
-		auto out = std::vector<Id>{};
-		for (auto index = std::size_t{0}; index < count; ++index) {
-			out.push_back(word());
-		}
+		auto const length = count * 4;
+		auto out = engine::core::decode_le_vec<Id>(bytes_.subspan(at_, length));
+		at_ += length;
 		return out;
 	}
 
 	[[nodiscard]] auto text(std::size_t count) -> std::string {
 		auto out = std::string{};
+		out.reserve(count);
 		for (auto const byte : bytes_.subspan(at_, count)) {
 			out.push_back(std::bit_cast<char>(byte));
 		}
@@ -55,16 +49,13 @@ public:
 		return out;
 	}
 
-	[[nodiscard]] auto finished() const -> bool {
-		return at_ == bytes_.size();
-	}
+	[[nodiscard]] auto finished() const -> bool { return at_ == bytes_.size(); }
 
 private:
 	std::span<std::byte const> bytes_;
 	std::size_t at_ = 0;
 };
 
-/** The fixture's cases, or nothing when its header or length is wrong. */
 export [[nodiscard]] auto encode_cases() -> std::vector<EncodeCase> {
 	auto cursor = Cursor{engine::tokenizer_fixtures::encode()};
 	if (cursor.text(8) != "gzqwnenc" || cursor.word() != 1) {
@@ -72,6 +63,7 @@ export [[nodiscard]] auto encode_cases() -> std::vector<EncodeCase> {
 	}
 	auto const count = cursor.word();
 	auto out = std::vector<EncodeCase>{};
+	out.reserve(count);
 	for (auto index = std::uint32_t{0}; index < count; ++index) {
 		auto const spelling = cursor.word() == 0 ? Spelling::Characters : Spelling::Token;
 		auto const bytes = cursor.word();
@@ -89,6 +81,7 @@ export [[nodiscard]] auto decode_cases() -> std::vector<DecodeCase> {
 	}
 	auto const count = cursor.word();
 	auto out = std::vector<DecodeCase>{};
+	out.reserve(count);
 	for (auto index = std::uint32_t{0}; index < count; ++index) {
 		auto const ids = cursor.word();
 		auto const bytes = cursor.word();

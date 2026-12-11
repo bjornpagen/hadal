@@ -7,113 +7,128 @@ import :added;
 
 namespace engine::tokenizer {
 
-/** One merge rule: the adjacent pair (left, right) becomes `result`; lower ranks merge first. */
-struct Merge {
-	Id left;
-	Id right;
+struct PairHash {
+	[[nodiscard]] constexpr auto operator()(std::uint64_t key) const -> std::size_t { return core::splitmix64(key); }
+};
+
+struct MergeResult {
 	Id result;
 	std::uint32_t rank;
-
-	[[nodiscard]] constexpr auto pair() const -> std::uint64_t {
-		return (std::uint64_t{left} << 32U) | right;
-	}
 };
 
-/** The merge rules sorted by pair, for lookup; built once when the tokenizer is read. */
-struct Merges {
-	std::vector<Merge> by_pair;
+[[nodiscard]] constexpr auto pair_key(Id left, Id right) -> std::uint64_t {
+	return (std::uint64_t{left} << 32U) | right;
+}
 
-	[[nodiscard]] auto find(Id left, Id right) const -> std::optional<Merge> {
-		auto const key = Merge{.left = left, .right = right, .result = 0, .rank = 0}.pair();
-		auto const found = std::ranges::lower_bound(by_pair, key, {}, &Merge::pair);
-		if (found == by_pair.end() || found->pair() != key) {
-			return std::nullopt;
-		}
-		return *found;
-	}
-};
+using Merges = core::FlatMap<std::uint64_t, MergeResult, PairHash>;
 
-/** A symbol of the word being merged, linked to its live neighbours by index. */
 struct Symbol {
 	Id id;
 	std::optional<std::uint32_t> previous;
 	std::optional<std::uint32_t> next;
 };
 
-/** A candidate merge of the live adjacent symbols `left` and `right`, as they were when it was queued. */
 struct Candidate {
-	Merge merge;
-	std::uint32_t left;
+	// Packs `(rank << 32) | left` so min-heap ordering lowers to one unsigned 64-bit comparison.
+	std::uint64_t priority;
+	Id left_id;
+	Id right_id;
+	Id result;
 	std::uint32_t right;
+
+	[[nodiscard]] constexpr auto left() const noexcept -> std::uint32_t { return static_cast<std::uint32_t>(priority); }
 };
 
-/** Heap order: the lowest rank first, and among equal ranks the leftmost, as Hugging Face's merge loop orders them. */
-[[nodiscard]] constexpr auto later(Candidate const& first, Candidate const& second) -> bool {
-	return std::pair{first.merge.rank, first.left} > std::pair{second.merge.rank, second.left};
+[[nodiscard]] constexpr auto priority_of(std::uint32_t rank, std::uint32_t left) noexcept -> std::uint64_t {
+	return (std::uint64_t{rank} << 32U) | left;
 }
 
-/**
- * The working state of one encode call: the ids produced so far, and the buffers every word reuses, so a long input
- * allocates a bounded number of times rather than once per word.
- */
+/** Reusable per-encode buffers so long inputs allocate a bounded number of times instead of once per word. */
 struct Scratch {
 	std::vector<Id> ids;
 	std::vector<Symbol> symbols;
 	std::vector<Candidate> heap;
 };
 
-auto enqueue(Merges const& merges, Scratch& scratch, std::uint32_t left) -> void {
-	auto const right = scratch.symbols[left].next;
-	if (!right) {
+/** Applies rank-ordered BPE merges to one word in O(n log n) via a lazy-invalidated min-heap. */
+auto merge_word(Merges const& merges, Scratch& scratch, std::span<Id const> bytes) -> void {
+	auto const count = core::narrow<std::uint32_t>(bytes.size());
+	if (count == 0) {
 		return;
 	}
-	if (auto const merge = merges.find(scratch.symbols[left].id, scratch.symbols[*right].id)) {
-		scratch.heap.push_back(Candidate{.merge = *merge, .left = left, .right = *right});
-		std::ranges::push_heap(scratch.heap, later);
+	if (count == 1) {
+		scratch.ids.push_back(bytes[0]);
+		return;
 	}
-}
-
-/**
- * Applies the merge rules to one word's byte tokens and appends its token ids to `scratch.ids`. A priority queue of candidate pairs
- * makes this O(n log n) in the word's length n: each merge removes a symbol and queues at most two new pairs. A
- * queued pair is stale once either side merged elsewhere; it is recognized because the two symbols are no longer
- * linked to each other or no longer carry the ids it was queued with.
- */
-auto merge_word(Merges const& merges, Scratch& scratch, std::span<Id const> bytes) -> void {
+	if (count == 2) {
+		if (auto const found = merges.find(pair_key(bytes[0], bytes[1]))) {
+			scratch.ids.push_back(found->result);
+		} else {
+			scratch.ids.push_back(bytes[0]);
+			scratch.ids.push_back(bytes[1]);
+		}
+		return;
+	}
+	// Lowest rank merges first, breaking ties to the leftmost symbol as Hugging Face does.
+	auto const later = [](Candidate const& a, Candidate const& b) { return a.priority > b.priority; };
+	scratch.heap.clear();
+	for (auto i = std::uint32_t{0}; i + 1 < count; ++i) {
+		auto const lid = bytes[i];
+		auto const rid = bytes[i + 1];
+		if (auto const found = merges.find(pair_key(lid, rid))) {
+			scratch.heap.push_back(Candidate{
+			    .priority = priority_of(found->rank, i), .left_id = lid, .right_id = rid, .result = found->result, .right = i + 1});
+		}
+	}
+	if (scratch.heap.empty()) {
+		scratch.ids.insert(scratch.ids.end(), bytes.begin(), bytes.end());
+		return;
+	}
+	std::ranges::make_heap(scratch.heap, later);
 	auto& symbols = scratch.symbols;
 	symbols.clear();
-	scratch.heap.clear();
-	auto const count = core::narrow<std::uint32_t>(bytes.size());
-	for (auto index = std::uint32_t{0}; index < count; ++index) {
+	symbols.reserve(count);
+	for (auto i = std::uint32_t{0}; i < count; ++i) {
 		symbols.push_back(Symbol{
-		    .id = bytes[index],
-		    .previous = index == 0 ? std::nullopt : std::optional{index - 1},
-		    .next = index + 1 == count ? std::nullopt : std::optional{index + 1},
+		    .id = bytes[i],
+		    .previous = i == 0 ? std::nullopt : std::optional{i - 1},
+		    .next = i + 1 == count ? std::nullopt : std::optional{i + 1},
 		});
 	}
-	for (auto index = std::uint32_t{0}; index < count; ++index) {
-		enqueue(merges, scratch, index);
-	}
+	auto const enqueue = [&](std::uint32_t left) {
+		auto const right = symbols[left].next;
+		if (!right) {
+			return;
+		}
+		auto const lid = symbols[left].id;
+		auto const rid = symbols[*right].id;
+		if (auto const found = merges.find(pair_key(lid, rid))) {
+			scratch.heap.push_back(Candidate{
+			    .priority = priority_of(found->rank, left), .left_id = lid, .right_id = rid, .result = found->result, .right = *right});
+			std::ranges::push_heap(scratch.heap, later);
+		}
+	};
 	while (!scratch.heap.empty()) {
 		std::ranges::pop_heap(scratch.heap, later);
 		auto const top = scratch.heap.back();
 		scratch.heap.pop_back();
-		auto& left = symbols[top.left];
+		auto const left_idx = top.left();
+		auto& left = symbols[left_idx];
 		auto& right = symbols[top.right];
-		if (left.next != top.right || right.previous != top.left || left.id != top.merge.left || right.id != top.merge.right) {
+		if (left.next != top.right || right.previous != left_idx || left.id != top.left_id || right.id != top.right_id) {
 			continue;
 		}
-		left.id = top.merge.result;
+		left.id = top.result;
 		left.next = right.next;
 		if (right.next) {
-			symbols[*right.next].previous = top.left;
+			symbols[*right.next].previous = left_idx;
 		}
 		if (left.previous) {
-			enqueue(merges, scratch, *left.previous);
+			enqueue(*left.previous);
 		}
-		enqueue(merges, scratch, top.left);
+		enqueue(left_idx);
 	}
-	for (auto at = count == 0 ? std::optional<std::uint32_t>{} : std::optional{std::uint32_t{0}}; at; at = symbols[*at].next) {
+	for (auto at = std::optional{std::uint32_t{0}}; at; at = symbols[*at].next) {
 		scratch.ids.push_back(symbols[*at].id);
 	}
 }

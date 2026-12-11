@@ -10,282 +10,85 @@ import engine.net;
 
 namespace engine::hadal {
 
-/** Default served model identifier matching `engine::openai::model_id`. */
 export inline constexpr std::string_view default_model_id = "Qwen4-35B-A3B";
-
-/** Maximum simultaneous HTTP streams a single wave may hold open (`<= http::max_connections` and PLAN.md c=64 bar). */
 export inline constexpr std::size_t max_concurrency = 64;
+static_assert(max_concurrency <= http::max_connections && max_concurrency == model::max_verify_rows);
 
-static_assert(max_concurrency <= http::max_connections, "concurrency never exceeds the server's connection cap");
-static_assert(max_concurrency == model::max_verify_rows, "matches the model's max verify-row ceiling");
-
-/** Cold prefill ladder published in PLAN.md (1K, 10K, 64K, 128K, 512K, 1M up to `model::max_positions`). */
 export inline constexpr auto published_prefill_lengths =
     std::array<std::size_t, 6>{1'024, 10'240, 65'536, 131'072, 524'288, model::max_positions};
-
-/** Multi-stream concurrency ladder published in PLAN.md (c = 1, 2, 4, 16, 64). */
 export inline constexpr auto published_concurrency_levels = std::array<std::size_t, 5>{1, 2, 4, 16, max_concurrency};
-
-/** Deterministic repeatability ladder published in PLAN.md (24 tokens through full 1M native context). */
 export inline constexpr auto published_repeat_lengths = std::array<std::size_t, 5>{24, 1'024, 16'384, 131'072, model::max_positions};
 
-/**
- * Maximum sweep points accepted on one CLI invocation to keep ledger memory and run time bounded.
- * @limitKind provisional
- * @guards Unbounded CLI sweep expansion and ledger allocation size.
- * @measure Live M5 ledger sweep sizes across prefill, concurrency, and repeat-check ladders.
- */
+// @limitKind provisional: CLI sweep bounds and preset defaults sized for 2x 3090 runs up to 1M context.
 export inline constexpr std::size_t max_sweep_points = 32;
-
-/**
- * Maximum multi-turn replay depth for `--mode prefix-cache`.
- * @limitKind provisional
- * @guards Multi-turn prompt accumulation against `model::max_positions` and HTTP body bounds.
- * @measure Live coding-agent session replay depth in M5 prefix-cache benchmarks.
- */
 export inline constexpr std::size_t max_prefix_turns = 32;
-
-/**
- * Maximum repeats accepted by `--mode repeat-check` in a single invocation.
- * @limitKind provisional
- * @guards Total verification duration on 1M-context determinism sweeps.
- * @measure Live 2x 3090 1M repeatability run time per repeat.
- */
 export inline constexpr std::size_t max_repeats = 64;
-
-/**
- * Provisional baseline decode run count for `plan-m5-decode` (best-of-N with spread).
- * @limitKind provisional
- * @guards Speculative decode run-to-run variance without stretching M5 suite runtime.
- * @measure Live 2x 3090 decode tok/s spread across runs on DFlash2 and Native MTP.
- */
 export inline constexpr std::size_t provisional_decode_runs = 3;
-
-/**
- * Provisional output token target for `plan-m5-decode` and LMX/HumanEval+ presets.
- * @limitKind provisional
- * @guards Long enough to amortize first/last speculative cycles while keeping c=64 sweeps tractable.
- * @measure Live 2x 3090 steady-state decode convergence vs output length.
- */
 export inline constexpr std::uint32_t provisional_decode_tokens = 512;
-
-/**
- * Provisional output token target for `plan-m5-prefill` to isolate cold TTFT with minimal decode tail.
- * @limitKind provisional
- * @guards Keeps cold prefill measurement focused on prompt ingestion rather than decode time.
- * @measure Verify first-token latency equals cold prefill time at 1K..1M tokens.
- */
 export inline constexpr std::uint32_t provisional_prefill_output_tokens = 16;
-
-/**
- * Provisional output token target for `plan-m5-repeat-check` per deterministic length point.
- * @limitKind provisional
- * @guards Exercises enough decode steps to detect stochastic kernel drift across 24..1M lengths.
- * @measure Live 2x 3090 deterministic replay step count at 1M context.
- */
 export inline constexpr std::uint32_t provisional_repeat_output_tokens = 128;
-
-/**
- * Provisional repeat count for `plan-m5-repeat-check` (baseline + two identical replays).
- * @limitKind provisional
- * @guards Catches nondeterminism across repeated runs while keeping 1M replays under minutes.
- * @measure Live 2x 3090 repeat-check wall clock at 1M context.
- */
 export inline constexpr std::size_t provisional_repeat_count = 3;
-
-/**
- * Provisional base context length for `plan-m5-prefix-cache` multi-turn coding-agent replay.
- * @limitKind provisional
- * @guards Large enough to separate cold prefill from warm KV/GDN/PLE prefix-cache restore.
- * @measure Live 2x 3090 warm TTFT at 64K coding-agent context.
- */
 export inline constexpr std::size_t provisional_prefix_context_tokens = 65'536;
-
-/**
- * Provisional warm follow-up turn count for `plan-m5-prefix-cache`.
- * @limitKind provisional
- * @guards Captures warm TTFT distribution (p50/p95/p99) across multiple agent turns.
- * @measure Live 2x 3090 prefix-cache TTFT variance over multi-turn sessions.
- */
 export inline constexpr std::size_t provisional_prefix_turns = 5;
-
-/**
- * Provisional output token budget per turn in `plan-m5-prefix-cache`.
- * @limitKind provisional
- * @guards Keeps multi-turn assistant replies realistic while emphasizing warm TTFT latency.
- * @measure Live 2x 3090 multi-turn coding-agent reply lengths.
- */
 export inline constexpr std::uint32_t provisional_prefix_output_tokens = 128;
-
-/**
- * Provisional per-request silence/inactivity timeout for presets (10 minutes covers 1M cold prefill).
- * @limitKind provisional
- * @guards Prevents false timeout on 1,048,576-token cold prefill while failing hung servers closed.
- * @measure Live 2x 3090 1M cold prefill wall-clock latency.
- */
 export inline constexpr std::chrono::milliseconds provisional_timeout = std::chrono::seconds{600};
 
-/** Benchmark mode selected on the command line or by a named protocol preset. */
-export enum class Mode : std::uint8_t {
-	Prefill,
-	PrefixCache,
-	Decode,
-	RepeatCheck,
-};
-
-/** HTTP endpoint family exercised against the inference server. */
-export enum class ApiEndpoint : std::uint8_t {
-	ChatCompletions,
-	Responses,
-};
-
-/** Prompt and grammar workload profile exercised in decode / repeat-check modes. */
-export enum class WorkloadKind : std::uint8_t {
-	Plain,
-	Prose,
-	Code,
-	Wide64,
-	GrammarJson,
-	GrammarTool,
-	CustomPrompt,
-};
-
-/** Named external or PLAN.md benchmark protocol presets. */
+export enum class Mode : std::uint8_t { Prefill, PrefixCache, Decode, RepeatCheck };
+export enum class ApiEndpoint : std::uint8_t { ChatCompletions, Responses };
+export enum class WorkloadKind : std::uint8_t { Plain, Prose, Code, Wide64, GrammarJson, GrammarTool, CustomPrompt };
 export enum class PresetKind : std::uint8_t {
-	PlanM5Prefill,
-	PlanM5Decode,
-	PlanM5PrefixCache,
-	PlanM5RepeatCheck,
-	LmxC1,
-	LmxR1,
-	LmxC4,
-	HumanEvalPlus,
+	PlanM5Prefill, PlanM5Decode, PlanM5PrefixCache, PlanM5RepeatCheck, LmxC1, LmxR1, LmxC4, HumanEvalPlus,
 };
+export enum class EffortKind : std::uint8_t { Off, Low, High, XHigh };
+export enum class StatusProbe : std::uint8_t { Enabled, Disabled };
+export enum class Outcome : std::uint8_t { Passed, Failed };
 
-/** Qwen4 reasoning effort requested on each API call. */
-export enum class EffortKind : std::uint8_t {
-	Off,
-	Low,
-	Medium,
-	High,
-	XHigh,
-};
+export inline constexpr auto mode_names = core::EnumMap<Mode, 4>{{{
+    {"prefill", Mode::Prefill}, {"prefix-cache", Mode::PrefixCache}, {"decode", Mode::Decode}, {"repeat-check", Mode::RepeatCheck},
+}}};
+export inline constexpr auto api_names = core::EnumMap<ApiEndpoint, 2>{{{
+    {"chat", ApiEndpoint::ChatCompletions}, {"responses", ApiEndpoint::Responses},
+}}};
+export inline constexpr auto workload_cli_names = core::EnumMap<WorkloadKind, 6>{{{
+    {"plain", WorkloadKind::Plain}, {"prose", WorkloadKind::Prose}, {"code", WorkloadKind::Code},
+    {"wide64", WorkloadKind::Wide64}, {"grammar-json", WorkloadKind::GrammarJson}, {"grammar-tool", WorkloadKind::GrammarTool},
+}}};
+export inline constexpr auto preset_names = core::EnumMap<PresetKind, 8>{{{
+    {"plan-m5-prefill", PresetKind::PlanM5Prefill}, {"plan-m5-decode", PresetKind::PlanM5Decode},
+    {"plan-m5-prefix-cache", PresetKind::PlanM5PrefixCache}, {"plan-m5-repeat-check", PresetKind::PlanM5RepeatCheck},
+    {"lmx-c1", PresetKind::LmxC1}, {"lmx-r1", PresetKind::LmxR1}, {"lmx-c4", PresetKind::LmxC4},
+    {"humaneval-plus", PresetKind::HumanEvalPlus},
+}}};
+export inline constexpr auto effort_names = core::EnumMap<EffortKind, 4>{{{
+    {"off", EffortKind::Off}, {"low", EffortKind::Low}, {"high", EffortKind::High}, {"xhigh", EffortKind::XHigh},
+}}};
+export inline constexpr auto outcome_names = core::EnumMap<Outcome, 2>{{{
+    {"passed", Outcome::Passed}, {"failed", Outcome::Failed},
+}}};
+static_assert(mode_names.valid_unique() && api_names.valid_unique() && workload_cli_names.valid_unique() &&
+              preset_names.valid_unique() && effort_names.valid_unique() && outcome_names.valid_unique());
 
-/** Whether to poll `GET /status` around waves for engine cycle and speculation counters. */
-export enum class StatusProbe : std::uint8_t {
-	Enabled,
-	Disabled,
-};
-
-/** Overall benchmark or verification gate verdict. */
-export enum class Outcome : std::uint8_t {
-	Passed,
-	Failed,
-};
-
-export [[nodiscard]] constexpr auto spelling(Mode mode) -> std::string_view {
-	switch (mode) {
-	case Mode::Prefill:
-		return "prefill";
-	case Mode::PrefixCache:
-		return "prefix-cache";
-	case Mode::Decode:
-		return "decode";
-	case Mode::RepeatCheck:
-		return "repeat-check";
-	}
-	std::unreachable();
+export [[nodiscard]] constexpr auto spelling(Mode m) -> std::string_view { return mode_names.name(m); }
+export [[nodiscard]] constexpr auto spelling(ApiEndpoint a) -> std::string_view { return api_names.name(a); }
+export [[nodiscard]] constexpr auto spelling(PresetKind p) -> std::string_view { return preset_names.name(p); }
+export [[nodiscard]] constexpr auto spelling(Outcome o) -> std::string_view { return outcome_names.name(o); }
+export [[nodiscard]] constexpr auto api_path(ApiEndpoint a) -> std::string_view {
+	return a == ApiEndpoint::ChatCompletions ? "/v1/chat/completions" : "/v1/responses";
+}
+export [[nodiscard]] constexpr auto spelling(WorkloadKind w) -> std::string_view {
+	return w == WorkloadKind::CustomPrompt ? "custom-prompt" : workload_cli_names.name(w);
+}
+export [[nodiscard]] constexpr auto spelling(EffortKind e, ApiEndpoint a) -> std::string_view {
+	return e == EffortKind::Off && a == ApiEndpoint::Responses ? "none" : effort_names.name(e);
+}
+export [[nodiscard]] constexpr auto parse_effort(std::string_view text) -> std::optional<EffortKind> {
+	// Responses API spells Off as "none"; accept both spellings on the CLI.
+	return text == "none" ? std::optional{EffortKind::Off} : effort_names.parse(text);
 }
 
-export [[nodiscard]] constexpr auto spelling(ApiEndpoint api) -> std::string_view {
-	switch (api) {
-	case ApiEndpoint::ChatCompletions:
-		return "chat";
-	case ApiEndpoint::Responses:
-		return "responses";
-	}
-	std::unreachable();
-}
+export using http::format_endpoint;
 
-export [[nodiscard]] constexpr auto api_path(ApiEndpoint api) -> std::string_view {
-	switch (api) {
-	case ApiEndpoint::ChatCompletions:
-		return "/v1/chat/completions";
-	case ApiEndpoint::Responses:
-		return "/v1/responses";
-	}
-	std::unreachable();
-}
-
-export [[nodiscard]] constexpr auto spelling(WorkloadKind workload) -> std::string_view {
-	switch (workload) {
-	case WorkloadKind::Plain:
-		return "plain";
-	case WorkloadKind::Prose:
-		return "prose";
-	case WorkloadKind::Code:
-		return "code";
-	case WorkloadKind::Wide64:
-		return "wide64";
-	case WorkloadKind::GrammarJson:
-		return "grammar-json";
-	case WorkloadKind::GrammarTool:
-		return "grammar-tool";
-	case WorkloadKind::CustomPrompt:
-		return "custom-prompt";
-	}
-	std::unreachable();
-}
-
-export [[nodiscard]] constexpr auto spelling(PresetKind preset) -> std::string_view {
-	switch (preset) {
-	case PresetKind::PlanM5Prefill:
-		return "plan-m5-prefill";
-	case PresetKind::PlanM5Decode:
-		return "plan-m5-decode";
-	case PresetKind::PlanM5PrefixCache:
-		return "plan-m5-prefix-cache";
-	case PresetKind::PlanM5RepeatCheck:
-		return "plan-m5-repeat-check";
-	case PresetKind::LmxC1:
-		return "lmx-c1";
-	case PresetKind::LmxR1:
-		return "lmx-r1";
-	case PresetKind::LmxC4:
-		return "lmx-c4";
-	case PresetKind::HumanEvalPlus:
-		return "humaneval-plus";
-	}
-	std::unreachable();
-}
-
-export [[nodiscard]] constexpr auto spelling(EffortKind effort, ApiEndpoint api) -> std::string_view {
-	switch (effort) {
-	case EffortKind::Off:
-		return api == ApiEndpoint::ChatCompletions ? "off" : "none";
-	case EffortKind::Low:
-		return "low";
-	case EffortKind::Medium:
-		return "medium";
-	case EffortKind::High:
-		return "high";
-	case EffortKind::XHigh:
-		return "xhigh";
-	}
-	std::unreachable();
-}
-
-export [[nodiscard]] constexpr auto spelling(Outcome outcome) -> std::string_view {
-	switch (outcome) {
-	case Outcome::Passed:
-		return "passed";
-	case Outcome::Failed:
-		return "failed";
-	}
-	std::unreachable();
-}
-
-/** Fully validated runtime benchmark configuration parsed once at the CLI boundary. */
+/** Validated benchmark configuration parsed once at the CLI boundary. */
 export struct BenchConfig {
 	net::Endpoint server;
 	ApiEndpoint api;
@@ -309,92 +112,90 @@ export struct BenchConfig {
 	std::optional<std::filesystem::path> output_path;
 };
 
-/** Distribution summary computed over finite floating-point latency samples. */
 export struct Distribution {
-	std::size_t count;
-	double min;
-	double p50;
-	double p95;
-	double p99;
-	double max;
-	double mean;
-
+	std::size_t count = 0;
+	double min = 0.0;
+	double p50 = 0.0;
+	double p95 = 0.0;
+	double p99 = 0.0;
+	double max = 0.0;
+	double mean = 0.0;
 	[[nodiscard]] constexpr auto operator==(Distribution const&) const -> bool = default;
 };
 
-/** Exact linear-interpolated percentile in `[0.0, 1.0]` over an ascending sorted non-empty span. */
 [[nodiscard]] auto sorted_percentile(std::span<double const> sorted, double quantile) -> double {
 	core::invariant(!sorted.empty() && quantile >= 0.0 && quantile <= 1.0);
-	if (sorted.size() == 1) {
-		return sorted.front();
-	}
-	auto const position = quantile * static_cast<double>(sorted.size() - 1);
-	auto const lower = static_cast<std::size_t>(std::floor(position));
-	auto const upper = static_cast<std::size_t>(std::ceil(position));
-	if (lower == upper) {
-		return sorted[lower];
-	}
-	auto const fraction = position - static_cast<double>(lower);
-	return sorted[lower] + ((sorted[upper] - sorted[lower]) * fraction);
+	auto const pos = quantile * static_cast<double>(sorted.size() - 1);
+	auto const lo = static_cast<std::size_t>(pos);
+	return std::lerp(sorted[lo], sorted[std::min(lo + 1, sorted.size() - 1)], pos - static_cast<double>(lo));
 }
 
-/** Computes `min`, `p50`, `p95`, `p99`, `max`, and `mean` from raw samples without mutating the caller's span. */
+/** Computes `min`, `p50`, `p95`, `p99`, `max`, and `mean` without mutating `samples`. */
 export [[nodiscard]] auto summarize(std::span<double const> samples) -> Distribution {
-	if (samples.empty()) {
-		return Distribution{.count = 0, .min = 0.0, .p50 = 0.0, .p95 = 0.0, .p99 = 0.0, .max = 0.0, .mean = 0.0};
-	}
+	if (samples.empty()) { return {}; }
 	auto sorted = std::vector<double>{samples.begin(), samples.end()};
 	std::ranges::sort(sorted);
-	auto total = 0.0;
-	for (auto const value : sorted) {
-		total += value;
-	}
-	return Distribution{
-	    .count = sorted.size(),
-	    .min = sorted.front(),
-	    .p50 = sorted_percentile(sorted, 0.50),
-	    .p95 = sorted_percentile(sorted, 0.95),
-	    .p99 = sorted_percentile(sorted, 0.99),
-	    .max = sorted.back(),
-	    .mean = total / static_cast<double>(sorted.size()),
-	};
+	auto const total = std::ranges::fold_left(sorted, 0.0, std::plus<>{});
+	return {.count = sorted.size(), .min = sorted.front(), .p50 = sorted_percentile(sorted, 0.50),
+	        .p95 = sorted_percentile(sorted, 0.95), .p99 = sorted_percentile(sorted, 0.99), .max = sorted.back(),
+	        .mean = total / static_cast<double>(sorted.size())};
 }
 
-/** Token usage counts reported by the server for one stream or summed across a wave. */
 export struct TokenUsage {
-	std::uint64_t prompt_tokens;
-	std::uint64_t cached_tokens;
-	std::uint64_t output_tokens;
-	std::uint64_t reasoning_tokens;
+	std::uint64_t prompt_tokens = 0;
+	std::uint64_t cached_tokens = 0;
+	std::uint64_t output_tokens = 0;
+	std::uint64_t reasoning_tokens = 0;
 
+	constexpr auto operator+=(TokenUsage const& r) -> TokenUsage& {
+		prompt_tokens += r.prompt_tokens; cached_tokens += r.cached_tokens;
+		output_tokens += r.output_tokens; reasoning_tokens += r.reasoning_tokens;
+		return *this;
+	}
+	[[nodiscard]] constexpr auto averaged(std::size_t n) const -> TokenUsage {
+		core::invariant(n > 0);
+		return {.prompt_tokens = prompt_tokens / n, .cached_tokens = cached_tokens / n,
+		        .output_tokens = output_tokens / n, .reasoning_tokens = reasoning_tokens / n};
+	}
 	[[nodiscard]] constexpr auto operator==(TokenUsage const&) const -> bool = default;
 };
 
-/** Delta of `/status` engine counters observed across one measured wave. */
 export struct EngineCounters {
-	std::uint64_t cycles;
-	std::uint64_t drafted_tokens;
-	std::uint64_t accepted_tokens;
-	std::uint64_t prefill_chunks;
-	std::uint64_t prefill_tokens;
+	std::uint64_t cycles = 0;
+	std::uint64_t drafted_tokens = 0;
+	std::uint64_t accepted_tokens = 0;
+	std::uint64_t prefill_chunks = 0;
+	std::uint64_t prefill_tokens = 0;
 
+	constexpr auto operator+=(EngineCounters const& r) -> EngineCounters& {
+		cycles += r.cycles; drafted_tokens += r.drafted_tokens; accepted_tokens += r.accepted_tokens;
+		prefill_chunks += r.prefill_chunks; prefill_tokens += r.prefill_tokens;
+		return *this;
+	}
+	[[nodiscard]] static constexpr auto delta(std::optional<EngineCounters> const& a, std::optional<EngineCounters> const& b)
+	    -> std::optional<EngineCounters> {
+		if (!a || !b || b->cycles < a->cycles || b->drafted_tokens < a->drafted_tokens || b->accepted_tokens < a->accepted_tokens ||
+		    b->prefill_chunks < a->prefill_chunks || b->prefill_tokens < a->prefill_tokens) {
+			return std::nullopt;
+		}
+		return EngineCounters{.cycles = b->cycles - a->cycles, .drafted_tokens = b->drafted_tokens - a->drafted_tokens,
+		                      .accepted_tokens = b->accepted_tokens - a->accepted_tokens,
+		                      .prefill_chunks = b->prefill_chunks - a->prefill_chunks, .prefill_tokens = b->prefill_tokens - a->prefill_tokens};
+	}
 	[[nodiscard]] constexpr auto operator==(EngineCounters const&) const -> bool = default;
 };
 
-/** Microsecond timestamps and payload observed for one streamed HTTP request. */
 export struct StreamSample {
 	std::size_t lane;
 	net::Deadline sent;
 	net::Deadline first_token;
 	net::Deadline finished;
-	/** Microsecond inter-arrival intervals between consecutive output delta events. */
 	std::vector<double> itl_ms;
 	TokenUsage usage;
 	std::string finish_reason;
 	std::string transcript;
 };
 
-/** Deterministic repeatability verification outcome for one prompt-length point. */
 export struct RepeatDetail {
 	std::size_t repeats;
 	Outcome outcome;
@@ -402,11 +203,8 @@ export struct RepeatDetail {
 	std::optional<std::size_t> first_mismatch_byte;
 	std::uint64_t baseline_output_tokens;
 	std::uint64_t observed_output_tokens;
-	std::string baseline_prefix;
-	std::string observed_prefix;
 };
 
-/** One row in the benchmark ledger (one concurrency point, prompt length, warm turn, or repeat-check length). */
 export struct CaseRecord {
 	std::string label;
 	std::size_t concurrency;
@@ -428,7 +226,6 @@ export struct CaseRecord {
 	Outcome outcome;
 };
 
-/** Complete structured ledger emitted by one `hadal-bench` execution. */
 export struct Ledger {
 	std::string timestamp_utc;
 	std::string server_text;
@@ -447,7 +244,6 @@ export struct Ledger {
 	std::vector<CaseRecord> records;
 };
 
-/** Formats current UTC time as compact ISO-8601 (`YYYYMMDDTHHMMSSZ`) for ledger filenames and metadata. */
 export [[nodiscard]] auto utc_timestamp_compact() -> std::string {
 	auto const now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
 	auto const days = std::chrono::floor<std::chrono::days>(now);
@@ -457,155 +253,90 @@ export [[nodiscard]] auto utc_timestamp_compact() -> std::string {
 	                   static_cast<unsigned>(ymd.day()), hms.hours().count(), hms.minutes().count(), hms.seconds().count());
 }
 
-/** Formats an IPv4 endpoint as `a.b.c.d:port`. */
-export [[nodiscard]] auto format_endpoint(net::Endpoint endpoint) -> std::string {
-	return std::format("{}.{}.{}.{}:{}", endpoint.address[0], endpoint.address[1], endpoint.address[2], endpoint.address[3], endpoint.port);
+export [[nodiscard]] constexpr auto elapsed_ms(net::Deadline a, net::Deadline b) -> double {
+	return b >= a ? std::chrono::duration<double, std::milli>{b - a}.count() : 0.0;
 }
-
-/** Computes milliseconds between two monotonic timestamps. */
-export [[nodiscard]] constexpr auto elapsed_ms(net::Deadline begin, net::Deadline end) -> double {
-	auto const span = end >= begin ? std::chrono::duration<double, std::milli>{end - begin} : std::chrono::duration<double, std::milli>::zero();
-	return span.count();
-}
-
-/** Computes seconds between two monotonic timestamps. */
-export [[nodiscard]] constexpr auto elapsed_seconds(net::Deadline begin, net::Deadline end) -> double {
-	auto const span = end >= begin ? std::chrono::duration<double>{end - begin} : std::chrono::duration<double>::zero();
-	return span.count();
+export [[nodiscard]] constexpr auto elapsed_seconds(net::Deadline a, net::Deadline b) -> double {
+	return b >= a ? std::chrono::duration<double>{b - a}.count() : 0.0;
 }
 
 template<json::Sink O>
-auto put_distribution(json::Members<O>& members, std::string_view name, Distribution const& dist) -> void {
-	members.object(name, [&dist](json::Members<O>& out) {
-		out.integer("count", dist.count);
-		out.real("min", dist.min);
-		out.real("p50", dist.p50);
-		out.real("p95", dist.p95);
-		out.real("p99", dist.p99);
-		out.real("max", dist.max);
-		out.real("mean", dist.mean);
+auto put_dist(json::Members<O>& out, std::string_view name, Distribution const& d) -> void {
+	out.object(name, [&d](json::Members<O>& m) {
+		m.integer("count", d.count); m.real("min", d.min); m.real("p50", d.p50); m.real("p95", d.p95);
+		m.real("p99", d.p99); m.real("max", d.max); m.real("mean", d.mean);
 	});
 }
 
 template<json::Sink O>
-auto put_record(json::Elements<O>& elements, CaseRecord const& record) -> void {
-	elements.object([&record](json::Members<O>& out) {
-		out.string("label", record.label);
-		out.string("status", spelling(record.outcome));
-		out.integer("concurrency", record.concurrency);
-		out.integer("target_prompt_tokens", record.target_prompt_tokens);
-		out.integer("runs", record.runs);
-		out.object("usage", [&record](json::Members<O>& usage) {
-			usage.integer("prompt_tokens", record.usage.prompt_tokens);
-			usage.integer("cached_tokens", record.usage.cached_tokens);
-			usage.integer("output_tokens", record.usage.output_tokens);
-			usage.integer("reasoning_tokens", record.usage.reasoning_tokens);
+auto put_record(json::Elements<O>& elements, CaseRecord const& rec) -> void {
+	elements.object([&rec](json::Members<O>& out) {
+		out.string("label", rec.label); out.string("status", spelling(rec.outcome));
+		out.integer("concurrency", rec.concurrency); out.integer("target_prompt_tokens", rec.target_prompt_tokens);
+		out.integer("runs", rec.runs);
+		out.object("usage", [&rec](json::Members<O>& u) {
+			u.integer("prompt_tokens", rec.usage.prompt_tokens); u.integer("cached_tokens", rec.usage.cached_tokens);
+			u.integer("output_tokens", rec.usage.output_tokens); u.integer("reasoning_tokens", rec.usage.reasoning_tokens);
 		});
-		put_distribution(out, "ttft_ms", record.ttft_ms);
-		put_distribution(out, "itl_ms", record.itl_ms);
-		put_distribution(out, "tpot_ms", record.tpot_ms);
-		out.real("prefill_tok_s", record.prefill_tok_s);
-		out.real("decode_tok_s_aggregate", record.decode_tok_s_aggregate);
-		out.real("decode_tok_s_per_stream", record.decode_tok_s_per_stream);
-		out.real("decode_tok_s_best", record.decode_tok_s_best);
-		out.real("decode_tok_s_spread", record.decode_tok_s_spread);
-		out.real("total_tok_s", record.total_tok_s);
-		out.real("cache_hit_ratio", record.cache_hit_ratio);
-		if (record.engine_counters) {
-			auto const& counters = *record.engine_counters;
-			out.object("engine_counters", [&counters, &record](json::Members<O>& c) {
-				c.integer("cycles", counters.cycles);
-				c.integer("drafted_tokens", counters.drafted_tokens);
-				c.integer("accepted_tokens", counters.accepted_tokens);
-				c.integer("prefill_chunks", counters.prefill_chunks);
-				c.integer("prefill_tokens", counters.prefill_tokens);
-				auto const tau =
-				    counters.cycles > 0 ? static_cast<double>(record.usage.output_tokens) / static_cast<double>(counters.cycles) : 0.0;
-				c.real("tokens_per_cycle", tau);
+		put_dist(out, "ttft_ms", rec.ttft_ms); put_dist(out, "itl_ms", rec.itl_ms); put_dist(out, "tpot_ms", rec.tpot_ms);
+		out.real("prefill_tok_s", rec.prefill_tok_s); out.real("decode_tok_s_aggregate", rec.decode_tok_s_aggregate);
+		out.real("decode_tok_s_per_stream", rec.decode_tok_s_per_stream); out.real("decode_tok_s_best", rec.decode_tok_s_best);
+		out.real("decode_tok_s_spread", rec.decode_tok_s_spread); out.real("total_tok_s", rec.total_tok_s);
+		out.real("cache_hit_ratio", rec.cache_hit_ratio);
+		if (rec.engine_counters) {
+			auto const& c = *rec.engine_counters;
+			out.object("engine_counters", [&c, &rec](json::Members<O>& m) {
+				m.integer("cycles", c.cycles); m.integer("drafted_tokens", c.drafted_tokens);
+				m.integer("accepted_tokens", c.accepted_tokens); m.integer("prefill_chunks", c.prefill_chunks);
+				m.integer("prefill_tokens", c.prefill_tokens);
+				m.real("tokens_per_cycle", c.cycles > 0 ? static_cast<double>(rec.usage.output_tokens) / static_cast<double>(c.cycles) : 0.0);
 			});
-		} else {
-			out.null("engine_counters");
-		}
-		if (record.repeat_detail) {
-			auto const& detail = *record.repeat_detail;
-			out.object("repeat_check", [&detail](json::Members<O>& r) {
-				r.integer("repeats", detail.repeats);
-				r.string("status", spelling(detail.outcome));
-				if (detail.first_mismatch_run) {
-					r.integer("first_mismatch_run", *detail.first_mismatch_run);
-				} else {
-					r.null("first_mismatch_run");
-				}
-				if (detail.first_mismatch_byte) {
-					r.integer("first_mismatch_byte", *detail.first_mismatch_byte);
-				} else {
-					r.null("first_mismatch_byte");
-				}
-				r.integer("baseline_output_tokens", detail.baseline_output_tokens);
-				r.integer("observed_output_tokens", detail.observed_output_tokens);
+		} else { out.null("engine_counters"); }
+		if (rec.repeat_detail) {
+			auto const& d = *rec.repeat_detail;
+			out.object("repeat_check", [&d](json::Members<O>& r) {
+				r.integer("repeats", d.repeats); r.string("status", spelling(d.outcome));
+				r.nullable("first_mismatch_run", d.first_mismatch_run); r.nullable("first_mismatch_byte", d.first_mismatch_byte);
+				r.integer("baseline_output_tokens", d.baseline_output_tokens); r.integer("observed_output_tokens", d.observed_output_tokens);
 			});
-		} else {
-			out.null("repeat_check");
-		}
+		} else { out.null("repeat_check"); }
 	});
 }
 
-/** Serializes the full benchmark ledger as compact, UTF-8-valid JSON using `engine.json`. */
-export [[nodiscard]] auto encode_ledger(Ledger const& ledger) -> std::string {
-	return json::encode([&ledger](auto& out) {
-		json::write_object(out, [&ledger]<class O>(json::Members<O>& root) {
-			root.integer("schema_version", 1);
-			root.string("timestamp_utc", ledger.timestamp_utc);
-			root.string("status", spelling(ledger.outcome));
-			root.string("server", ledger.server_text);
-			root.string("api", spelling(ledger.api));
-			root.string("api_path", api_path(ledger.api));
-			root.string("mode", spelling(ledger.mode));
-			if (ledger.preset) {
-				root.string("preset", spelling(*ledger.preset));
-			} else {
-				root.null("preset");
-			}
-			root.string("workload", spelling(ledger.workload));
-			root.string("model", ledger.model);
-			root.string("reasoning_effort", spelling(ledger.effort, ledger.api));
-			root.real("temperature", ledger.temperature);
-			root.integer("seed", ledger.seed);
-			root.integer("max_tokens", ledger.max_tokens);
-			root.integer("runs", ledger.runs);
-			root.integer("timeout_ms", ledger.timeout.count());
-			root.object("model_geometry", [](json::Members<O>& geom) {
-				geom.integer("layers", model::layers);
-				geom.integer("hidden", model::hidden);
-				geom.integer("vocab", model::vocab);
-				geom.integer("max_positions", model::max_positions);
-				geom.integer("slots", model::slots);
-				geom.integer("df2_block_size", model::df2_block_size);
-				geom.integer("max_verify_rows", model::max_verify_rows);
+/** Serializes the full benchmark ledger as compact, UTF-8-valid JSON. */
+export [[nodiscard]] auto encode_ledger(Ledger const& l) -> std::string {
+	return json::encode([&l](auto& out) {
+		json::write_object(out, [&l]<class O>(json::Members<O>& root) {
+			root.integer("schema_version", 1); root.string("timestamp_utc", l.timestamp_utc);
+			root.string("status", spelling(l.outcome)); root.string("server", l.server_text);
+			root.string("api", spelling(l.api)); root.string("api_path", api_path(l.api));
+			root.string("mode", spelling(l.mode));
+			root.nullable("preset", l.preset.transform([](PresetKind p) { return spelling(p); }));
+			root.string("workload", spelling(l.workload)); root.string("model", l.model);
+			root.string("reasoning_effort", spelling(l.effort, l.api)); root.real("temperature", l.temperature);
+			root.integer("seed", l.seed); root.integer("max_tokens", l.max_tokens);
+			root.integer("runs", l.runs); root.integer("timeout_ms", l.timeout.count());
+			root.object("model_geometry", [](json::Members<O>& g) {
+				g.integer("layers", model::layers); g.integer("hidden", model::hidden); g.integer("vocab", model::vocab);
+				g.integer("max_positions", model::max_positions); g.integer("slots", model::slots);
+				g.integer("df2_block_size", model::df2_block_size); g.integer("max_verify_rows", model::max_verify_rows);
 			});
-			root.array("records", [&ledger](json::Elements<O>& items) {
-				for (auto const& record : ledger.records) {
-					put_record(items, record);
-				}
-			});
+			root.array("records", [&l](json::Elements<O>& items) { for (auto const& rec : l.records) { put_record(items, rec); } });
 		});
 	});
 }
 
-/** Renders a crisp console summary table for the benchmark ledger. */
-export [[nodiscard]] auto format_summary_table(Ledger const& ledger) -> std::string {
-	auto out = std::string{};
-	out += std::format("hadal-bench | mode={} | api={} ({}) | workload={} | model={} | temp={:.2f} | status={}\n", spelling(ledger.mode),
-	                   spelling(ledger.api), api_path(ledger.api), spelling(ledger.workload), ledger.model, ledger.temperature,
-	                   spelling(ledger.outcome));
-	out += std::format("{:<22} {:>4} {:>8} {:>8} {:>8} {:>10} {:>10} {:>10} {:>9} {:>9} {:>9} {:>7}\n", "case", "c", "in_tok", "cached",
-	                   "out_tok", "prefill/s", "dec_agg/s", "dec_best", "ttft_p50", "itl_p50", "itl_p99", "status");
+export [[nodiscard]] auto format_summary_table(Ledger const& l) -> std::string {
+	auto out = std::format("hadal-bench | mode={} | api={} ({}) | workload={} | model={} | temp={:.2f} | status={}\n"
+	                       "{:<22} {:>4} {:>8} {:>8} {:>8} {:>10} {:>10} {:>10} {:>9} {:>9} {:>9} {:>7}\n",
+	                       spelling(l.mode), spelling(l.api), api_path(l.api), spelling(l.workload), l.model, l.temperature,
+	                       spelling(l.outcome), "case", "c", "in_tok", "cached", "out_tok", "prefill/s", "dec_agg/s", "dec_best",
+	                       "ttft_p50", "itl_p50", "itl_p99", "status");
 	out += std::string(126, '-') + "\n";
-	for (auto const& rec : ledger.records) {
-		out += std::format("{:<22} {:>4} {:>8} {:>8} {:>8} {:>10.1f} {:>10.1f} {:>10.1f} {:>8.2f}m {:>8.2f}m {:>8.2f}m {:>7}\n", rec.label,
-		                   rec.concurrency, rec.usage.prompt_tokens, rec.usage.cached_tokens, rec.usage.output_tokens, rec.prefill_tok_s,
-		                   rec.decode_tok_s_aggregate, rec.decode_tok_s_best, rec.ttft_ms.p50, rec.itl_ms.p50, rec.itl_ms.p99,
-		                   spelling(rec.outcome));
+	for (auto const& r : l.records) {
+		out += std::format("{:<22} {:>4} {:>8} {:>8} {:>8} {:>10.1f} {:>10.1f} {:>10.1f} {:>8.2f}m {:>8.2f}m {:>8.2f}m {:>7}\n", r.label,
+		                   r.concurrency, r.usage.prompt_tokens, r.usage.cached_tokens, r.usage.output_tokens, r.prefill_tok_s,
+		                   r.decode_tok_s_aggregate, r.decode_tok_s_best, r.ttft_ms.p50, r.itl_ms.p50, r.itl_ms.p99, spelling(r.outcome));
 	}
 	return out;
 }

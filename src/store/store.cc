@@ -37,20 +37,11 @@ export struct ResponseId {
 		if (text.size() != text_bytes || !text.starts_with(prefix)) {
 			return std::nullopt;
 		}
-		auto const half = [](std::string_view digits) -> std::optional<std::uint64_t> {
-			auto value = std::uint64_t{0};
-			for (auto const digit : digits) {
-				auto const at = std::string_view{"0123456789abcdef"}.find(digit);
-				if (at == std::string_view::npos) {
-					return std::nullopt;
-				}
-				value = (value << 4U) | at;
-			}
-			return value;
-		};
-		auto const high = half(text.substr(prefix.size(), 16));
-		auto const low = half(text.substr(prefix.size() + 16, 16));
-		if (!high || !low) {
+		auto const digits = text.substr(prefix.size());
+		// Server-issued ids use lowercase hex only; `core::parse_hex` also accepts uppercase.
+		auto const high = core::parse_hex<std::uint64_t>(digits.substr(0, 16));
+		auto const low = core::parse_hex<std::uint64_t>(digits.substr(16, 16));
+		if (!high || !low || std::ranges::any_of(digits, [](char ch) { return ch >= 'A' && ch <= 'F'; })) {
 			return std::nullopt;
 		}
 		return ResponseId{.high = *high, .low = *low};
@@ -126,78 +117,42 @@ export inline constexpr Bounds server_bounds{.responses = server_store_max_respo
 static_assert(server_bounds.bytes >= max_sequence_bytes + (2 * json::request_bounds.document_bytes),
               "store byte bound accommodates full 1M-context stored responses");
 
-struct TextBytes {
-	[[nodiscard]] auto operator()(json::MessageItem const& item) const -> std::size_t {
-		return item.text.size();
-	}
-
-	[[nodiscard]] auto operator()(json::FunctionCallItem const& item) const -> std::size_t {
-		return item.call_id.size() + item.name.size() + item.arguments.text().size();
-	}
-
-	[[nodiscard]] auto operator()(json::FunctionOutputItem const& item) const -> std::size_t {
-		return item.call_id.size() + item.output.size();
-	}
-
-	[[nodiscard]] auto operator()(json::CustomCallItem const& item) const -> std::size_t {
-		return item.call_id.size() + item.name.size() + item.input.size();
-	}
-
-	[[nodiscard]] auto operator()(json::CustomOutputItem const& item) const -> std::size_t {
-		return item.call_id.size() + item.output.size();
-	}
-
-	[[nodiscard]] auto operator()(json::ReasoningItem const& item) const -> std::size_t {
-		return item.text.size();
-	}
-
-	[[nodiscard]] auto operator()(json::ReasoningOutput const& item) const -> std::size_t {
-		return item.id.size() + item.text.size();
-	}
-
-	[[nodiscard]] auto operator()(json::MessageOutput const& item) const -> std::size_t {
-		return item.id.size() + item.text.size();
-	}
-
-	[[nodiscard]] auto operator()(json::FunctionCallOutput const& item) const -> std::size_t {
-		return item.id.size() + item.call_id.size() + item.name.size() + item.arguments.size();
-	}
-
-	[[nodiscard]] auto operator()(json::CustomCallOutput const& item) const -> std::size_t {
-		return item.id.size() + item.call_id.size() + item.name.size() + item.input.size();
-	}
-};
-
 /** What a stored response takes against a store's byte bound: its struct sizes, its tokens, and every dynamic string. */
 export [[nodiscard]] auto footprint(Stored const& stored) -> std::size_t {
+	auto const opt_size = [](std::optional<std::string> const& text) { return text ? text->size() : std::size_t{0}; };
 	auto bytes = sizeof(Stored) + sizeof(ResponseId) + (stored.sequence.size() * sizeof(tokenizer::Id));
 	for (auto const& input : stored.input) {
-		bytes += sizeof(json::StoredInput) + input.id.size() + std::visit(TextBytes{}, input.item);
+		bytes += sizeof(json::StoredInput) + input.id.size() +
+		         core::match(
+		             input.item, [](json::MessageItem const& item) { return item.text.size(); },
+		             [](json::FunctionCallItem const& item) { return item.call_id.size() + item.name.size() + item.arguments.text().size(); },
+		             [](json::FunctionOutputItem const& item) { return item.call_id.size() + item.output.size(); },
+		             [](json::CustomCallItem const& item) { return item.call_id.size() + item.name.size() + item.input.size(); },
+		             [](json::CustomOutputItem const& item) { return item.call_id.size() + item.output.size(); },
+		             [](json::ReasoningItem const& item) { return item.text.size(); });
 	}
 	for (auto const& output : stored.response.output) {
-		bytes += sizeof(json::OutputItem) + std::visit(TextBytes{}, output);
+		bytes += sizeof(json::OutputItem) +
+		         core::match(
+		             output, [](json::ReasoningOutput const& item) { return item.id.size() + item.text.size(); },
+		             [](json::MessageOutput const& item) { return item.id.size() + item.text.size(); },
+		             [](json::FunctionCallOutput const& item) {
+			             return item.id.size() + item.call_id.size() + item.name.size() + item.arguments.size();
+		             },
+		             [](json::CustomCallOutput const& item) {
+			             return item.id.size() + item.call_id.size() + item.name.size() + item.input.size();
+		             });
 	}
 	auto const& response = stored.response;
-	bytes += response.id.size() + response.model.size();
-	if (response.instructions) {
-		bytes += response.instructions->size();
-	}
-	if (response.previous_response_id) {
-		bytes += response.previous_response_id->size();
-	}
+	bytes += response.id.size() + response.model.size() + opt_size(response.instructions) + opt_size(response.previous_response_id);
 	for (auto const& pair : response.metadata) {
 		bytes += sizeof(json::MetadataPair) + pair.key.size() + pair.value.size();
 	}
 	for (auto const& tool : response.tools) {
-		bytes += sizeof(json::Tool) + tool.name.size();
-		if (tool.description) {
-			bytes += tool.description->size();
-		}
-		if (auto const function = core::alternative<json::FunctionTool>(tool.input); function && function->parameters) {
-			bytes += function->parameters->text().size();
-		} else if (auto const custom = core::alternative<json::CustomTool>(tool.input); custom && custom->grammar) {
-			bytes += custom->grammar->definition.size();
-		}
+		bytes += sizeof(json::Tool) + tool.name.size() + opt_size(tool.description) +
+		         core::match(
+		             tool.input, [](json::FunctionTool const& fn) { return fn.parameters ? fn.parameters->text().size() : std::size_t{0}; },
+		             [](json::CustomTool const& custom) { return custom.grammar ? custom.grammar->definition.size() : std::size_t{0}; });
 	}
 	return bytes;
 }
@@ -230,17 +185,16 @@ public:
 
 	/** Stores a response under a fresh id, evicting the least recently used until it fits. */
 	auto insert(ResponseId id, Stored&& stored) -> void {
-		auto entry = Entry{.stored = std::move(stored), .at = {}, .bytes = 0};
-		entry.bytes = footprint(entry.stored);
+		auto const size = footprint(stored);
 		// A response is bounded by the context and the largest response body, far below the store's bound.
-		core::invariant(entry.bytes <= L.bytes && !entries_.contains(id));
-		while (entries_.size() == L.responses || bytes_ + entry.bytes > L.bytes) {
-			evict();
+		core::invariant(size <= L.bytes && !entries_.contains(id));
+		while (entries_.size() == L.responses || bytes_ + size > L.bytes) {
+			core::invariant(!order_.empty());
+			std::ignore = remove(order_.front());
 		}
 		order_.push_back(id);
-		entry.at = std::prev(order_.end());
-		bytes_ += entry.bytes;
-		entries_.emplace(id, std::move(entry));
+		bytes_ += size;
+		entries_.emplace(id, Entry{.stored = std::move(stored), .at = std::prev(order_.end()), .bytes = size});
 	}
 
 	/** The stored response, now the most recently used; nothing when it is not stored. */
@@ -278,11 +232,6 @@ private:
 		std::list<ResponseId>::iterator at;
 		std::size_t bytes;
 	};
-
-	auto evict() -> void {
-		core::invariant(!order_.empty());
-		std::ignore = remove(order_.front());
-	}
 
 	std::list<ResponseId> order_;
 	std::unordered_map<ResponseId, Entry, Hash> entries_;

@@ -8,93 +8,54 @@ import engine.json;
 import :boundary;
 import :error;
 
-/**
- * The answers that need no engine: the model list, readiness, the engine's snapshot, and the queries of the stored
- * response routes, each refused by name where the sdk's value is one the server does not serve.
- */
+/** Engine-free routes: readiness/health, model listing, `/status` snapshot encoding, and stored-response query checks. */
 namespace engine::openai {
 
-/** The engine is loading: nothing but `/health` is served. */
-export struct Loading {
-	[[nodiscard]] constexpr auto operator==(Loading const&) const -> bool = default;
-};
-
-/** Whether the engine serves: held once, by the service, and changed only by the updates posted to it. */
+export struct Loading { [[nodiscard]] constexpr auto operator==(Loading const&) const -> bool = default; };
 export using Readiness = std::variant<Loading, EngineFailed, Ready>;
 
-/** The refusal of every route but `/health` while the engine does not serve. */
 export [[nodiscard]] auto unready(Readiness const& readiness) -> std::optional<ApiError> {
-	if (std::holds_alternative<Loading>(readiness)) {
-		return ApiError{.code = Code::EngineLoading, .message = "the engine is still loading; retry shortly", .param = std::nullopt};
-	}
-	if (auto const failed = core::alternative<EngineFailed>(readiness)) {
-		return ApiError{.code = Code::EngineFailed, .message = std::format("the engine failed: {}", failed->reason), .param = std::nullopt};
-	}
-	return std::nullopt;
+	return core::match(
+	    readiness,
+	    [](Loading const&) -> std::optional<ApiError> {
+		    return ApiError{.code = Code::EngineLoading, .message = "the engine is still loading; retry shortly", .param = std::nullopt};
+	    },
+	    [](EngineFailed const& f) -> std::optional<ApiError> {
+		    return ApiError{.code = Code::EngineFailed, .message = std::format("the engine failed: {}", f.reason), .param = std::nullopt};
+	    },
+	    [](Ready const&) -> std::optional<ApiError> { return std::nullopt; });
 }
 
-/** GET /health: 200 once the engine serves; 503 with the reason until then, or for good once it failed. */
 export [[nodiscard]] auto health_response(Readiness const& readiness) -> http::Response {
 	auto const status = std::holds_alternative<Ready>(readiness) ? http::StatusCode::Ok : http::StatusCode::ServiceUnavailable;
 	auto body = json::encode([&readiness](auto& out) {
-		json::write_object(out, [&readiness](auto& members) {
-			if (std::holds_alternative<Ready>(readiness)) {
-				members.string("status", "ok");
-			} else if (std::holds_alternative<Loading>(readiness)) {
-				members.string("status", "loading");
-				members.string("reason", "the engine is still loading");
-			} else {
-				members.string("status", "failed");
-				members.string("reason", std::get<EngineFailed>(readiness).reason);
-			}
+		json::write_object(out, [&readiness](auto& m) {
+			core::match(
+			    readiness,
+			    [&](Ready const&) { m.string("status", "ok"); },
+			    [&](Loading const&) { m.string("status", "loading"); m.string("reason", "the engine is still loading"); },
+			    [&](EngineFailed const& f) { m.string("status", "failed"); m.string("reason", f.reason); });
 		});
 	});
 	return http::Response{.status = status, .content_type = http::ContentType::Json, .body = std::move(body)};
 }
 
-/** GET /v1/models: the one model. `created` is when the server started, in Unix seconds. */
 export [[nodiscard]] auto models_body(std::int64_t created) -> std::string {
 	return json::encode([created](auto& out) {
 		json::write_object(out, [created]<class O>(json::Members<O>& list) {
 			list.string("object", "list");
 			list.array("data", [created](json::Elements<O>& models) {
-				models.object([created](json::Members<O>& entry) {
-					entry.string("id", model_id);
-					entry.string("object", "model");
-					entry.integer("created", created);
-					entry.string("owned_by", "hadal");
+				models.object([created](json::Members<O>& e) {
+					e.string("id", model_id);
+					e.string("object", "model");
+					e.integer("created", created);
+					e.string("owned_by", "hadal");
 				});
 			});
 		});
 	});
 }
 
-template<json::Sink O>
-struct SlotFields {
-	json::Members<O>& members;
-
-	auto operator()(Vacant const& /*vacant*/) const -> void {
-		members.string("phase", "vacant");
-	}
-
-	auto operator()(Prefilling<std::string> const& slot) const -> void {
-		members.string("phase", "prefill");
-		members.string("request", slot.tag);
-		members.integer("prompt_tokens", slot.prompt_tokens);
-		members.integer("cached_tokens", slot.cached_tokens);
-		members.integer("prefilled_tokens", slot.prefilled_tokens);
-	}
-
-	auto operator()(Decoding<std::string> const& slot) const -> void {
-		members.string("phase", "decode");
-		members.string("request", slot.tag);
-		members.integer("prompt_tokens", slot.prompt_tokens);
-		members.integer("cached_tokens", slot.cached_tokens);
-		members.integer("generated_tokens", slot.generated_tokens);
-	}
-};
-
-/** GET /status: the engine's latest snapshot, or `null` before it posted one. */
 export [[nodiscard]] auto status_body(std::optional<Snapshot> const& snapshot) -> std::string {
 	return json::encode([&snapshot](auto& out) {
 		json::write_object(out, [&snapshot]<class O>(json::Members<O>& members) {
@@ -105,26 +66,35 @@ export [[nodiscard]] auto status_body(std::optional<Snapshot> const& snapshot) -
 			members.object("engine", [&snapshot](json::Members<O>& engine) {
 				engine.array("slots", [&snapshot](json::Elements<O>& slots) {
 					for (auto const& slot : snapshot->slots) {
-						slots.object([&slot](json::Members<O>& written) {
-							std::visit(SlotFields<O>{.members = written}, slot);
+						slots.object([&slot](json::Members<O>& w) {
+							core::match(
+							    slot,
+							    [&](Vacant const&) { w.string("phase", "vacant"); },
+							    [&](Prefilling<std::string> const& s) {
+								    w.string("phase", "prefill"); w.string("request", s.tag);
+								    w.integer("prompt_tokens", s.prompt_tokens); w.integer("cached_tokens", s.cached_tokens);
+								    w.integer("prefilled_tokens", s.prefilled_tokens);
+							    },
+							    [&](Decoding<std::string> const& s) {
+								    w.string("phase", "decode"); w.string("request", s.tag);
+								    w.integer("prompt_tokens", s.prompt_tokens); w.integer("cached_tokens", s.cached_tokens);
+								    w.integer("generated_tokens", s.generated_tokens);
+							    });
 						});
 					}
 				});
 				engine.integer("queued", snapshot->queued);
-				engine.object("kv_pool", [&snapshot](json::Members<O>& pool) {
-					pool.integer("blocks", snapshot->pool.blocks);
-					pool.integer("used_blocks", snapshot->pool.used_blocks);
-					pool.integer("cached_blocks", snapshot->pool.cached_blocks);
+				engine.object("kv_pool", [&snapshot](json::Members<O>& p) {
+					p.integer("blocks", snapshot->pool.blocks);
+					p.integer("used_blocks", snapshot->pool.used_blocks);
+					p.integer("cached_blocks", snapshot->pool.cached_blocks);
 				});
-				auto const& counters = snapshot->counters;
-				engine.object("counters", [&counters](json::Members<O>& written) {
-					written.integer("cycles", counters.cycles);
-					written.integer("drafted_tokens", counters.drafted_tokens);
-					written.integer("accepted_tokens", counters.accepted_tokens);
-					written.integer("prefill_chunks", counters.prefill_chunks);
-					written.integer("prefill_tokens", counters.prefill_tokens);
-					written.integer("preemptions", counters.preemptions);
-					written.integer("snapshots_refused", counters.snapshots_refused);
+				auto const& c = snapshot->counters;
+				engine.object("counters", [&c](json::Members<O>& w) {
+					w.integer("cycles", c.cycles); w.integer("drafted_tokens", c.drafted_tokens);
+					w.integer("accepted_tokens", c.accepted_tokens); w.integer("prefill_chunks", c.prefill_chunks);
+					w.integer("prefill_tokens", c.prefill_tokens); w.integer("preemptions", c.preemptions);
+					w.integer("snapshots_refused", c.snapshots_refused);
 				});
 			});
 		});
@@ -135,88 +105,39 @@ export [[nodiscard]] auto status_body(std::optional<Snapshot> const& snapshot) -
 	return std::unexpected(ApiError{.code = code, .message = std::move(message), .param = std::string{name}});
 }
 
-/** A query parameter the server takes at one value only: `served` is accepted, `unserved` refused by name. */
-[[nodiscard]] auto two_valued(http::QueryParameter const& parameter, std::string_view served, std::string_view unserved)
-    -> core::Result<void, ApiError> {
-	if (parameter.value == served) {
-		return {};
-	}
-	if (parameter.value == unserved) {
-		return query_fault(Code::UnsupportedParameter, parameter.name,
-		                   std::format("'{}' is not supported with the value {}", parameter.name, unserved));
-	}
-	return query_fault(Code::InvalidValue, parameter.name, std::format("'{}' must be true or false", parameter.name));
-}
-
-/**
- * GET /v1/responses/{id}'s query: `include` names output this server never makes, so any is refused; resuming a
- * stream (`stream=true`, `starting_after`) is refused, as is obfuscation; anything else is no parameter of the route.
- */
 export [[nodiscard]] auto check_retrieve(http::Query const& query) -> core::Result<void, ApiError> {
-	for (auto const& parameter : query.parameters) {
-		auto checked = core::Result<void, ApiError>{};
-		if (parameter.name == "include" || parameter.name == "include[]" || parameter.name == "starting_after") {
-			checked = query_fault(Code::UnsupportedParameter, parameter.name, std::format("'{}' is not supported", parameter.name));
-		} else if (parameter.name == "stream" || parameter.name == "include_obfuscation") {
-			checked = two_valued(parameter, "false", "true");
-		} else {
-			checked =
-			    query_fault(Code::UnknownParameter, parameter.name, std::format("'{}' is not a parameter of this route", parameter.name));
+	for (auto const& [name, value] : query.parameters) {
+		if (name == "include" || name == "include[]" || name == "starting_after") {
+			return query_fault(Code::UnsupportedParameter, name, std::format("'{}' is not supported", name));
 		}
-		if (!checked) {
-			return checked;
+		if (name == "stream" || name == "include_obfuscation") {
+			if (value == "false") { continue; }
+			if (value == "true") {
+				return query_fault(Code::UnsupportedParameter, name, std::format("'{}' is not supported with the value true", name));
+			}
+			return query_fault(Code::InvalidValue, name, std::format("'{}' must be true or false", name));
 		}
+		return query_fault(Code::UnknownParameter, name, std::format("'{}' is not a parameter of this route", name));
 	}
 	return {};
 }
 
-export enum class Order : std::uint8_t {
-	Ascending,
-	Descending,
-};
-
-/** One page of a stored response's input items, as the query asks for it. */
+export enum class Order : std::uint8_t { Ascending, Descending };
 export struct Paging {
 	std::optional<std::string> after;
 	std::size_t limit;
 	Order order;
-
 	[[nodiscard]] auto operator==(Paging const&) const -> bool = default;
 };
 
-/**
- * Default page size for `GET /v1/responses/{id}/input_items` when `limit` is omitted.
- * @limitKind published
- * @owner src/openai/routes.cc
- * @unit input items
- * @scope default `limit` query parameter on `GET /v1/responses/{id}/input_items`
- * @constraint default 20 items
- * @source OpenAI Responses API specification / openai-python v3.59.0 (`InputItemListParams.limit`)
- * @quote "A limit on the number of objects to be returned. Limit can range between 1 and 100, and the default is 20."
- * @verified 2026-12-09
- */
+// @limitKind published: OpenAI Responses `InputItemListParams.limit` default (20) and ceiling (100), openai-python v3.59.0.
 inline constexpr std::size_t default_page = 20;
-
-/**
- * Maximum page size for `GET /v1/responses/{id}/input_items`.
- * @limitKind published
- * @owner src/openai/routes.cc
- * @unit input items
- * @scope upper bound on `limit` query parameter on `GET /v1/responses/{id}/input_items`
- * @constraint at most 100 items per page
- * @source OpenAI Responses API specification / openai-python v3.59.0 (`InputItemListParams.limit`)
- * @quote "Limit can range between 1 and 100, and the default is 20."
- * @verified 2026-12-09
- */
 inline constexpr std::size_t max_page = 100;
 
-/** GET /v1/responses/{id}/input_items's query: `after`, `limit` (1 to 100, default 20), `order` (default `desc`). */
 export [[nodiscard]] auto paging_of(http::Query const& query) -> core::Result<Paging, ApiError> {
 	auto paging = Paging{.after = std::nullopt, .limit = default_page, .order = Order::Descending};
 	auto seen = std::vector<std::string_view>{};
-	for (auto const& parameter : query.parameters) {
-		auto const& name = parameter.name;
-		auto const& value = parameter.value;
+	for (auto const& [name, value] : query.parameters) {
 		if (std::ranges::contains(seen, std::string_view{name})) {
 			return query_fault(Code::InvalidValue, name, std::format("'{}' is given more than once", name));
 		}
@@ -244,18 +165,14 @@ export [[nodiscard]] auto paging_of(http::Query const& query) -> core::Result<Pa
 	return paging;
 }
 
-/** The page `paging` asks for of `items`, held in input order; `after` must name one of them. */
 export [[nodiscard]] auto page_of(std::span<json::StoredInput const> items, Paging const& paging) -> core::Result<std::string, ApiError> {
 	auto ordered = std::vector<json::StoredInput>{items.begin(), items.end()};
-	if (paging.order == Order::Descending) {
-		std::ranges::reverse(ordered);
-	}
+	if (paging.order == Order::Descending) { std::ranges::reverse(ordered); }
 	auto start = std::size_t{0};
 	if (paging.after) {
 		auto const found = std::ranges::find(ordered, *paging.after, &json::StoredInput::id);
 		if (found == ordered.end()) {
-			return query_fault(Code::InvalidValue, "after",
-			                   std::format("'after' names no input item of this response: '{}'", *paging.after));
+			return query_fault(Code::InvalidValue, "after", std::format("'after' names no input item of this response: '{}'", *paging.after));
 		}
 		start = core::narrow<std::size_t>(found - ordered.begin()) + 1;
 	}

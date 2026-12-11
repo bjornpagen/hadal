@@ -1,9 +1,8 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 # AGENTS.md
 
-This file is the law for every change to this repository, by humans and coding agents. PLAN.md is the spec; when the
-two conflict, stop and report the conflict; never pick silently. PINS.md records the toolchain in use and every
-deliberate deviation from this file.
+This file is the law for every change to this repository, by humans and coding agents. README.md is the public overview
+and architecture guide; PINS.md records the toolchain in use and every deliberate deviation from this file.
 
 The engine is one program for one model on one machine: **Qwen4-35B-A3B** on two NVLinked RTX 3090s (`sm_86`,
 NVLink4), tensor parallel 2, with compile-time precision tiers (**Tier A:** NVFP4/W4A16 g16 routed experts +

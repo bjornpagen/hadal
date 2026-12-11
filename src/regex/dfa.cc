@@ -21,10 +21,13 @@ export struct [[nodiscard]] AutomatonTooLarge {
 	[[nodiscard]] constexpr auto operator==(AutomatonTooLarge const&) const -> bool = default;
 };
 
-/**
- * The deterministic automaton of one expression, built whole: its states are the expression's distinct derivatives,
- * its transitions indexed by byte class. Built once when a grammar compiles, so matching never computes a derivative.
- */
+struct IdHash {
+	[[nodiscard]] constexpr auto operator()(std::uint32_t id) const -> std::size_t {
+		return static_cast<std::size_t>(core::splitmix64(id));
+	}
+};
+
+/** Deterministic automaton of one expression: states are distinct derivatives, transitions indexed by byte class. */
 export class Automaton {
 public:
 	/** Explores every derivative of `root`; refuses past `budget` states (the dead state included). */
@@ -32,26 +35,26 @@ public:
 		if (auto const text = store.literal_text(root); text && !text->empty()) {
 			return chain(*text, budget);
 		}
-		auto const roots = std::array{root};
 		auto out = Automaton{};
-		out.classes_ = store.byte_classes(roots);
+		out.classes_ = store.byte_classes(std::array{root});
 		out.class_count_ = std::uint32_t{*std::ranges::max_element(out.classes_)} + 1;
 		auto representatives = std::vector<std::uint8_t>(out.class_count_);
 		for (auto byte = 0U; byte < 256U; ++byte) {
 			representatives[out.classes_.at(byte)] = static_cast<std::uint8_t>(byte);
 		}
 		auto exprs = std::vector<Expr>{nothing};
-		auto index = std::unordered_map<std::uint32_t, State>{{nothing.id, dead}};
+		auto index = core::FlatMap<std::uint32_t, State, IdHash>{};
+		index.insert_or_assign(nothing.id, dead);
 		auto const intern = [&](Expr expr) -> std::optional<State> {
-			if (auto const found = index.find(expr.id); found != index.end()) {
-				return found->second;
+			if (auto const found = index.find(expr.id)) {
+				return *found;
 			}
 			if (exprs.size() >= budget) {
 				return std::nullopt;
 			}
 			auto const state = core::narrow<State>(exprs.size());
 			exprs.push_back(expr);
-			index.emplace(expr.id, state);
+			index.insert_or_assign(expr.id, state);
 			return state;
 		};
 		auto const start = intern(root);
@@ -91,7 +94,6 @@ public:
 		return std::ranges::all_of(row, [](State next) { return next == dead; });
 	}
 
-	/** The class of a byte: bytes of one class lead every state to the same state. */
 	[[nodiscard]] auto byte_class(std::uint8_t byte) const -> std::uint32_t {
 		return classes_.at(byte);
 	}
@@ -116,13 +118,13 @@ public:
 private:
 	Automaton() = default;
 
-	/** A literal's automaton, built as the chain it is: names, keys and enum values are most lexemes. */
+	/** A literal's automaton built directly as a chain: names, keys and enum values are most lexemes. */
 	[[nodiscard]] static auto chain(std::string_view text, std::size_t budget) -> core::Result<Automaton, AutomatonTooLarge> {
 		if (text.size() + 2 > budget) {
 			return std::unexpected(AutomatonTooLarge{});
 		}
 		auto out = Automaton{};
-		// Class 0 is every byte the literal does not hold; each byte it holds has a class of its own.
+		// Class 0 is every byte not in the literal; each distinct byte in the literal gets its own class.
 		for (auto const letter : text) {
 			auto& assigned = out.classes_.at(std::bit_cast<std::uint8_t>(letter));
 			if (assigned == 0) {
@@ -134,22 +136,16 @@ private:
 		out.next_.assign(states * out.class_count_, dead);
 		out.accepting_.assign(states, 0);
 		for (auto at = std::size_t{0}; at < text.size(); ++at) {
-			auto const state = at + 1;
-			out.next_[(state * out.class_count_) + out.classes_.at(std::bit_cast<std::uint8_t>(text[at]))] = core::narrow<State>(state + 1);
+			out.next_[((at + 1) * out.class_count_) + out.classes_.at(std::bit_cast<std::uint8_t>(text[at]))] = core::narrow<State>(at + 2);
 		}
 		out.accepting_[states - 1] = 1;
 		out.start_ = 1;
 		return out;
 	}
 
-	/**
-	 * Sends every transition into a state that can never reach acceptance to the dead state. Intersections and
-	 * complements leave such states behind (an expression need not simplify to the empty language to denote it), and
-	 * a lexer that entered one could never finish its lexeme.
-	 */
+	/** Redirects transitions into states that can never reach acceptance to `dead` (intersections/complements leave dead tails). */
 	auto prune() -> void {
 		auto const count = accepting_.size();
-		// Live states are found backwards from the accepting ones over the reversed transitions.
 		auto into_begin = std::vector<std::size_t>(count + 1, 0);
 		for (auto const next : next_) {
 			++into_begin[next + 1];
@@ -160,32 +156,27 @@ private:
 		for (auto at = std::size_t{0}; at < next_.size(); ++at) {
 			into[fill[next_[at]]++] = core::narrow<State>(at / class_count_);
 		}
-		auto live = std::vector<bool>(count, false);
+		auto live = accepting_;
 		auto pending = std::vector<State>{};
 		for (auto state = std::size_t{0}; state < count; ++state) {
-			if (accepting_[state] != 0) {
-				live[state] = true;
+			if (live[state] != 0) {
 				pending.push_back(core::narrow<State>(state));
 			}
 		}
 		while (!pending.empty()) {
 			auto const state = pending.back();
 			pending.pop_back();
-			for (auto at = into_begin[state]; at < into_begin[state + 1]; ++at) {
-				if (!live[into[at]]) {
-					live[into[at]] = true;
-					pending.push_back(into[at]);
+			for (auto const prev : std::span{into}.subspan(into_begin[state], into_begin[state + 1] - into_begin[state])) {
+				if (live[prev] == 0) {
+					live[prev] = 1;
+					pending.push_back(prev);
 				}
 			}
 		}
 		for (auto& next : next_) {
-			if (!live[next]) {
-				next = dead;
-			}
+			next = live[next] != 0 ? next : dead;
 		}
-		if (!live[start_]) {
-			start_ = dead;
-		}
+		start_ = live[start_] != 0 ? start_ : dead;
 	}
 
 	std::array<std::uint8_t, 256> classes_{};

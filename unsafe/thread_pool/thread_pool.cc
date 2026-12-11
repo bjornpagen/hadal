@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //
-// A fork-join pool for the cpu reference: a fixed set of worker threads that share out the indices of one synchronous
-// call. The reference's parallelism is exactly that shape (every output row of a matmul is independent and writes its
-// own place), and the sender vocabulary has no bulk algorithm; a sender scheduler would also have to queue operation
-// states by address. So the pool is a synchronous primitive: the work is borrowed for the call alone, and the call
-// returns only after every index has run and every worker has let go of it.
+// Synchronous fork-join pool for CPU reference loops: workers borrow one call's callable and claim indices lock-free
+// via `next_`; the call returns only after every index has run and all workers have gone idle.
 export module engine.thread_pool;
 
 import std;
@@ -12,7 +9,6 @@ import engine.core;
 
 namespace engine::thread_pool {
 
-/** One call's work, erased so the workers can run it: the borrowed callable and its index range. */
 struct Job {
 	void (*run)(void const* work, std::size_t index);
 	void const* work;
@@ -21,13 +17,11 @@ struct Job {
 
 export class Pool {
 public:
-	/** A pool of `workers` threads beside the caller's; the caller works too, so zero workers is a serial pool. */
+	/** A pool of `workers` threads beside the caller's; zero workers runs serially on the caller. */
 	explicit Pool(std::size_t workers) {
 		threads_.reserve(workers);
 		for (auto index = std::size_t{0}; index < workers; ++index) {
-			threads_.emplace_back([this](std::stop_token const& stop) {
-				serve(stop);
-			});
+			threads_.emplace_back([this](std::stop_token const& stop) { serve(stop); });
 		}
 	}
 
@@ -46,74 +40,62 @@ public:
 		posted_.notify_all();
 	}
 
-	/** Threads that run work, the caller's included. */
 	[[nodiscard]] auto threads() const -> std::size_t {
 		return threads_.size() + 1;
 	}
 
-	/**
-	 * Runs `work(index)` for every index below `count`, each exactly once, spread over the workers and the calling
-	 * thread, and returns when all have run. Indices are claimed in ascending order but run concurrently, so `work`
-	 * must make each index's effect independent of the others'.
-	 */
+	/** Runs `work(index)` once for every index below `count` across workers and the caller, returning when all finish. */
 	template<class Work>
 	    requires std::invocable<Work const&, std::size_t>
 	auto share(std::size_t count, Work const& work) -> void {
-		if (count == 0) {
+		if (threads_.empty() || count <= 1) {
+			for (auto index = std::size_t{0}; index < count; ++index) {
+				std::invoke(work, index);
+			}
 			return;
 		}
-		auto const run = [](void const* erased, std::size_t index) {
-			/* SAFETY: `erased` is the address of `work` below, alive until this call returns. */
-			std::invoke(*static_cast<Work const*>(erased), index);
+		auto const job = Job{
+		    .run =
+		        [](void const* erased, std::size_t index) {
+			        /* SAFETY: `erased` is the address of `work` below, alive until this call returns. */
+			        std::invoke(*static_cast<Work const*>(erased), index);
+		        },
+		    .work = &work,
+		    .count = count,
 		};
 		{
 			auto const lock = std::scoped_lock{mutex_};
 			core::invariant(!job_.has_value());
-			job_ = Job{.run = run, .work = &work, .count = count};
-			next_ = 0;
-			finished_ = 0;
+			job_ = job;
+			next_.store(0, std::memory_order_relaxed);
 			++generation_;
 		}
 		posted_.notify_all();
-		work_on(Job{.run = run, .work = &work, .count = count});
+		work_on(job);
 		auto lock = std::unique_lock{mutex_};
-		done_.wait(lock, [this, count] {
-			return finished_ == count && busy_ == 0;
-		});
+		// Caller already exhausted `next_ >= count`; waiting for `busy_ == 0` guarantees every claimed index finished.
+		done_.wait(lock, [this] { return busy_ == 0; });
 		job_.reset();
 	}
 
 private:
-	/** Claims and runs indices of `job` until none is left. */
 	auto work_on(Job const job) -> void {
-		while (true) {
-			auto index = std::size_t{0};
-			{
-				auto const lock = std::scoped_lock{mutex_};
-				if (next_ >= job.count) {
-					return;
-				}
-				index = next_;
-				++next_;
+		for (;;) {
+			auto const index = next_.fetch_add(1, std::memory_order_relaxed);
+			if (index >= job.count) {
+				return;
 			}
 			job.run(job.work, index);
-			auto const lock = std::scoped_lock{mutex_};
-			++finished_;
-			if (finished_ == job.count) {
-				done_.notify_all();
-			}
 		}
 	}
 
 	auto serve(std::stop_token const& stop) -> void {
 		auto seen = std::uint64_t{0};
-		while (true) {
+		for (;;) {
 			auto job = Job{};
 			{
 				auto lock = std::unique_lock{mutex_};
-				posted_.wait(lock, [&] {
-					return stop.stop_requested() || (job_.has_value() && generation_ != seen);
-				});
+				posted_.wait(lock, [&] { return stop.stop_requested() || (job_.has_value() && generation_ != seen); });
 				if (stop.stop_requested()) {
 					return;
 				}
@@ -123,8 +105,9 @@ private:
 			}
 			work_on(job);
 			auto const lock = std::scoped_lock{mutex_};
-			--busy_;
-			done_.notify_all();
+			if (--busy_ == 0) {
+				done_.notify_one();
+			}
 		}
 	}
 
@@ -133,11 +116,83 @@ private:
 	std::condition_variable done_;
 	std::optional<Job> job_;
 	std::uint64_t generation_ = 0;
-	std::size_t next_ = 0;
-	std::size_t finished_ = 0;
+	std::atomic<std::size_t> next_{0};
 	std::size_t busy_ = 0;
-	// Last, so the threads stop and join before the state they read is destroyed.
+	// Last, so workers stop and join before the synchronization state they read is destroyed.
 	std::vector<std::jthread> threads_;
+};
+
+/** Single dedicated OS thread owning bounded command intake and idle step execution (zero busy-spin when idle). */
+export template<std::movable Cmd>
+class DedicatedWorker {
+public:
+	template<class ProcessFn, class StepFn>
+	    requires std::move_constructible<ProcessFn> && std::move_constructible<StepFn> &&
+	             std::invocable<ProcessFn&, Cmd> && std::same_as<std::invoke_result_t<StepFn&>, bool>
+	DedicatedWorker(std::size_t max_queue, ProcessFn process_cmd, StepFn step_idle) : max_queue_{max_queue} {
+		core::invariant(max_queue_ > 0);
+		pending_.reserve(max_queue_);
+		thread_ = std::jthread{[this, process = std::move(process_cmd), step = std::move(step_idle)](
+		                           std::stop_token const& stop) mutable {
+			auto batch = std::vector<Cmd>{};
+			batch.reserve(max_queue_);
+			auto has_work = false;
+			for (;;) {
+				{
+					auto lock = std::unique_lock{mutex_};
+					if (pending_.empty() && !has_work) {
+						wake_.wait(lock, [&] { return stop.stop_requested() || !pending_.empty(); });
+					}
+					if (stop.stop_requested()) {
+						return;
+					}
+					batch.swap(pending_);
+				}
+				for (auto& cmd : batch) {
+					std::invoke(process, std::move(cmd));
+				}
+				batch.clear();
+				if (stop.stop_requested()) {
+					return;
+				}
+				has_work = std::invoke(step);
+			}
+		}};
+	}
+
+	DedicatedWorker(DedicatedWorker const&) = delete;
+	auto operator=(DedicatedWorker const&) -> DedicatedWorker& = delete;
+	DedicatedWorker(DedicatedWorker&&) = delete;
+	auto operator=(DedicatedWorker&&) -> DedicatedWorker& = delete;
+
+	~DedicatedWorker() {
+		{
+			auto const lock = std::scoped_lock{mutex_};
+			thread_.request_stop();
+		}
+		wake_.notify_one();
+	}
+
+	/** Enqueues one command without blocking on worker execution; returns false if the bounded queue is full. */
+	[[nodiscard]] auto post(Cmd command) -> bool {
+		{
+			auto const lock = std::scoped_lock{mutex_};
+			if (pending_.size() >= max_queue_) {
+				return false;
+			}
+			pending_.push_back(std::move(command));
+		}
+		wake_.notify_one();
+		return true;
+	}
+
+private:
+	std::size_t max_queue_;
+	std::mutex mutex_;
+	std::condition_variable wake_;
+	std::vector<Cmd> pending_;
+	// Last, so the worker stops and joins before the queue and synchronization primitives are destroyed.
+	std::jthread thread_;
 };
 
 }

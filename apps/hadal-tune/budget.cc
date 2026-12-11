@@ -2,40 +2,23 @@
 export module engine.tune_app:budget;
 
 import std;
+import engine.cli;
 import engine.hugepage;
 import engine.json;
 import engine.model;
 
 namespace engine::tune_app {
 
-/**
- * SI decimal gigabyte divisor matching `linux/tune/setup_host.sh` conservative 1 GiB hugepage floors.
- * @limitKind published
- * @owner apps/hadal-tune/budget.cc
- * @unit bytes per GB
- * @scope conservative 1 GiB hugepage reservation sizing for host PLE + embedding + staging rings
- * @source SI decimal gigabyte definition (10^9 B < 2^30 B)
- */
+// @limitKind published; SI decimal GB divisor matching `linux/tune/setup_host.sh` conservative 1 GiB hugepage floors
 export inline constexpr std::size_t decimal_gb_bytes = 1'000'000'000;
-
-/** Minimum 1 GiB hugepages for lossless BF16 PLE + BF16 embed_tokens + staging rings (`41 + 2 = 43`). */
 export inline constexpr std::size_t min_hugepages_1g_bf16 =
     model::divide_up(model::ple_host_bytes_bf16, decimal_gb_bytes) + model::divide_up(model::embed_host_bytes, decimal_gb_bytes);
-
-/** Minimum 1 GiB hugepages for Official FP8 PLE + BF16 embed_tokens + staging rings (`21 + 2 = 23`). */
 export inline constexpr std::size_t min_hugepages_1g_fp8 =
     model::divide_up(model::ple_host_bytes_fp8, decimal_gb_bytes) + model::divide_up(model::embed_host_bytes, decimal_gb_bytes);
+static_assert(min_hugepages_1g_bf16 == 43 && min_hugepages_1g_fp8 == 23);
 
-static_assert(min_hugepages_1g_bf16 == 43, "BF16 PLE hugepage floor is 43 x 1 GiB");
-static_assert(min_hugepages_1g_fp8 == 23, "FP8 PLE hugepage floor is 23 x 1 GiB");
+export enum class ContextVerdict : std::uint8_t { Fits1M, Below1M };
 
-/** Whether a compile-time precision tier fits the full native 1,048,576-token context window on 2x 24 GiB. */
-export enum class ContextVerdict : std::uint8_t {
-	Fits1M,
-	Below1M,
-};
-
-/** One named compile-time VRAM/host-RAM tier profile derived from `engine.model`. */
 export struct TierBudgetProfile {
 	std::string_view id;
 	std::string_view label;
@@ -45,7 +28,6 @@ export struct TierBudgetProfile {
 	std::size_t min_1gib_hugepages;
 };
 
-/** Complete compile-time hardware and memory budget snapshot derived solely from `engine.model`. */
 export struct BudgetReport {
 	std::size_t cards;
 	std::size_t sms_per_card;
@@ -69,68 +51,36 @@ export struct BudgetReport {
 
 [[nodiscard]] consteval auto make_profile(std::string_view id, std::string_view label, model::VramBudget const& vram,
                                           std::size_t ple_bytes, std::size_t min_pages) -> TierBudgetProfile {
-	return TierBudgetProfile{
-	    .id = id,
-	    .label = label,
-	    .vram = vram,
-	    .context_1m = vram.max_kv_tokens >= model::max_positions ? ContextVerdict::Fits1M : ContextVerdict::Below1M,
-	    .ple_host_bytes = ple_bytes,
-	    .min_1gib_hugepages = min_pages,
-	};
+	return {.id = id, .label = label, .vram = vram,
+	        .context_1m = vram.max_kv_tokens >= model::max_positions ? ContextVerdict::Fits1M : ContextVerdict::Below1M,
+	        .ple_host_bytes = ple_bytes, .min_1gib_hugepages = min_pages};
 }
 
-/** Exact compile-time Qwen4-35B-A3B hardware and memory budget derived from `engine.model`. */
 export [[nodiscard]] consteval auto build_budget_report() -> BudgetReport {
-	return BudgetReport{
-	    .cards = model::cards,
-	    .sms_per_card = model::sm86_sms,
-	    .card_memory_bytes = model::card_memory_bytes,
-	    .vmm_granularity_bytes = model::allocation_granularity,
-	    .slots = model::slots,
-	    .max_positions = model::max_positions,
-	    .workspace_bytes = model::workspace_bytes,
-	    .driver_reserve_bytes = model::driver_reserve_bytes,
-	    .kv_block_tokens = model::kv_block_tokens,
-	    .kv_table_blocks = model::kv_table_blocks,
-	    .ple_host_bytes_bf16 = model::ple_host_bytes_bf16,
-	    .ple_host_bytes_fp8 = model::ple_host_bytes_fp8,
-	    .embed_host_bytes = model::embed_host_bytes,
-	    .min_1gib_hugepages_bf16 = min_hugepages_1g_bf16,
+	return {
+	    .cards = model::cards, .sms_per_card = model::sm86_sms, .card_memory_bytes = model::card_memory_bytes,
+	    .vmm_granularity_bytes = model::allocation_granularity, .slots = model::slots, .max_positions = model::max_positions,
+	    .workspace_bytes = model::workspace_bytes, .driver_reserve_bytes = model::driver_reserve_bytes,
+	    .kv_block_tokens = model::kv_block_tokens, .kv_table_blocks = model::kv_table_blocks,
+	    .ple_host_bytes_bf16 = model::ple_host_bytes_bf16, .ple_host_bytes_fp8 = model::ple_host_bytes_fp8,
+	    .embed_host_bytes = model::embed_host_bytes, .min_1gib_hugepages_bf16 = min_hugepages_1g_bf16,
 	    .min_1gib_hugepages_fp8 = min_hugepages_1g_fp8,
 	    .exact_1gib_pages_ple_bf16 = model::divide_up(model::ple_host_bytes_bf16, hugepage::page_bytes_1gib),
 	    .exact_1gib_pages_ple_fp8 = model::divide_up(model::ple_host_bytes_fp8, hugepage::page_bytes_1gib),
-	    .profiles =
-	        {
-	            make_profile("tier_a_bf16_kv", "Tier A (NVFP4 + INT8 dense + BF16 KV + MTP)", model::tier_a_budget,
-	                         model::ple_host_bytes_bf16, min_hugepages_1g_bf16),
-	            make_profile("tier_a_bf16_dense", "Tier A (NVFP4 + BF16 dense + BF16 KV + MTP)", model::tier_a_bf16_dense_budget,
-	                         model::ple_host_bytes_bf16, min_hugepages_1g_bf16),
-	            make_profile("tier_b_fp8_kv", "Tier B (Official FP8 + INT8 dense + FP8 KV + MTP)", model::tier_b_fp8_kv_budget,
-	                         model::ple_host_bytes_fp8, min_hugepages_1g_fp8),
-	            make_profile("tier_b_fp8_kv_no_mtp", "Tier B (Official FP8 + INT8 dense + FP8 KV, no MTP)", model::tier_b_no_mtp_budget,
-	                         model::ple_host_bytes_fp8, min_hugepages_1g_fp8),
-	            make_profile("tier_b_bf16_kv", "Tier B (Official FP8 + INT8 dense + BF16 KV + MTP)", model::tier_b_bf16_kv_budget,
-	                         model::ple_host_bytes_fp8, min_hugepages_1g_fp8),
-	        },
+	    .profiles = {{
+	        make_profile("tier_a_bf16_kv", "Tier A (NVFP4 + INT8 dense + BF16 KV + MTP)", model::tier_a_budget, model::ple_host_bytes_bf16, min_hugepages_1g_bf16),
+	        make_profile("tier_a_bf16_dense", "Tier A (NVFP4 + BF16 dense + BF16 KV + MTP)", model::tier_a_bf16_dense_budget, model::ple_host_bytes_bf16, min_hugepages_1g_bf16),
+	        make_profile("tier_b_fp8_kv", "Tier B (Official FP8 + INT8 dense + FP8 KV + MTP)", model::tier_b_fp8_kv_budget, model::ple_host_bytes_fp8, min_hugepages_1g_fp8),
+	        make_profile("tier_b_fp8_kv_no_mtp", "Tier B (Official FP8 + INT8 dense + FP8 KV, no MTP)", model::tier_b_no_mtp_budget, model::ple_host_bytes_fp8, min_hugepages_1g_fp8),
+	        make_profile("tier_b_bf16_kv", "Tier B (Official FP8 + INT8 dense + BF16 KV + MTP)", model::tier_b_bf16_kv_budget, model::ple_host_bytes_fp8, min_hugepages_1g_fp8),
+	    }},
 	};
 }
 
 export inline constexpr BudgetReport compiled_budget = build_budget_report();
+static_assert(compiled_budget.workspace_bytes == model::allocated(model::Count{442} * 1024 * 1024));
 
-static_assert(compiled_budget.workspace_bytes == model::allocated(model::Count{442} * 1024 * 1024),
-              "per-card workspace budget is exactly 442 MiB");
-
-[[nodiscard]] auto gib_text(std::size_t bytes) -> std::string {
-	return std::format("{:.2f} GiB", static_cast<double>(bytes) / static_cast<double>(hugepage::page_bytes_1gib));
-}
-
-[[nodiscard]] auto mib_text(std::size_t bytes) -> std::string {
-	auto constexpr mib = std::size_t{1} << 20U;
-	return std::format("{:.2f} MiB", static_cast<double>(bytes) / static_cast<double>(mib));
-}
-
-/** Formats the compile-time hardware & VRAM budget table as human-readable text. */
-export [[nodiscard]] auto format_budget_text(BudgetReport const& report) -> std::string {
+export [[nodiscard]] auto format_budget_text(BudgetReport const& r) -> std::string {
 	auto out = std::format(
 	    "hadal-tune Hardware & Memory Budget — Qwen4-35B-A3B (2x RTX 3090 sm_86, NVLink4)\n"
 	    "================================================================================\n"
@@ -139,82 +89,59 @@ export [[nodiscard]] auto format_budget_text(BudgetReport const& report) -> std:
 	    "  Live Slots:          {} concurrent sequences\n"
 	    "  Native Context:      {} tokens ({} blocks x {} tok/block)\n"
 	    "  Workspace / Card:    {} ({} bytes)\n"
-	    "  Driver Reserve:      {} (cudaLimitStackSize=0)\n"
-	    "\n"
+	    "  Driver Reserve:      {} (cudaLimitStackSize=0)\n\n"
 	    "Host NUMA Node-0 RAM & 1 GiB Hugepage Sizing:\n"
 	    "  PLE Table (BF16):    {} ({} bytes; {} exact 1 GiB pages; floor={} x 1 GiB)\n"
 	    "  PLE Table (FP8):     {} ({} bytes; {} exact 1 GiB pages; floor={} x 1 GiB)\n"
 	    "  embed_tokens (BF16): {} ({} bytes)\n"
-	    "  NUMA Node-0 Minimum: {} GiB reserved for BF16 PLE / {} GiB reserved for FP8 PLE\n"
-	    "\n"
+	    "  NUMA Node-0 Minimum: {} GiB reserved for BF16 PLE / {} GiB reserved for FP8 PLE\n\n"
 	    "Per-Card VRAM Tier Comparison:\n"
 	    "  {:<52} {:>10} {:>10} {:>10} {:>10} {:>7}\n"
 	    "  {:-<52} {:-<10} {:-<10} {:-<10} {:-<10} {:-<7}\n",
-	    report.cards, report.sms_per_card, gib_text(report.card_memory_bytes), mib_text(report.vmm_granularity_bytes), report.slots,
-	    report.max_positions, report.kv_table_blocks, report.kv_block_tokens, mib_text(report.workspace_bytes), report.workspace_bytes,
-	    mib_text(report.driver_reserve_bytes), gib_text(report.ple_host_bytes_bf16), report.ple_host_bytes_bf16,
-	    report.exact_1gib_pages_ple_bf16, report.min_1gib_hugepages_bf16, gib_text(report.ple_host_bytes_fp8), report.ple_host_bytes_fp8,
-	    report.exact_1gib_pages_ple_fp8, report.min_1gib_hugepages_fp8, gib_text(report.embed_host_bytes), report.embed_host_bytes,
-	    report.min_1gib_hugepages_bf16, report.min_1gib_hugepages_fp8, "Tier Profile", "Fixed", "Free KV", "Max KV", "1M Headrm", "1M Fit",
-	    "", "", "", "", "", "");
-
-	for (auto const& profile : report.profiles) {
-		auto const fit = profile.context_1m == ContextVerdict::Fits1M ? "PASS" : "NO";
-		out.append(std::format("  {:<52} {:>10} {:>10} {:>10} {:>10} {:>7}\n", profile.label, gib_text(profile.vram.fixed_total),
-		                       gib_text(profile.vram.free_for_kv), profile.vram.max_kv_tokens, gib_text(profile.vram.headroom_at_1m),
-		                       fit));
+	    r.cards, r.sms_per_card, cli::format_gib(r.card_memory_bytes), cli::format_mib(r.vmm_granularity_bytes), r.slots, r.max_positions,
+	    r.kv_table_blocks, r.kv_block_tokens, cli::format_mib(r.workspace_bytes), r.workspace_bytes, cli::format_mib(r.driver_reserve_bytes),
+	    cli::format_gib(r.ple_host_bytes_bf16), r.ple_host_bytes_bf16, r.exact_1gib_pages_ple_bf16, r.min_1gib_hugepages_bf16,
+	    cli::format_gib(r.ple_host_bytes_fp8), r.ple_host_bytes_fp8, r.exact_1gib_pages_ple_fp8, r.min_1gib_hugepages_fp8,
+	    cli::format_gib(r.embed_host_bytes), r.embed_host_bytes, r.min_1gib_hugepages_bf16, r.min_1gib_hugepages_fp8, "Tier Profile",
+	    "Fixed", "Free KV", "Max KV", "1M Headrm", "1M Fit", "", "", "", "", "", "");
+	for (auto const& p : r.profiles) {
+		out.append(std::format("  {:<52} {:>10} {:>10} {:>10} {:>10} {:>7}\n", p.label, cli::format_gib(p.vram.fixed_total),
+		                       cli::format_gib(p.vram.free_for_kv), p.vram.max_kv_tokens, cli::format_gib(p.vram.headroom_at_1m),
+		                       p.context_1m == ContextVerdict::Fits1M ? "PASS" : "NO"));
 	}
 	return out;
 }
 
-/** Encodes the compile-time hardware & VRAM budget report as strict JSON via `engine.json`. */
-export [[nodiscard]] auto format_budget_json(BudgetReport const& report) -> std::string {
+export [[nodiscard]] auto format_budget_json(BudgetReport const& r) -> std::string {
 	return json::encode([&](auto& sink) {
 		json::write_object(sink, [&](auto& root) {
 			root.string("model", "Qwen4-35B-A3B");
-			root.integer("cards", report.cards);
-			root.integer("sms_per_card", report.sms_per_card);
-			root.integer("card_memory_bytes", report.card_memory_bytes);
-			root.integer("vmm_granularity_bytes", report.vmm_granularity_bytes);
-			root.integer("slots", report.slots);
-			root.integer("max_positions", report.max_positions);
-			root.integer("workspace_bytes", report.workspace_bytes);
-			root.integer("driver_reserve_bytes", report.driver_reserve_bytes);
-			root.integer("kv_block_tokens", report.kv_block_tokens);
-			root.integer("kv_table_blocks", report.kv_table_blocks);
-			root.object("host_numa_node0", [&](auto& host) {
-				host.integer("ple_host_bytes_bf16", report.ple_host_bytes_bf16);
-				host.integer("ple_host_bytes_fp8", report.ple_host_bytes_fp8);
-				host.integer("embed_host_bytes", report.embed_host_bytes);
-				host.integer("min_1gib_hugepages_bf16", report.min_1gib_hugepages_bf16);
-				host.integer("min_1gib_hugepages_fp8", report.min_1gib_hugepages_fp8);
-				host.integer("exact_1gib_pages_ple_bf16", report.exact_1gib_pages_ple_bf16);
-				host.integer("exact_1gib_pages_ple_fp8", report.exact_1gib_pages_ple_fp8);
+			root.integer("cards", r.cards); root.integer("sms_per_card", r.sms_per_card);
+			root.integer("card_memory_bytes", r.card_memory_bytes); root.integer("vmm_granularity_bytes", r.vmm_granularity_bytes);
+			root.integer("slots", r.slots); root.integer("max_positions", r.max_positions);
+			root.integer("workspace_bytes", r.workspace_bytes); root.integer("driver_reserve_bytes", r.driver_reserve_bytes);
+			root.integer("kv_block_tokens", r.kv_block_tokens); root.integer("kv_table_blocks", r.kv_table_blocks);
+			root.object("host_numa_node0", [&](auto& h) {
+				h.integer("ple_host_bytes_bf16", r.ple_host_bytes_bf16); h.integer("ple_host_bytes_fp8", r.ple_host_bytes_fp8);
+				h.integer("embed_host_bytes", r.embed_host_bytes); h.integer("min_1gib_hugepages_bf16", r.min_1gib_hugepages_bf16);
+				h.integer("min_1gib_hugepages_fp8", r.min_1gib_hugepages_fp8);
+				h.integer("exact_1gib_pages_ple_bf16", r.exact_1gib_pages_ple_bf16);
+				h.integer("exact_1gib_pages_ple_fp8", r.exact_1gib_pages_ple_fp8);
 			});
 			root.array("tiers", [&](auto& arr) {
-				for (auto const& profile : report.profiles) {
-					arr.object([&](auto& item) {
-						item.string("id", profile.id);
-						item.string("label", profile.label);
-						item.integer("routed_experts_bytes", profile.vram.routed_experts);
-						item.integer("dense_body_bytes", profile.vram.dense_body);
-						item.integer("lm_head_bytes", profile.vram.lm_head);
-						item.integer("dflash2_bytes", profile.vram.dflash2);
-						item.integer("slot_state_bytes", profile.vram.slot_state);
-						item.integer("workspace_bytes", profile.vram.workspace);
-						item.integer("driver_reserve_bytes", profile.vram.driver_reserve);
-						item.integer("fixed_total_bytes", profile.vram.fixed_total);
-						item.integer("free_for_kv_bytes", profile.vram.free_for_kv);
-						item.integer("kv_bytes_per_token", profile.vram.kv_bytes_per_token);
-						item.integer("indexer_bytes_per_token", profile.vram.indexer_bytes_per_token);
-						item.integer("pool_blocks", profile.vram.pool_blocks);
-						item.integer("max_kv_tokens", profile.vram.max_kv_tokens);
-						item.integer("full_context_bytes", profile.vram.full_context_bytes);
-						item.integer("headroom_at_1m_bytes", profile.vram.headroom_at_1m);
-						item.boolean("fits_1m_context", profile.context_1m == ContextVerdict::Fits1M);
-						item.integer("snapshot_capacity", profile.vram.snapshot_capacity);
-						item.integer("ple_host_bytes", profile.ple_host_bytes);
-						item.integer("min_1gib_hugepages", profile.min_1gib_hugepages);
+				for (auto const& p : r.profiles) {
+					arr.object([&](auto& o) {
+						o.string("id", p.id); o.string("label", p.label);
+						o.integer("routed_experts_bytes", p.vram.routed_experts); o.integer("dense_body_bytes", p.vram.dense_body);
+						o.integer("lm_head_bytes", p.vram.lm_head); o.integer("dflash2_bytes", p.vram.dflash2);
+						o.integer("slot_state_bytes", p.vram.slot_state); o.integer("workspace_bytes", p.vram.workspace);
+						o.integer("driver_reserve_bytes", p.vram.driver_reserve); o.integer("fixed_total_bytes", p.vram.fixed_total);
+						o.integer("free_for_kv_bytes", p.vram.free_for_kv); o.integer("kv_bytes_per_token", p.vram.kv_bytes_per_token);
+						o.integer("indexer_bytes_per_token", p.vram.indexer_bytes_per_token); o.integer("pool_blocks", p.vram.pool_blocks);
+						o.integer("max_kv_tokens", p.vram.max_kv_tokens); o.integer("full_context_bytes", p.vram.full_context_bytes);
+						o.integer("headroom_at_1m_bytes", p.vram.headroom_at_1m); o.boolean("fits_1m_context", p.context_1m == ContextVerdict::Fits1M);
+						o.integer("snapshot_capacity", p.vram.snapshot_capacity); o.integer("ple_host_bytes", p.ple_host_bytes);
+						o.integer("min_1gib_hugepages", p.min_1gib_hugepages);
 					});
 				}
 			});

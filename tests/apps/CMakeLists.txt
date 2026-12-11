@@ -5,6 +5,7 @@ engine_test(apps
 		engine_bake_app
 		engine_tune_app
 		engine_bake
+		engine_cli
 		engine_core
 		engine_driver
 		engine_driver_double

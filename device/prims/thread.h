@@ -31,6 +31,11 @@ static_assert(available(isa::special_registers));
 	return static_cast<unsigned>(__nvvm_read_ptx_sreg_ctaid_x());
 }
 
+/** Total blocks launched in the one-dimensional grid. */
+[[nodiscard]] __attribute__((device)) inline auto grid_blocks() -> unsigned {
+	return static_cast<unsigned>(__nvvm_read_ptx_sreg_nctaid_x());
+}
+
 [[nodiscard]] __attribute__((device)) inline auto lanes_below() -> unsigned {
 	return static_cast<unsigned>(__nvvm_read_ptx_sreg_lanemask_lt());
 }
@@ -38,33 +43,6 @@ static_assert(available(isa::special_registers));
 /** The SM's cycle counter, for the self-check kernels' timings. */
 [[nodiscard]] __attribute__((device)) inline auto cycles() -> unsigned long long {
 	return static_cast<unsigned long long>(__nvvm_read_ptx_sreg_clock64());
-}
-
-/** A role: warps [first, first + count) of the block. */
-template<int first_, int count_>
-struct Warps {
-	static constexpr int first = first_;
-	static constexpr int count = count_;
-	static constexpr int threads = count * 32;
-	static_assert(first >= 0 && count >= 1, "a role is a nonempty range of warps");
-
-	[[nodiscard]] __attribute__((device)) static auto holds(unsigned warp) -> bool {
-		return warp >= static_cast<unsigned>(first) && warp < static_cast<unsigned>(first + count);
-	}
-
-	/** The warp's index within the role. */
-	[[nodiscard]] __attribute__((device)) static auto rank(unsigned warp) -> unsigned {
-		return warp - static_cast<unsigned>(first);
-	}
-};
-
-/** Whether the roles, in order, tile warps [0, budget.threads / 32) without gap or overlap. */
-template<class... Roles>
-[[nodiscard]] consteval auto tiles(Budget const& budget) -> bool {
-	int next = 0;
-	bool contiguous = true;
-	((contiguous = contiguous && Roles::first == next, next += Roles::count), ...);
-	return contiguous && next == warps(budget);
 }
 
 }

@@ -7,85 +7,41 @@ import engine.model;
 
 namespace engine::spec {
 
-/** A token identifier in the model's vocabulary (`[0, model::vocab)`). */
 export using Token = std::uint32_t;
-
-/** Maximum draft tokens verifiable alongside one committed anchor row in a single target verify pass. */
 export inline constexpr std::size_t max_wide_draft_tokens = model::max_verify_rows - 1;
 
-/**
- * Total verify-row buckets for Solo Wide-64 and Jump-Forward dispatch. Each width is an exact multiple of
- * `model::df2_block_size` (8) up to `model::max_verify_rows` (64), holding 1 committed anchor plus `width - 1` drafts.
- */
-export enum class WideWidth : std::uint8_t {
-	W8 = 8,
-	W16 = 16,
-	W32 = 32,
-	W48 = 48,
-	W64 = 64,
-};
+/** Verify-row buckets (1 anchor + `width - 1` drafts), each a multiple of `model::df2_block_size`. */
+export enum class WideWidth : std::uint8_t { W8 = 8, W16 = 16, W32 = 32, W48 = 48, W64 = 64 };
 
-static_assert(std::to_underlying(WideWidth::W8) == model::df2_block_size);
-static_assert(std::to_underlying(WideWidth::W16) % model::df2_block_size == 0);
-static_assert(std::to_underlying(WideWidth::W32) % model::df2_block_size == 0);
-static_assert(std::to_underlying(WideWidth::W48) % model::df2_block_size == 0);
-static_assert(std::to_underlying(WideWidth::W64) == model::max_verify_rows);
-static_assert(max_wide_draft_tokens == 63);
+static_assert(std::to_underlying(WideWidth::W8) == model::df2_block_size &&
+              std::to_underlying(WideWidth::W16) % model::df2_block_size == 0 &&
+              std::to_underlying(WideWidth::W32) % model::df2_block_size == 0 &&
+              std::to_underlying(WideWidth::W48) % model::df2_block_size == 0 &&
+              std::to_underlying(WideWidth::W64) == model::max_verify_rows && max_wide_draft_tokens == 63);
 
-/** Total target verify rows (1 anchor + drafts) allocated to a `WideWidth` bucket. */
 export [[nodiscard]] constexpr auto verify_rows(WideWidth width) -> std::size_t {
 	return std::size_t{std::to_underlying(width)};
 }
 
-/** Maximum drafted tokens that fit inside `width` alongside the 1 committed anchor row. */
 export [[nodiscard]] constexpr auto max_drafts_for(WideWidth width) -> std::size_t {
 	return verify_rows(width) - 1;
 }
 
-/**
- * Tightest `WideWidth` bucket covering `1 + draft_tokens` verify rows, or `std::nullopt` when `draft_tokens` is zero
- * or exceeds `max_wide_draft_tokens`.
- */
 export [[nodiscard]] constexpr auto tightest_wide_width(std::size_t draft_tokens) -> std::optional<WideWidth> {
 	if (draft_tokens == 0 || draft_tokens > max_wide_draft_tokens) {
 		return std::nullopt;
 	}
-	auto const rows = draft_tokens + 1;
-	if (rows <= verify_rows(WideWidth::W8)) {
-		return WideWidth::W8;
+	for (auto const width : std::array{WideWidth::W8, WideWidth::W16, WideWidth::W32, WideWidth::W48, WideWidth::W64}) {
+		if (draft_tokens < verify_rows(width)) {
+			return width;
+		}
 	}
-	if (rows <= verify_rows(WideWidth::W16)) {
-		return WideWidth::W16;
-	}
-	if (rows <= verify_rows(WideWidth::W32)) {
-		return WideWidth::W32;
-	}
-	if (rows <= verify_rows(WideWidth::W48)) {
-		return WideWidth::W48;
-	}
-	return WideWidth::W64;
+	std::unreachable();
 }
 
-/** Which speculative tier produced a step's draft tokens (or plain M=1 verification). */
-export enum class DraftSource : std::uint8_t {
-	SuffixWide,
-	GrammarJumpForward,
-	Dflash2,
-	NativeMtp,
-	None,
-};
-
-/** Why suffix automaton construction or extension failed. */
-export enum class SamFault : std::uint8_t {
-	/** `max_tokens` was zero. */
-	CapacityZero,
-	/** `max_tokens` exceeded `model::max_positions`. */
-	CapacityExceedsContext,
-	/** `retain_tokens` was not strictly less than `max_tokens`, leaving no room to compact. */
-	InvalidRetainWindow,
-	/** A token identifier was at or above `model::vocab`. */
-	TokenOutOfRange,
-};
+/** Speculative tier tag (first 3 indices match `AcceptanceTracker`'s EWMA array). */
+export enum class DraftSource : std::uint8_t { Dflash2, NativeMtp, SuffixWide, GrammarJumpForward, None };
+export enum class SamFault : std::uint8_t { CapacityZero, CapacityExceedsContext, InvalidRetainWindow, TokenOutOfRange };
 
 export struct [[nodiscard]] SamError {
 	SamFault fault;
@@ -106,113 +62,84 @@ export struct [[nodiscard]] SamError {
 
 static_assert(core::Classified<SamError>);
 
-/** Bounded window geometry for one `SuffixAutomaton`. Every bound is supplied explicitly by the caller. */
+template<class Err, class Fault, std::size_t N>
+[[nodiscard]] constexpr auto check_all(std::array<std::pair<bool, Fault>, N> const& checks) -> core::Result<void, Err> {
+	for (auto const [bad, fault] : checks) {
+		if (bad) {
+			return std::unexpected(Err{.fault = fault});
+		}
+	}
+	return {};
+}
+
 export struct SamConfig {
-	/** Hard upper bound on indexed tokens in the active window (`1 <= max_tokens <= model::max_positions`). */
 	std::size_t max_tokens;
-	/** Tail tokens preserved on deterministic compaction (`retain_tokens < max_tokens`; 0 performs full reset). */
 	std::size_t retain_tokens;
 
 	[[nodiscard]] constexpr auto operator==(SamConfig const&) const -> bool = default;
 };
 
-/** Validates a `SamConfig` against `model::max_positions` at the caller boundary. */
-export [[nodiscard]] constexpr auto validate_sam_config(SamConfig config) -> core::Result<void, SamError> {
-	if (config.max_tokens == 0) {
-		return std::unexpected(SamError{.fault = SamFault::CapacityZero});
-	}
-	if (config.max_tokens > model::max_positions) {
-		return std::unexpected(SamError{.fault = SamFault::CapacityExceedsContext});
-	}
-	if (config.retain_tokens >= config.max_tokens) {
-		return std::unexpected(SamError{.fault = SamFault::InvalidRetainWindow});
-	}
-	return {};
+export [[nodiscard]] constexpr auto validate_sam_config(SamConfig c) -> core::Result<void, SamError> {
+	return check_all<SamError>(std::array<std::pair<bool, SamFault>, 3>{{
+	    {c.max_tokens == 0, SamFault::CapacityZero}, {c.max_tokens > model::max_positions, SamFault::CapacityExceedsContext},
+	    {c.retain_tokens >= c.max_tokens, SamFault::InvalidRetainWindow}
+	}});
 }
 
-/**
- * Longest-suffix continuation view returned by `SuffixAutomaton::query_longest_suffix`. Borrows the automaton's token
- * storage until the next non-const call on that automaton.
- */
 export struct SamMatchView {
-	/** Starting index of `continuation` inside the automaton's current window. */
 	std::size_t continuation_pos;
-	/** Matched suffix length in tokens (`>= 1`). */
 	std::size_t match_len;
-	/** Exact occurrence count (`|endpos|`) of the matched suffix inside the current window. */
 	std::uint32_t frequency;
-	/** Contiguous continuation slice `[continuation_pos, continuation_pos + len)`. */
 	std::span<Token const> continuation;
 };
 
-[[nodiscard]] constexpr auto hash_state_token(std::uint32_t state, Token token) -> std::size_t {
-	auto mixed = (std::uint64_t{state} << 32U) | std::uint64_t{token};
-	mixed = (mixed ^ (mixed >> 30U)) * 0xBF58476D1CE4E5B9ULL;
-	mixed = (mixed ^ (mixed >> 27U)) * 0x94D049BB133111EBULL;
-	mixed = mixed ^ (mixed >> 31U);
-	return static_cast<std::size_t>(mixed);
-}
+struct SplitMixHash {
+	[[nodiscard]] constexpr auto operator()(std::uint64_t key) const -> std::size_t {
+		return static_cast<std::size_t>(core::splitmix64(key));
+	}
+};
 
-/**
- * Linear-time online Suffix Automaton over token IDs with a bounded sliding-window arena and a rooted Link-Cut Tree
- * over the suffix-link forest for exact occurrence counts and most-recent continuation lookup without quadratic worst
- * cases on repetitive sequences.
- */
+/** Online bounded Suffix Automaton + Link-Cut Tree over suffix links for exact `|endpos|` and latest continuation lookup. */
 export class SuffixAutomaton {
 public:
 	[[nodiscard]] static auto make(SamConfig config) -> core::Result<SuffixAutomaton, SamError> {
-		if (auto const valid = validate_sam_config(config); !valid) {
-			return std::unexpected(valid.error());
-		}
-		return SuffixAutomaton{config};
+		auto const valid = validate_sam_config(config);
+		return valid ? core::Result<SuffixAutomaton, SamError>{SuffixAutomaton{config}} : std::unexpected(valid.error());
 	}
 
-	/** Pre-allocates the full worst-case arena for `config.max_tokens` so steady-state serving performs zero growth. */
 	auto reserve() -> void {
-		auto const max_states = (config_.max_tokens * 2) + 1;
 		auto const max_edges = (config_.max_tokens * 3) + 1;
 		tokens_.reserve(config_.max_tokens);
-		states_.reserve(max_states);
-		nodes_.reserve(max_states);
+		nodes_.reserve((config_.max_tokens * 2) + 1);
 		edges_.reserve(max_edges);
-		auto const target_slots = std::bit_ceil(std::max(max_edges * 2, model::df2_block_size));
-		if (edge_index_.size() < target_slots) {
-			rehash(target_slots);
-		}
+		edge_index_.reserve(max_edges);
 	}
 
-	/** Clears all indexed tokens and automaton states while retaining allocated arena capacity. */
 	auto clear() -> void {
 		tokens_.clear();
 		reset_graph();
 	}
 
-	/** Appends one token in amortized O(1) time (O(log N) Link-Cut update), compacting deterministically at capacity. */
 	[[nodiscard]] auto extend(Token token) -> core::Result<void, SamError> {
-		if (std::size_t{token} >= model::vocab) {
+		auto const one = std::array{token};
+		return extend_span(one);
+	}
+
+	[[nodiscard]] auto extend_span(std::span<Token const> batch) -> core::Result<void, SamError> {
+		if (std::ranges::any_of(batch, [](Token tok) { return std::size_t{tok} >= model::vocab; })) {
 			return std::unexpected(SamError{.fault = SamFault::TokenOutOfRange});
 		}
-		extend_unchecked(token);
-		return {};
-	}
-
-	/** Validates all tokens first (failure-transparent), then appends them in order. */
-	[[nodiscard]] auto extend_span(std::span<Token const> batch) -> core::Result<void, SamError> {
 		for (auto const tok : batch) {
-			if (std::size_t{tok} >= model::vocab) {
-				return std::unexpected(SamError{.fault = SamFault::TokenOutOfRange});
+			if (tokens_.size() == config_.max_tokens) {
+				compact();
 			}
-		}
-		for (auto const tok : batch) {
-			extend_unchecked(tok);
+			auto const pos = core::narrow<std::uint32_t>(tokens_.size());
+			tokens_.push_back(tok);
+			extend_state(pos, tok);
 		}
 		return {};
 	}
 
-	/**
-	 * Finds the longest suffix of `suffix` that has a non-empty continuation inside the current window, returning up
-	 * to `max_continuation` continuation tokens together with exact match length and occurrence frequency.
-	 */
 	[[nodiscard]] auto query_longest_suffix(std::span<Token const> suffix, std::size_t max_continuation) -> std::optional<SamMatchView> {
 		if (suffix.empty() || max_continuation == 0 || tokens_.size() < 2) {
 			return std::nullopt;
@@ -220,70 +147,46 @@ public:
 		auto state = std::uint32_t{0};
 		auto matched = std::size_t{0};
 		for (auto const tok : suffix) {
-			while (state != 0 && !find_edge(state, tok).has_value()) {
-				auto const link = states_[state].link;
-				core::invariant(link.has_value());
-				state = link.value();
-				matched = states_[state].len;
+			auto edge_idx = find_edge(state, tok);
+			while (state != 0 && !edge_idx) {
+				state = nodes_[state].link.value();
+				matched = nodes_[state].len;
+				edge_idx = find_edge(state, tok);
 			}
-			if (auto const edge_idx = find_edge(state, tok)) {
-				state = edges_[*edge_idx].target;
-				matched += 1;
-			} else {
-				state = 0;
-				matched = 0;
-			}
+			state = edge_idx ? edges_[*edge_idx].target : 0;
+			matched = edge_idx ? matched + 1 : 0;
 		}
 		if (state == 0 || matched == 0) {
 			return std::nullopt;
 		}
 		auto const last_index = core::narrow<std::uint32_t>(tokens_.size() - 1);
-		lct_access(state);
-		auto cont_end = pick_continuation_end(state, last_index);
-		if (!cont_end) {
-			// Matched state occurred only at the active tail; its suffix link holds a strictly larger endpos set.
-			auto const link = states_[state].link;
-			if (!link || *link == 0) {
-				return std::nullopt;
+		auto const pick_end = [&](std::uint32_t s) -> std::optional<std::uint32_t> {
+			lct_access(s);
+			for (auto const p : nodes_[s].pos) {
+				if (p && *p < last_index) {
+					return p;
+				}
 			}
+			return std::nullopt;
+		};
+		auto cont_end = pick_end(state);
+		// If the state only occurred at the active tail, its suffix link holds a strictly larger endpos set.
+		if (auto const link = nodes_[state].link; !cont_end && link && *link != 0) {
 			state = *link;
-			matched = states_[state].len;
-			lct_access(state);
-			cont_end = pick_continuation_end(state, last_index);
-			if (!cont_end) {
-				return std::nullopt;
-			}
+			matched = nodes_[state].len;
+			cont_end = pick_end(state);
+		}
+		if (!cont_end) {
+			return std::nullopt;
 		}
 		auto const start_pos = std::size_t{*cont_end} + 1;
 		core::invariant(start_pos < tokens_.size());
-		auto const avail = tokens_.size() - start_pos;
-		auto const count = std::min(max_continuation, avail);
-		return SamMatchView{
-		    .continuation_pos = start_pos,
-		    .match_len = matched,
-		    .frequency = nodes_[state].freq,
-		    .continuation = std::span<Token const>{tokens_}.subspan(start_pos, count),
-		};
+		auto const cont = std::span<Token const>{tokens_}.subspan(start_pos, std::min(max_continuation, tokens_.size() - start_pos));
+		return SamMatchView{.continuation_pos = start_pos, .match_len = matched, .frequency = nodes_[state].freq, .continuation = cont};
 	}
 
 	[[nodiscard]] auto size() const -> std::size_t {
 		return tokens_.size();
-	}
-
-	[[nodiscard]] auto capacity() const -> std::size_t {
-		return config_.max_tokens;
-	}
-
-	[[nodiscard]] auto retain_tokens() const -> std::size_t {
-		return config_.retain_tokens;
-	}
-
-	[[nodiscard]] auto state_count() const -> std::size_t {
-		return states_.size();
-	}
-
-	[[nodiscard]] auto edge_count() const -> std::size_t {
-		return edges_.size();
 	}
 
 	[[nodiscard]] auto compactions() const -> std::uint64_t {
@@ -295,243 +198,121 @@ public:
 	}
 
 private:
-	struct State {
-		std::uint32_t len;
-		std::optional<std::uint32_t> link;
-		std::optional<std::uint32_t> first_edge;
-	};
-
 	struct Edge {
-		Token token;
-		std::uint32_t target;
-		std::optional<std::uint32_t> next;
-		std::uint32_t hash_slot;
+		Token token = 0;
+		std::uint32_t target = 0;
+		std::optional<std::uint32_t> next = std::nullopt;
 	};
 
-	struct HashEntry {
-		std::uint32_t state;
-		Token token;
-		std::uint32_t edge;
-	};
-
-	/** Rooted Link-Cut Tree node carrying exact `|endpos|` frequency and the latest two end positions. */
-	struct LinkNode {
-		std::optional<std::uint32_t> left;
-		std::optional<std::uint32_t> right;
-		std::optional<std::uint32_t> parent;
-		std::uint32_t freq;
-		std::uint32_t lazy_freq;
-		std::optional<std::uint32_t> recent_pos;
-		std::optional<std::uint32_t> prev_pos;
-		std::optional<std::uint32_t> lazy_pos1;
-		std::optional<std::uint32_t> lazy_pos2;
+	/** Combined SAM state and LCT node (`child[0]`=left, `child[1]`=right; `pos[0]`=recent, `pos[1]`=prev). */
+	struct Node {
+		std::uint32_t len = 0;
+		std::optional<std::uint32_t> link = std::nullopt;
+		std::optional<std::uint32_t> first_edge = std::nullopt;
+		std::array<std::optional<std::uint32_t>, 2> child{};
+		std::optional<std::uint32_t> parent = std::nullopt;
+		std::uint32_t freq = 0;
+		std::uint32_t lazy_freq = 0;
+		std::array<std::optional<std::uint32_t>, 2> pos{};
+		std::array<std::optional<std::uint32_t>, 2> lazy_pos{};
 	};
 
 	explicit SuffixAutomaton(SamConfig config) : config_{config} {
-		init_root();
+		reset_graph();
 	}
 
-	auto init_root() -> void {
-		states_.push_back(State{.len = 0, .link = std::nullopt, .first_edge = std::nullopt});
-		nodes_.push_back(LinkNode{
-		    .left = std::nullopt,
-		    .right = std::nullopt,
-		    .parent = std::nullopt,
-		    .freq = 0,
-		    .lazy_freq = 0,
-		    .recent_pos = std::nullopt,
-		    .prev_pos = std::nullopt,
-		    .lazy_pos1 = std::nullopt,
-		    .lazy_pos2 = std::nullopt,
-		});
-		last_ = 0;
+	[[nodiscard]] static constexpr auto edge_key(std::uint32_t state, Token token) -> std::uint64_t {
+		return (std::uint64_t{state} << 32U) | std::uint64_t{token};
 	}
 
 	auto reset_graph() -> void {
-		for (auto const& edge : edges_) {
-			edge_index_[edge.hash_slot] = std::nullopt;
-		}
+		edge_index_.clear();
 		edges_.clear();
-		states_.clear();
 		nodes_.clear();
-		init_root();
-	}
-
-	[[nodiscard]] auto pick_continuation_end(std::uint32_t state, std::uint32_t last_index) const -> std::optional<std::uint32_t> {
-		auto const& node = nodes_[state];
-		if (node.recent_pos && *node.recent_pos < last_index) {
-			return node.recent_pos;
-		}
-		if (node.prev_pos && *node.prev_pos < last_index) {
-			return node.prev_pos;
-		}
-		return std::nullopt;
+		nodes_.push_back(Node{});
+		last_ = 0;
 	}
 
 	[[nodiscard]] auto find_edge(std::uint32_t state, Token token) const -> std::optional<std::uint32_t> {
-		if (edge_index_.empty()) {
-			return std::nullopt;
-		}
-		auto const mask = edge_index_.size() - 1;
-		auto slot = hash_state_token(state, token) & mask;
-		while (true) {
-			auto const& entry = edge_index_[slot];
-			if (!entry) {
-				return std::nullopt;
-			}
-			if (entry->state == state && entry->token == token) {
-				return entry->edge;
-			}
-			slot = (slot + 1) & mask;
-		}
-	}
-
-	auto rehash(std::size_t new_slots) -> void {
-		core::invariant(std::has_single_bit(new_slots));
-		auto next_table = std::vector<std::optional<HashEntry>>(new_slots, std::nullopt);
-		auto const mask = new_slots - 1;
-		for (auto state_id = std::uint32_t{0}; state_id < states_.size(); ++state_id) {
-			auto cursor = states_[state_id].first_edge;
-			while (cursor) {
-				auto& edge = edges_[*cursor];
-				auto slot = hash_state_token(state_id, edge.token) & mask;
-				while (next_table[slot].has_value()) {
-					slot = (slot + 1) & mask;
-				}
-				next_table[slot] = HashEntry{.state = state_id, .token = edge.token, .edge = *cursor};
-				edge.hash_slot = core::narrow<std::uint32_t>(slot);
-				cursor = edge.next;
-			}
-		}
-		edge_index_ = std::move(next_table);
+		auto const found = edge_index_.find(edge_key(state, token));
+		return found ? std::optional{*found} : std::nullopt;
 	}
 
 	auto add_edge(std::uint32_t state, Token token, std::uint32_t target) -> void {
-		if (edge_index_.empty() || (edges_.size() + 1) * 2 > edge_index_.size()) {
-			auto const next_slots = edge_index_.empty() ? model::df2_block_size : edge_index_.size() * 2;
-			rehash(next_slots);
-		}
-		auto const mask = edge_index_.size() - 1;
-		auto slot = hash_state_token(state, token) & mask;
-		while (edge_index_[slot].has_value()) {
-			slot = (slot + 1) & mask;
-		}
-		auto const edge_id = core::narrow<std::uint32_t>(edges_.size());
-		edges_.push_back(Edge{
-		    .token = token,
-		    .target = target,
-		    .next = states_[state].first_edge,
-		    .hash_slot = core::narrow<std::uint32_t>(slot),
-		});
-		states_[state].first_edge = edge_id;
-		edge_index_[slot] = HashEntry{.state = state, .token = token, .edge = edge_id};
+		auto const id = core::narrow<std::uint32_t>(edges_.size());
+		edges_.push_back(Edge{.token = token, .target = target, .next = nodes_[state].first_edge});
+		nodes_[state].first_edge = id;
+		edge_index_.insert_or_assign(edge_key(state, token), id);
 	}
 
 	[[nodiscard]] auto lct_is_splay_root(std::uint32_t x) const -> bool {
-		auto const parent = nodes_[x].parent;
-		if (!parent) {
-			return true;
-		}
-		return nodes_[*parent].left != x && nodes_[*parent].right != x;
+		auto const p = nodes_[x].parent;
+		return !p || (nodes_[*p].child[0] != x && nodes_[*p].child[1] != x);
 	}
 
-	auto lct_apply_lazy(std::uint32_t x, std::uint32_t add_freq, std::optional<std::uint32_t> pos1, std::optional<std::uint32_t> pos2)
-	    -> void {
-		auto& node = nodes_[x];
-		node.freq += add_freq;
-		node.lazy_freq += add_freq;
-		if (pos2) {
-			node.recent_pos = pos1;
-			node.prev_pos = pos2;
-			node.lazy_pos1 = pos1;
-			node.lazy_pos2 = pos2;
-		} else if (pos1) {
-			node.prev_pos = node.recent_pos;
-			node.recent_pos = pos1;
-			node.lazy_pos2 = node.lazy_pos1;
-			node.lazy_pos1 = pos1;
+	[[nodiscard]] auto lct_side(std::uint32_t parent, std::uint32_t x) const -> std::size_t {
+		return nodes_[parent].child[1] == x ? 1 : 0;
+	}
+
+	auto lct_apply_lazy(std::uint32_t x, std::uint32_t add_freq, std::array<std::optional<std::uint32_t>, 2> p) -> void {
+		auto& n = nodes_[x];
+		n.freq += add_freq;
+		n.lazy_freq += add_freq;
+		if (p[0]) {
+			n.pos = p[1] ? p : std::array{p[0], n.pos[0]};
+			n.lazy_pos = p[1] ? p : std::array{p[0], n.lazy_pos[0]};
 		}
 	}
 
 	auto lct_push_down(std::uint32_t x) -> void {
-		auto& node = nodes_[x];
-		if (node.lazy_freq == 0 && !node.lazy_pos1) {
+		auto& n = nodes_[x];
+		if (n.lazy_freq == 0 && !n.lazy_pos[0]) {
 			return;
 		}
-		auto const add_freq = std::exchange(node.lazy_freq, 0);
-		auto const pos1 = std::exchange(node.lazy_pos1, std::nullopt);
-		auto const pos2 = std::exchange(node.lazy_pos2, std::nullopt);
-		auto const left_child = node.left;
-		auto const right_child = node.right;
-		if (left_child) {
-			lct_apply_lazy(*left_child, add_freq, pos1, pos2);
-		}
-		if (right_child) {
-			lct_apply_lazy(*right_child, add_freq, pos1, pos2);
-		}
-	}
-
-	auto lct_push_path(std::uint32_t x) -> void {
-		splay_path_.clear();
-		auto cursor = x;
-		splay_path_.push_back(cursor);
-		while (!lct_is_splay_root(cursor)) {
-			auto const parent = nodes_[cursor].parent;
-			core::invariant(parent.has_value());
-			cursor = parent.value();
-			splay_path_.push_back(cursor);
-		}
-		for (auto const node_id : std::views::reverse(splay_path_)) {
-			lct_push_down(node_id);
+		auto const add_freq = std::exchange(n.lazy_freq, 0);
+		auto const lazy_p = std::exchange(n.lazy_pos, {});
+		auto const kids = n.child;
+		for (auto const kid : kids) {
+			if (kid) {
+				lct_apply_lazy(*kid, add_freq, lazy_p);
+			}
 		}
 	}
 
 	auto lct_rotate(std::uint32_t x) -> void {
-		auto const p_opt = nodes_[x].parent;
-		core::invariant(p_opt.has_value());
-		auto const p = p_opt.value();
-		auto const g_opt = nodes_[p].parent;
+		auto const p = nodes_[x].parent.value();
+		auto const g = nodes_[p].parent;
 		auto const p_root = lct_is_splay_root(p);
-		if (nodes_[p].left == x) {
-			auto const moved = nodes_[x].right;
-			nodes_[p].left = moved;
-			if (moved) {
-				nodes_[*moved].parent = p;
-			}
-			nodes_[x].right = p;
-		} else {
-			auto const moved = nodes_[x].left;
-			nodes_[p].right = moved;
-			if (moved) {
-				nodes_[*moved].parent = p;
-			}
-			nodes_[x].left = p;
+		auto const side = lct_side(p, x);
+		auto const moved = nodes_[x].child[1 - side];
+		nodes_[p].child[side] = moved;
+		if (moved) {
+			nodes_[*moved].parent = p;
 		}
+		nodes_[x].child[1 - side] = p;
 		nodes_[p].parent = x;
-		nodes_[x].parent = g_opt;
+		nodes_[x].parent = g;
 		if (!p_root) {
-			core::invariant(g_opt.has_value());
-			auto const g = g_opt.value();
-			if (nodes_[g].left == p) {
-				nodes_[g].left = x;
-			} else {
-				nodes_[g].right = x;
-			}
+			nodes_[g.value()].child[lct_side(g.value(), p)] = x;
 		}
 	}
 
 	auto lct_splay(std::uint32_t x) -> void {
-		lct_push_path(x);
+		splay_path_.clear();
+		for (auto cursor = x;; cursor = nodes_[cursor].parent.value()) {
+			splay_path_.push_back(cursor);
+			if (lct_is_splay_root(cursor)) {
+				break;
+			}
+		}
+		for (auto const node_id : std::views::reverse(splay_path_)) {
+			lct_push_down(node_id);
+		}
 		while (!lct_is_splay_root(x)) {
-			auto const p_opt = nodes_[x].parent;
-			core::invariant(p_opt.has_value());
-			auto const p = p_opt.value();
+			auto const p = nodes_[x].parent.value();
 			if (!lct_is_splay_root(p)) {
-				auto const g_opt = nodes_[p].parent;
-				core::invariant(g_opt.has_value());
-				auto const g = g_opt.value();
-				auto const same_side = (nodes_[g].left == p) == (nodes_[p].left == x);
-				lct_rotate(same_side ? p : x);
+				auto const g = nodes_[p].parent.value();
+				lct_rotate(lct_side(g, p) == lct_side(p, x) ? p : x);
 			}
 			lct_rotate(x);
 		}
@@ -539,32 +320,21 @@ private:
 
 	auto lct_access(std::uint32_t x) -> void {
 		auto last_child = std::optional<std::uint32_t>{};
-		auto current = std::optional<std::uint32_t>{x};
-		while (current) {
+		for (auto current = std::optional<std::uint32_t>{x}; current; current = nodes_[*current].parent) {
 			lct_splay(*current);
-			nodes_[*current].right = last_child;
+			nodes_[*current].child[1] = last_child;
 			last_child = current;
-			current = nodes_[*current].parent;
 		}
 		lct_splay(x);
 	}
 
-	auto lct_attach_and_update(std::uint32_t child, std::uint32_t parent, std::uint32_t pos) -> void {
-		nodes_[child].parent = parent;
-		lct_access(parent);
-		lct_apply_lazy(parent, 1, pos, std::nullopt);
-	}
-
 	auto compact() -> void {
-		compactions_ += 1;
+		++compactions_;
 		auto const retain = config_.retain_tokens;
-		if (retain == 0) {
-			tokens_.clear();
-			reset_graph();
-			return;
+		if (retain > 0) {
+			auto const drop = core::narrow<std::ptrdiff_t>(tokens_.size() - retain);
+			std::move(tokens_.begin() + drop, tokens_.end(), tokens_.begin());
 		}
-		auto const drop = tokens_.size() - retain;
-		std::move(tokens_.begin() + core::narrow<std::ptrdiff_t>(drop), tokens_.end(), tokens_.begin());
 		tokens_.resize(retain);
 		reset_graph();
 		for (auto idx = std::size_t{0}; idx < retain; ++idx) {
@@ -572,113 +342,63 @@ private:
 		}
 	}
 
-	auto extend_unchecked(Token token) -> void {
-		if (tokens_.size() == config_.max_tokens) {
-			compact();
-		}
-		auto const pos = core::narrow<std::uint32_t>(tokens_.size());
-		tokens_.push_back(token);
-		extend_state(pos, token);
-	}
-
 	auto extend_state(std::uint32_t pos, Token token) -> void {
-		auto const cur = core::narrow<std::uint32_t>(states_.size());
-		auto const prev_last = last_;
-		auto const cur_len = states_[prev_last].len + 1;
-		states_.push_back(State{.len = cur_len, .link = std::nullopt, .first_edge = std::nullopt});
-		nodes_.push_back(LinkNode{
-		    .left = std::nullopt,
-		    .right = std::nullopt,
-		    .parent = std::nullopt,
-		    .freq = 1,
-		    .lazy_freq = 0,
-		    .recent_pos = pos,
-		    .prev_pos = std::nullopt,
-		    .lazy_pos1 = std::nullopt,
-		    .lazy_pos2 = std::nullopt,
-		});
-
-		auto walker = std::optional<std::uint32_t>{prev_last};
+		auto const cur = core::narrow<std::uint32_t>(nodes_.size());
+		nodes_.push_back(Node{.len = nodes_[last_].len + 1, .freq = 1, .pos = {pos, std::nullopt}});
+		auto walker = std::optional<std::uint32_t>{last_};
 		auto found_edge = std::optional<std::uint32_t>{};
-		while (walker) {
-			found_edge = find_edge(*walker, token);
-			if (found_edge) {
-				break;
-			}
+		while (walker && !(found_edge = find_edge(*walker, token))) {
 			add_edge(*walker, token, cur);
-			walker = states_[*walker].link;
+			walker = nodes_[*walker].link;
 		}
 
-		if (!walker) {
-			states_[cur].link = 0;
-			lct_attach_and_update(cur, 0, pos);
-		} else {
-			core::invariant(found_edge.has_value());
+		auto link_target = std::uint32_t{0};
+		if (walker) {
 			auto const q = edges_[found_edge.value()].target;
-			if (states_[*walker].len + 1 == states_[q].len) {
-				states_[cur].link = q;
-				lct_attach_and_update(cur, q, pos);
+			if (nodes_[*walker].len + 1 == nodes_[q].len) {
+				link_target = q;
 			} else {
-				auto const clone = core::narrow<std::uint32_t>(states_.size());
-				auto const old_link_opt = states_[q].link;
-				core::invariant(old_link_opt.has_value());
-				auto const old_link = old_link_opt.value();
-				states_.push_back(State{.len = states_[*walker].len + 1, .link = old_link, .first_edge = std::nullopt});
-
-				// Accessing q flushes all lazy path updates before cloning and detaching q from old_link.
+				auto const clone = core::narrow<std::uint32_t>(nodes_.size());
+				// Flushing lazy updates on q before detaching it from old_link preserves exact endpos history on clone.
 				lct_access(q);
-				auto const q_freq = nodes_[q].freq;
-				auto const q_recent = nodes_[q].recent_pos;
-				auto const q_prev = nodes_[q].prev_pos;
-				auto const q_left = nodes_[q].left;
-				core::invariant(q_left.has_value());
-				nodes_[q_left.value()].parent = std::nullopt;
-				nodes_[q].left = std::nullopt;
-
-				nodes_.push_back(LinkNode{
-				    .left = std::nullopt,
-				    .right = std::nullopt,
-				    .parent = old_link,
-				    .freq = q_freq,
-				    .lazy_freq = 0,
-				    .recent_pos = q_recent,
-				    .prev_pos = q_prev,
-				    .lazy_pos1 = std::nullopt,
-				    .lazy_pos2 = std::nullopt,
-				});
+				auto const q_snap = nodes_[q];
+				nodes_[q_snap.child[0].value()].parent = std::nullopt;
+				nodes_[q].child[0] = std::nullopt;
+				nodes_.push_back(Node{.len = nodes_[*walker].len + 1,
+				                      .link = q_snap.link,
+				                      .parent = q_snap.link,
+				                      .freq = q_snap.freq,
+				                      .pos = q_snap.pos});
 				nodes_[q].parent = clone;
-
-				auto edge_cursor = states_[q].first_edge;
-				while (edge_cursor) {
-					auto const edge_tok = edges_[*edge_cursor].token;
-					auto const edge_target = edges_[*edge_cursor].target;
-					auto const edge_next = edges_[*edge_cursor].next;
-					add_edge(clone, edge_tok, edge_target);
-					edge_cursor = edge_next;
+				nodes_[q].link = clone;
+				for (auto ec = q_snap.first_edge; ec; ec = edges_[*ec].next) {
+					auto const edge = edges_[*ec];
+					add_edge(clone, edge.token, edge.target);
 				}
-
 				while (walker) {
 					auto const redirect = find_edge(*walker, token);
 					if (!redirect || edges_[*redirect].target != q) {
 						break;
 					}
 					edges_[*redirect].target = clone;
-					walker = states_[*walker].link;
+					walker = nodes_[*walker].link;
 				}
-				states_[q].link = clone;
-				states_[cur].link = clone;
-				lct_attach_and_update(cur, clone, pos);
+				link_target = clone;
 			}
 		}
+
+		nodes_[cur].link = link_target;
+		nodes_[cur].parent = link_target;
+		lct_access(link_target);
+		lct_apply_lazy(link_target, 1, {pos, std::nullopt});
 		last_ = cur;
 	}
 
 	SamConfig config_;
 	std::vector<Token> tokens_;
-	std::vector<State> states_;
-	std::vector<LinkNode> nodes_;
+	std::vector<Node> nodes_;
 	std::vector<Edge> edges_;
-	std::vector<std::optional<HashEntry>> edge_index_;
+	core::FlatMap<std::uint64_t, std::uint32_t, SplitMixHash> edge_index_;
 	std::vector<std::uint32_t> splay_path_;
 	std::uint32_t last_ = 0;
 	std::uint64_t compactions_ = 0;

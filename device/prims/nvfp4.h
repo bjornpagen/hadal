@@ -275,22 +275,26 @@ static_assert(available(isa::mma_bf16) && available(isa::fma_bf16x2) && availabl
 	return {.reg = {r0, r1, r2, r3}};
 }
 
+static_assert(ptx::prmt(0x000000abU, 0x000000cdU, 0x4101U) == 0xcd00ab00U,
+              "prmt 0x4101 must place zero-extended top and bottom E4M3 bytes directly into bytes 1 and 3");
+
 /** Decodes two E4M3 group-16 scales into broadcasted Bf16x2 registers and multiplies them onto `raw`. */
 [[nodiscard]] __attribute__((device)) inline auto apply_group16_scales(AFragment raw, E4m3 row_top, E4m3 row_bottom) -> AFragment {
-	unsigned const packed = static_cast<unsigned>(row_top.bits) | (static_cast<unsigned>(row_bottom.bits) << 8U);
+	unsigned const top_u = static_cast<unsigned>(row_top.bits);
+	unsigned const bot_u = static_cast<unsigned>(row_bottom.bits);
 	unsigned top_x2 = 0;
 	unsigned bot_x2 = 0;
-	// Why ptx: unpacks both E4M3 group scales directly into duplicated Bf16x2 registers in 6 instructions.
+	// Why ptx: packs zero-extended top/bot bytes via one prmt 0x4101 and unpacks both E4M3 scales into duplicated Bf16x2.
 	asm("{\n\t.reg .b32 p, m, q;\n\t"
-	    "prmt.b32 p, %2, 0, 0x1404;\n\t"
+	    "prmt.b32 p, %2, %3, 0x4101;\n\t"
 	    "and.b32 m, p, 0x7F007F00;\n\t"
 	    "shr.u32 m, m, 4;\n\t"
 	    "lop3.b32 q, p, m, 0x80008000, 0xEC;\n\t"
-	    "fma.rn.bf16x2 q, q, %3, %4;\n\t"
+	    "fma.rn.bf16x2 q, q, %4, %5;\n\t"
 	    "prmt.b32 %0, q, 0, 0x1010;\n\t"
 	    "prmt.b32 %1, q, 0, 0x3232;\n\t}"
 	    : "=&r"(top_x2), "=&r"(bot_x2)
-	    : "r"(packed), "r"(decode::two_to_120.bits), "r"(nvfp4::negative_zero.bits));
+	    : "r"(top_u), "r"(bot_u), "r"(decode::two_to_120.bits), "r"(nvfp4::negative_zero.bits));
 	return apply_group16_scales(raw, Bf16x2{.bits = top_x2}, Bf16x2{.bits = bot_x2});
 }
 #endif

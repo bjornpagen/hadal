@@ -1,56 +1,48 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 module;
 
-// The portable berkeley socket calls; the ones whose spelling differs per platform live in the wait backend.
+// Portable Berkeley socket calls; platform-specific spellings live in `:wait`.
 #include <arpa/inet.h>
 #include <cerrno>
-#include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
-#include <unistd.h>
 
 export module engine.net:socket;
 
 import std;
 import engine.core;
+import engine.posix;
 import :error;
-import :fd;
 import :wait;
 
 namespace engine::net {
 
 /** An IPv4 address in network order, most significant byte first. */
 export using Address = std::array<std::uint8_t, 4>;
-
 export inline constexpr Address loopback{127, 0, 0, 1};
 
 export struct Endpoint {
 	Address address;
-	/** Zero asks the kernel for an ephemeral port; `Listener::port` reports the one it chose. */
+	/** Zero asks the kernel for an ephemeral port; `Listener::port` reports the chosen one. */
 	std::uint16_t port;
 };
 
-/** Some bytes moved; `count` is never zero. */
 export struct Transferred {
 	std::size_t count;
-
 	[[nodiscard]] constexpr auto operator==(Transferred const&) const -> bool = default;
 };
 
-/** The kernel has no bytes (or no room) now; the owner watches the socket and retries on its fact. */
 export struct WouldBlock {
 	[[nodiscard]] constexpr auto operator==(WouldBlock const&) const -> bool = default;
 };
 
-/** The peer will send nothing more. */
 export struct EndOfStream {
 	[[nodiscard]] constexpr auto operator==(EndOfStream const&) const -> bool = default;
 };
 
-/** The connection failed (reset, timed out); `code` is the system's error number, for rendering only. */
 export struct Broken {
 	std::int32_t code;
-
 	[[nodiscard]] constexpr auto operator==(Broken const&) const -> bool = default;
 };
 
@@ -70,6 +62,21 @@ export using Sent = std::variant<Transferred, WouldBlock, Broken>;
  */
 constexpr int listen_backlog = SOMAXCONN;
 
+[[nodiscard]] auto set_int_opt(int fd, int level, int option, int value) -> int {
+	return ::setsockopt(fd, level, option, &value, sizeof value) < 0 ? errno : 0;
+}
+
+[[nodiscard]] auto configure_connection(int fd) -> int {
+	if (auto const code = posix::set_nonblocking(fd); code != 0) {
+		return code;
+	}
+	// Token streams are many small writes: Nagle's algorithm would delay each write for the previous ack.
+	if (auto const code = set_int_opt(fd, IPPROTO_TCP, TCP_NODELAY, 1); code != 0) {
+		return code;
+	}
+	return prepare_connection(fd);
+}
+
 [[nodiscard]] auto socket_address(Endpoint endpoint) -> ::sockaddr_in {
 	auto address = ::sockaddr_in{};
 	address.sin_family = AF_INET;
@@ -80,7 +87,7 @@ constexpr int listen_backlog = SOMAXCONN;
 
 export class Poller;
 
-/** A connected, nonblocking stream socket, owned once. */
+/** Connected, nonblocking stream socket with unique ownership. */
 export class Socket {
 public:
 	Socket(Socket&&) noexcept = default;
@@ -89,25 +96,24 @@ public:
 	auto operator=(Socket const&) -> Socket& = delete;
 	~Socket() = default;
 
-	/** A client connection to `endpoint`, connected before it returns; for clients and tests of the server. */
 	[[nodiscard]] static auto connect(Endpoint endpoint) -> core::Result<Socket, NetError> {
-		auto fd = Fd{open_stream_socket()};
+		auto fd = posix::OwnedFd{open_stream_socket()};
 		if (!fd.valid()) {
-			return std::unexpected(failure(Stage::Socket, errno));
+			return failed(Stage::Socket, errno);
 		}
 		auto const address = socket_address(endpoint);
 		/* SAFETY: sockaddr_in -> sockaddr is the connect(2) ABI's aliasing rule */
 		if (::connect(fd.get(), reinterpret_cast<::sockaddr const*>(&address), sizeof address) < 0) {
-			return std::unexpected(failure(Stage::Connect, errno));
+			return failed(Stage::Connect, errno);
 		}
-		if (auto const code = prepare_connection(fd.get()); code != 0) {
-			return std::unexpected(failure(Stage::Option, code));
+		if (auto const code = configure_connection(fd.get()); code != 0) {
+			return failed(Stage::Option, code);
 		}
 		return Socket{std::move(fd)};
 	}
 
 	[[nodiscard]] auto receive(std::span<char> into) -> Received {
-		// A zero-byte read returns zero, which is also how the kernel spells end of stream.
+		// A zero-byte read returns zero, colliding with the kernel's end-of-stream spelling.
 		core::invariant(!into.empty());
 		for (;;) {
 			auto const count = ::recv(fd_.get(), into.data(), into.size(), 0);
@@ -144,54 +150,51 @@ public:
 		}
 	}
 
-	/** Ends this side's byte stream; the peer reads end of stream after the bytes already sent. */
 	auto shut_write() -> void {
 		std::ignore = ::shutdown(fd_.get(), SHUT_WR);
 	}
 
-	/** Closes with a reset instead of an orderly end: what a crashed or killed peer looks like. */
+	/** Closes with RST instead of orderly FIN. */
 	auto abort() && -> void {
 		auto const linger = ::linger{.l_onoff = 1, .l_linger = 0};
 		std::ignore = ::setsockopt(fd_.get(), SOL_SOCKET, SO_LINGER, &linger, sizeof linger);
-		auto const closed = std::move(fd_);
+		fd_.reset();
 	}
 
 private:
-	explicit Socket(Fd fd) : fd_{std::move(fd)} {}
+	explicit Socket(posix::OwnedFd fd) : fd_{std::move(fd)} {}
 
-	Fd fd_;
-
+	posix::OwnedFd fd_;
 	friend class Listener;
 	friend class Poller;
 };
 
-/** A nonblocking listening socket, owned once. */
+/** Nonblocking listening socket with unique ownership. */
 export class Listener {
 public:
 	[[nodiscard]] static auto open(Endpoint endpoint) -> core::Result<Listener, NetError> {
-		auto fd = Fd{open_stream_socket()};
+		auto fd = posix::OwnedFd{open_stream_socket()};
 		if (!fd.valid()) {
-			return std::unexpected(failure(Stage::Socket, errno));
+			return failed(Stage::Socket, errno);
 		}
-		auto const one = 1;
-		if (::setsockopt(fd.get(), SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) < 0) {
-			return std::unexpected(failure(Stage::Option, errno));
+		if (auto const code = set_int_opt(fd.get(), SOL_SOCKET, SO_REUSEADDR, 1); code != 0) {
+			return failed(Stage::Option, code);
 		}
 		auto address = socket_address(endpoint);
 		/* SAFETY: sockaddr_in -> sockaddr is the bind(2) ABI's aliasing rule */
 		if (::bind(fd.get(), reinterpret_cast<::sockaddr const*>(&address), sizeof address) < 0) {
-			return std::unexpected(failure(Stage::Bind, errno));
+			return failed(Stage::Bind, errno);
 		}
-		if (auto const code = set_nonblocking(fd.get()); code != 0) {
-			return std::unexpected(failure(Stage::Option, code));
+		if (auto const code = posix::set_nonblocking(fd.get()); code != 0) {
+			return failed(Stage::Option, code);
 		}
 		if (::listen(fd.get(), listen_backlog) < 0) {
-			return std::unexpected(failure(Stage::Listen, errno));
+			return failed(Stage::Listen, errno);
 		}
 		auto length = ::socklen_t{sizeof address};
 		/* SAFETY: sockaddr_in -> sockaddr is the getsockname(2) ABI's aliasing rule */
 		if (::getsockname(fd.get(), reinterpret_cast<::sockaddr*>(&address), &length) < 0) {
-			return std::unexpected(failure(Stage::Resolve, errno));
+			return failed(Stage::Resolve, errno);
 		}
 		return Listener{std::move(fd), ntohs(address.sin_port)};
 	}
@@ -206,25 +209,21 @@ public:
 		return port_;
 	}
 
-	/**
-	 * The next pending connection, nullopt when none is pending. A transient error (descriptors exhausted) asks the
-	 * owner to stop accepting for a while; a permanent one means the listener is unusable.
-	 */
 	[[nodiscard]] auto accept() -> core::Result<std::optional<Socket>, NetError> {
 		for (;;) {
-			auto fd = Fd{accept_from(fd_.get())};
+			auto fd = posix::OwnedFd{accept_from(fd_.get())};
 			if (!fd.valid()) {
-				// The peer gave up between its connect and this accept, or a signal interrupted the call.
+				// Peer aborted before accept, or a signal interrupted the syscall.
 				if (errno == EINTR || errno == ECONNABORTED) {
 					continue;
 				}
 				if (errno == EAGAIN || errno == EWOULDBLOCK) {
 					return std::nullopt;
 				}
-				return std::unexpected(failure(Stage::Accept, errno));
+				return failed(Stage::Accept, errno);
 			}
-			// A connection the kernel will not configure is dropped; the listener stays healthy.
-			if (prepare_connection(fd.get()) != 0) {
+			// Drop an unconfigurable connection without breaking the listener.
+			if (configure_connection(fd.get()) != 0) {
 				continue;
 			}
 			return Socket{std::move(fd)};
@@ -232,11 +231,10 @@ public:
 	}
 
 private:
-	Listener(Fd fd, std::uint16_t port) : fd_{std::move(fd)}, port_{port} {}
+	Listener(posix::OwnedFd fd, std::uint16_t port) : fd_{std::move(fd)}, port_{port} {}
 
-	Fd fd_;
+	posix::OwnedFd fd_;
 	std::uint16_t port_;
-
 	friend class Poller;
 };
 
