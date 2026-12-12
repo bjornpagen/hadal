@@ -48,7 +48,8 @@ struct Share {
 };
 
 [[nodiscard]] constexpr auto divide_up(Count value, Count by) -> Count {
-	return (value + by - 1) / by;
+	// A remainder guarantees room for one more page even when adding the padding to value would overflow.
+	return value / by + Count{value % by != 0};
 }
 
 /** Architectural constants of the target GPU (`sm_86`, RTX 3090 GA102) and IEEE-754 binary32. */

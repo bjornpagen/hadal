@@ -28,8 +28,10 @@ export struct Geometry {
 };
 
 export [[nodiscard]] constexpr auto sound(Geometry g) -> bool {
-	return g.block_tokens > 0 && g.pool_blocks > 0 && g.table_blocks > 0 && g.snapshot_blocks > 0 && g.snapshot_capacity > 0 &&
-	       g.host_slab_capacity > 0 && g.snapshot_capacity * g.snapshot_blocks <= g.pool_blocks &&
+	// The position and snapshot spans must fit before a pool can multiply their dimensions.
+	return g.block_tokens > 0 && g.table_blocks > 0 && g.snapshot_blocks > 0 && g.snapshot_capacity > 0 &&
+	       g.host_slab_capacity > 0 && g.snapshot_capacity <= g.pool_blocks / g.snapshot_blocks &&
+	       g.table_blocks <= std::numeric_limits<Count>::max() / g.block_tokens &&
 	       g.pool_blocks <= std::numeric_limits<std::uint32_t>::max() && g.host_slab_capacity <= std::numeric_limits<std::uint32_t>::max();
 }
 

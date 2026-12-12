@@ -67,7 +67,7 @@ export struct HostEntryView {
 export template<kv::Geometry G>
 class BasicCache {
 public:
-	using HostSlabType = kv::BasicHostSlab<G.host_slab_capacity>;
+	using HostSlabType = kv::BasicHostSlab<G>;
 
 	explicit BasicCache(model::KvFormat kv_format) : kv_format_{kv_format} {}
 	BasicCache(BasicCache const&) = delete;
@@ -196,9 +196,8 @@ public:
 		auto views = std::vector<HostEntryView>{};
 		views.reserve(host_entries_.size());
 		for (auto const& each : host_entries_) {
-			auto const info = host_slab_.try_get(each.handle);
-			core::invariant(info.has_value());
-			views.push_back({.tokens = each.tokens, .snapshot = each.handle, .state = info->state, .mark = each.mark, .stamp = info->stamp});
+			auto const info = host_slab_.get(each.handle);
+			views.push_back({.tokens = each.tokens, .snapshot = each.handle, .state = info.state, .mark = each.mark, .stamp = info.stamp});
 		}
 		return views;
 	}
@@ -265,9 +264,7 @@ private:
 			}
 		}
 		return best.transform([&](ParkedRecord const& entry) {
-			auto const info = host_slab_.try_get(entry.handle);
-			core::invariant(info.has_value());
-			return HostHit{.length = above, .snapshot = entry.handle, .state = info->state, .mark = entry.mark};
+			return HostHit{.length = above, .snapshot = entry.handle, .state = host_slab_.get(entry.handle).state, .mark = entry.mark};
 		});
 	}
 
@@ -289,14 +286,7 @@ private:
 		auto& snapshot = tree_.get(leaf).snapshot;
 		auto const& [snap_handle, mark, kv_blocks] = *snapshot;
 		auto parked = pool.park_snapshot(device, host_slab_, snap_handle, kv_blocks);
-		// Eviction cannot make room across the host run being restored.
-		auto largest = kv::host_dma_blocks(G);
-		if (protected_host) {
-			auto const held = host_slab_.try_get(*protected_host);
-			core::invariant(held.has_value());
-			auto const end = held->slot + held->state.kv_blocks(G.block_tokens) + G.snapshot_blocks;
-			largest = std::max<Count>(held->slot, largest - end);
-		}
+		auto const largest = host_slab_.largest_after_eviction(protected_host);
 		while (!parked && kv_blocks.size() + G.snapshot_blocks <= largest) {
 			auto const lru = host_slab_.oldest(protected_host);
 			if (!lru) { break; }

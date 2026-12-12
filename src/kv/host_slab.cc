@@ -23,10 +23,11 @@ export struct HostSlotInfo {
 };
 
 /** Each live handle owns one contiguous run of host blocks, starting at `slot`. Releasing it frees the entire run. */
-export template<Count Capacity>
+export template<Geometry G>
 class BasicHostSlab {
-	static_assert(Capacity > 0 && Capacity <= std::numeric_limits<std::uint32_t>::max());
-	using Slots = handle::Table<HostSlotInfo, HostSnapshotHandle, Capacity, handle::generation_bits_for(Capacity)>;
+	static_assert(sound(G) && host_dma_blocks(G) <= std::numeric_limits<HostSlotIndex>::max());
+	static constexpr auto slot_count = G.host_slab_capacity;
+	using Slots = handle::Table<HostSlotInfo, HostSnapshotHandle, slot_count, handle::generation_bits_for(slot_count)>;
 
 public:
 	BasicHostSlab() = default;
@@ -36,34 +37,37 @@ public:
 	auto operator=(BasicHostSlab&&) noexcept -> BasicHostSlab& = default;
 	~BasicHostSlab() = default;
 
-	[[nodiscard]] static constexpr auto capacity() -> Count { return Capacity; }
+	[[nodiscard]] static constexpr auto capacity() -> Count { return slot_count; }
 	[[nodiscard]] auto live_count() const -> Count { return slots_.live_count(); }
 	[[nodiscard]] auto free_slots() const -> Count { return slots_.free_count(); }
 	[[nodiscard]] auto full() const -> bool { return free_slots() == 0; }
 
-	template<Geometry G>
 	[[nodiscard]] auto reserve(SnapshotState const& state) -> core::Result<HostSnapshotHandle, HostSlabFull> {
-		static_assert(Capacity == G.host_slab_capacity && host_dma_blocks(G) <= std::numeric_limits<HostSlotIndex>::max());
-		// A released or restored snapshot must leave no allocation behind in a second owner.
-		auto live = slots_.handles() | std::ranges::to<std::vector>();
-		std::ranges::sort(live, {}, [&](auto h) { return slots_.get(h).slot; });
-		auto const needed = state.kv_blocks(G.block_tokens) + G.snapshot_blocks;
+		auto const pages = state.kv_blocks(G.block_tokens);
+		if (full() || pages > host_dma_blocks(G) - G.snapshot_blocks) { return std::unexpected(HostSlabFull{.capacity = slot_count}); }
+		// Derive runs once per live handle. Releasing it leaves no second allocation behind.
+		auto live = slots_.handles() | std::views::transform([&](auto h) { return run(h); }) | std::ranges::to<std::vector>();
+		std::ranges::sort(live);
+		auto const needed = pages + G.snapshot_blocks;
 		auto start = Count{0};
-		for (auto h : live) {
-			auto const& entry = slots_.get(h);
-			if (start + needed <= entry.slot) { break; }
-			start = entry.slot + entry.state.kv_blocks(G.block_tokens) + G.snapshot_blocks;
+		for (auto const& [first, end] : live) {
+			if (start + needed <= first) { break; }
+			start = end;
 		}
-		if (full() || start + needed > host_dma_blocks(G)) {
-			return std::unexpected(HostSlabFull{.capacity = Capacity});
-		}
+		if (start + needed > host_dma_blocks(G)) { return std::unexpected(HostSlabFull{.capacity = slot_count}); }
 		auto const handle = slots_.insert(HostSlotInfo{.slot = core::narrow<HostSlotIndex>(start), .state = state, .stamp = ++clock_});
 		core::invariant(handle.has_value());
 		return *handle;
 	}
 
-	[[nodiscard]] auto try_get(HostSnapshotHandle handle) const -> std::optional<HostSlotInfo> {
-		return slots_.try_get(handle).transform([](HostSlotInfo const& e) { return e; });
+	[[nodiscard]] auto try_get(HostSnapshotHandle handle) const -> std::optional<HostSlotInfo> { return slots_.try_get(handle); }
+	[[nodiscard]] auto get(HostSnapshotHandle handle) const -> HostSlotInfo { return slots_.get(handle); }
+
+	// A protected run splits the largest span even after every other host snapshot is evicted.
+	[[nodiscard]] auto largest_after_eviction(std::optional<HostSnapshotHandle> held) const -> Count {
+		if (!held) { return host_dma_blocks(G); }
+		auto const [first, end] = run(*held);
+		return std::max<Count>(first, host_dma_blocks(G) - end);
 	}
 
 	auto touch(HostSnapshotHandle handle) -> void { slots_.get(handle).stamp = ++clock_; }
@@ -73,12 +77,11 @@ public:
 		auto best = std::optional<HostSnapshotHandle>{};
 		auto best_stamp = std::uint64_t{0};
 		for (auto const handle : slots_.handles()) {
-			if (protected_handle && handle == *protected_handle) {
-				continue;
-			}
-			if (auto const entry = slots_.try_get(handle); entry && (!best || entry->stamp < best_stamp)) {
+			if (handle == protected_handle) { continue; }
+			auto const stamp = slots_.get(handle).stamp;
+			if (!best || stamp < best_stamp) {
 				best = handle;
-				best_stamp = entry->stamp;
+				best_stamp = stamp;
 			}
 		}
 		return best;
@@ -87,10 +90,15 @@ public:
 	[[nodiscard]] auto handles() const { return slots_.handles(); }
 
 private:
+	[[nodiscard]] auto run(HostSnapshotHandle handle) const -> std::pair<HostSlotIndex, HostSlotIndex> {
+		auto const& entry = slots_.get(handle);
+		return {entry.slot, core::narrow<HostSlotIndex>(entry.slot + entry.state.kv_blocks(G.block_tokens) + G.snapshot_blocks)};
+	}
+
 	Slots slots_;
 	std::uint64_t clock_ = 0;
 };
 
-export using HostSlab = BasicHostSlab<model_host_slab_capacity>;
+export using HostSlab = BasicHostSlab<model_geometry>;
 
 }

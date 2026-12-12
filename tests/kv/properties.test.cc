@@ -133,7 +133,7 @@ auto host_slab_park_and_restore_roundtrip(t::Context& ctx) -> void {
 	    Geometry{.block_tokens = 4, .pool_blocks = 12, .table_blocks = 8, .snapshot_blocks = 2, .snapshot_capacity = 2, .host_slab_capacity = 2};
 	auto pool = std::make_unique<kv::BasicPool<geom>>();
 	auto device = std::make_unique<engine::kv_fake::FakeDevice<geom>>();
-	auto slab = kv::BasicHostSlab<geom.host_slab_capacity>{};
+	auto slab = kv::BasicHostSlab<geom>{};
 	auto const seq = std::vector<std::uint32_t>{10, 20, 30, 40, 50, 60};
 	auto const state = kv::SnapshotState::for_tokens(seq, model::KvFormat::Fp8E4m3, model::GdnStateFormat::Fp32);
 

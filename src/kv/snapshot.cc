@@ -65,7 +65,7 @@ export struct SnapshotState {
 
 	[[nodiscard]] constexpr auto kv_blocks(Count block_tokens) const -> Count {
 		core::invariant(block_tokens > 0);
-		return positions == 0 ? Count{0} : model::divide_up(positions, block_tokens);
+		return model::divide_up(positions, block_tokens);
 	}
 
 	[[nodiscard]] constexpr auto indexer_blocks() const -> Count { return positions / model::idx_compress_ratio; }

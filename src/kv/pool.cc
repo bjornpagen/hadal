@@ -245,44 +245,40 @@ public:
 
 	template<Device D>
 	auto load_snapshot(D& device, SnapshotHandle snapshot, Slot slot) -> void {
-		auto const record = snapshots_.try_get(snapshot);
-		core::invariant(record.has_value());
-		device.apply(Command{LoadSnapshot{.slot = slot, .state_blocks = indices_vec(record->parts), .state = record->state}});
+		auto const& record = snapshots_.get(snapshot);
+		device.apply(Command{LoadSnapshot{.slot = slot, .state_blocks = indices_vec(record.parts), .state = record.state}});
 	}
 
 	auto drop_snapshot(SnapshotHandle snapshot) -> void {
-		auto const record = snapshots_.try_get(snapshot);
-		core::invariant(record.has_value());
-		for (auto const part : record->parts) {
+		for (auto const part : snapshots_.get(snapshot).parts) {
 			blocks_.release(part);
 		}
 		snapshots_.release(snapshot);
 	}
 
 	template<Device D>
-	[[nodiscard]] auto park_snapshot(D& device, BasicHostSlab<G.host_slab_capacity>& slab, SnapshotHandle snapshot,
+	[[nodiscard]] auto park_snapshot(D& device, BasicHostSlab<G>& slab, SnapshotHandle snapshot,
 	                                 std::span<BlockHandle const> kv_blocks) -> core::Result<HostSnapshotHandle, HostSlabFull> {
-		auto const record = snapshots_.try_get(snapshot);
-		core::invariant(record.has_value() && kv_blocks.size() == record->state.kv_blocks(G.block_tokens));
-		auto const host_handle = slab.template reserve<G>(record->state);
+		auto const& record = snapshots_.get(snapshot);
+		core::invariant(kv_blocks.size() == record.state.kv_blocks(G.block_tokens));
+		auto const host_handle = slab.reserve(record.state);
 		if (!host_handle) { return std::unexpected(host_handle.error()); }
 		auto const kv_index = [&](BlockHandle block) { std::ignore = kv(block); return index_of(block); };
 		device.apply(Command{ParkSnapshot{
 		    .kv_blocks = kv_blocks | std::views::transform(kv_index) | std::ranges::to<std::vector>(),
-		    .state_blocks = indices_vec(record->parts),
-		    .host_slot = slab.try_get(*host_handle)->slot,
-		    .state = record->state,
+		    .state_blocks = indices_vec(record.parts),
+		    .host_slot = slab.get(*host_handle).slot,
+		    .state = record.state,
 		}});
 		drop_snapshot(snapshot);
 		return *host_handle;
 	}
 
 	template<Device D>
-	[[nodiscard]] auto restore_snapshot(D& device, BasicHostSlab<G.host_slab_capacity>& slab, HostSnapshotHandle host_handle)
+	[[nodiscard]] auto restore_snapshot(D& device, BasicHostSlab<G>& slab, HostSnapshotHandle host_handle)
 	    -> core::Result<RestoredSnapshot, RestoreRefused> {
-		auto const info = slab.try_get(host_handle);
-		core::invariant(info.has_value());
-		auto const kv_count = info->state.kv_blocks(G.block_tokens);
+		auto const info = slab.get(host_handle);
+		auto const kv_count = info.state.kv_blocks(G.block_tokens);
 		auto const needed = kv_count + G.snapshot_blocks;
 		if (auto const shortage = snapshot_shortage(needed)) {
 			return std::unexpected(RestoreRefused{.shortage = *shortage, .needed_blocks = needed, .free_blocks = free_blocks()});
@@ -292,15 +288,15 @@ public:
 		for (auto block = Count{0}; block < kv_count; ++block) {
 			kv_handles.push_back(allocate_kv({.tables = 0, .held = 1}));
 		}
-		auto [snapshot, state_blocks] = allocate_snapshot(info->state);
+		auto [snapshot, state_blocks] = allocate_snapshot(info.state);
 		device.apply(Command{RestoreSnapshot{
-		    .host_slot = info->slot,
+		    .host_slot = info.slot,
 		    .kv_blocks = indices_vec(kv_handles),
 		    .state_blocks = std::move(state_blocks),
-		    .state = info->state,
+		    .state = info.state,
 		}});
 		slab.release(host_handle);
-		return RestoredSnapshot{.snapshot = snapshot, .kv_blocks = std::move(kv_handles), .state = info->state};
+		return RestoredSnapshot{.snapshot = snapshot, .kv_blocks = std::move(kv_handles), .state = info.state};
 	}
 
 private:
