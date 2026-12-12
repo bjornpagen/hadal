@@ -30,42 +30,29 @@ export struct [[nodiscard]] MatchError {
 	[[nodiscard]] constexpr auto operator==(MatchError const&) const -> bool = default;
 };
 
-[[nodiscard]] inline auto bit_set(std::span<std::uint64_t const> words, std::uint32_t index) noexcept -> bool {
-	auto const word = std::size_t{index} / 64;
-	return word < words.size() && ((words[word] >> (index % 64U)) & 1U) != 0;
+[[nodiscard]] inline auto bit_set(std::span<std::uint32_t const> words, std::uint32_t index) noexcept -> bool {
+	auto const word = std::size_t{index} / 32;
+	return word < words.size() && ((words[word] >> (index % 32U)) & 1U) != 0;
 }
 
-auto copy_rows_u32(std::span<std::uint32_t> dst, std::span<std::uint64_t const> src) noexcept -> void {
-	constexpr auto half_max = std::numeric_limits<std::size_t>::max() / 2;
-	auto const n = src.size();
-	auto const d = dst.size();
-	[[assume(n <= half_max && d == n * 2)]];
-	for (auto i = std::size_t{0}; i < n; ++i) {
-		auto const word = src[i];
-		dst[i * 2] = static_cast<std::uint32_t>(word);
-		dst[(i * 2) + 1] = static_cast<std::uint32_t>(word >> 32U);
-	}
-}
-
-[[nodiscard]] inline auto single_token(std::span<std::uint64_t const> tokens) noexcept -> std::optional<Token> {
+[[nodiscard]] inline auto single_token(std::span<std::uint32_t const> tokens) noexcept -> std::optional<Token> {
 	auto found = std::optional<Token>{};
 	for (auto i = std::size_t{0}; i < tokens.size(); ++i) {
 		auto const word = tokens[i];
 		if (word == 0) { continue; }
 		if (found || (word & (word - 1)) != 0) { return std::nullopt; }
-		found = static_cast<Token>((i * 64) + static_cast<std::size_t>(std::countr_zero(word)));
+		found = core::narrow<Token>(i * 32 + core::narrow<std::size_t>(std::countr_zero(word)));
 	}
 	return found;
 }
 
-/** Borrowed mask bitsets in token-id order, 64-bit row order, and 32-bit warp-broadcast row order. */
+/** Token and warp-row views of one 32-bit mask. */
 export struct MaskView {
-	std::span<std::uint64_t const> tokens;
-	std::span<std::uint64_t const> rows;
+	std::span<std::uint32_t const> tokens;
 	std::span<std::uint32_t const> rows_u32;
 
 	[[nodiscard]] auto allows(Token token) const noexcept -> bool { return bit_set(tokens, token); }
-	[[nodiscard]] auto allows_row(std::uint32_t row) const noexcept -> bool { return bit_set(rows, row); }
+	[[nodiscard]] auto allows_row(std::uint32_t row) const noexcept -> bool { return bit_set(rows_u32, row); }
 
 	[[nodiscard]] auto empty() const noexcept -> bool {
 		return std::ranges::all_of(tokens, [](auto word) { return word == 0; });
@@ -135,13 +122,9 @@ public:
 	[[nodiscard]] auto peak_row_items() const -> std::size_t { return parser_.peak_row_items(); }
 
 	[[nodiscard]] auto mask(Vocabulary const& vocabulary) -> core::Result<MaskView, MatchError> {
-		auto const identity = vocabulary.row_map() == RowMap::Identity;
-		auto const fault = identity ? fill_mask<RowMap::Identity>(vocabulary) : fill_mask<RowMap::Permuted>(vocabulary);
-		if (fault) { mask_state_ = MaskState::Stale; return std::unexpected(*fault); }
-		if (identity) { std::ranges::fill(std::ranges::copy(bits_.tokens, bits_.rows.begin()).out, bits_.rows.end(), 0); }
-		copy_rows_u32(rows_u32_, bits_.rows);
+		if (auto const fault = fill_mask(vocabulary)) { mask_state_ = MaskState::Stale; return std::unexpected(*fault); }
 		mask_state_ = MaskState::Fresh;
-		return MaskView{.tokens = bits_.tokens, .rows = bits_.rows, .rows_u32 = rows_u32_};
+		return MaskView{.tokens = std::span{bits_.words}.first(token_words_), .rows_u32 = rows_u32()};
 	}
 
 	/** Grammar Jump-Forward: discovers up to `max_tokens` forced single-choice tokens without mutating state. */
@@ -153,16 +136,15 @@ public:
 			error = health();
 			if (error || done) { break; }
 			if (!chain.empty()) {
-				// Lookahead only needs token IDs. Preserve the anchor rows even for a permuted vocabulary.
-				probe_tokens_.resize(bits_.tokens.size());
-				std::swap(bits_.tokens, probe_tokens_);
-				error = fill_mask<RowMap::Identity>(vocabulary);
-				std::swap(bits_.tokens, probe_tokens_);
+				// Keep the anchor intact while probing later positions.
+				std::swap(bits_.words, probe_);
+				error = fill_mask(vocabulary);
+				std::swap(bits_.words, probe_);
 				if (error) { break; }
 			} else if (mask_state_ == MaskState::Stale) {
 				if (auto const anchor = mask(vocabulary); !anchor) { return std::unexpected(anchor.error()); }
 			}
-			auto const sole = single_token(chain.empty() ? bits_.tokens : probe_tokens_);
+			auto const sole = single_token(std::span{chain.empty() ? bits_.words : probe_}.first(token_words_));
 			if (!sole || vocabulary.ends_with(*sole)) { break; }
 			if (auto const stepped = advance(vocabulary, *sole); !stepped) { error = stepped.error(); break; }
 			chain.push_back(*sole);
@@ -177,20 +159,20 @@ public:
 
 	[[nodiscard]] auto allows(Token token) const noexcept -> bool {
 		core::invariant(mask_state_ == MaskState::Fresh);
-		return bit_set(bits_.tokens, token);
+		return bit_set(std::span{bits_.words}.first(token_words_), token);
 	}
 
 	[[nodiscard]] auto rows_u32() const noexcept -> std::span<std::uint32_t const> {
 		core::invariant(mask_state_ == MaskState::Fresh);
-		return rows_u32_;
+		return std::span{bits_.words}.last(row_words_);
 	}
 
 	[[nodiscard]] auto card_mask_u32(model::Card card) const noexcept -> std::span<std::uint32_t const> {
 		core::invariant(mask_state_ == MaskState::Fresh);
 		auto constexpr card_words = model::card_mask_words * 2;
 		auto const offset = std::size_t{std::to_underlying(card)} * card_words;
-		core::invariant(offset + card_words <= rows_u32_.size());
-		return std::span<std::uint32_t const>{rows_u32_}.subspan(offset, card_words);
+		core::invariant(offset + card_words <= row_words_);
+		return rows_u32().subspan(offset, card_words);
 	}
 
 	[[nodiscard]] auto extract_derivation_tape(std::span<std::uint8_t const, 32> sha256) -> std::optional<std::vector<std::uint8_t>> {
@@ -199,7 +181,7 @@ public:
 
 private:
 	Matcher(Grammar grammar, Layout layout)
-	    : grammar_{std::move(grammar)}, parser_{grammar_}, bits_{Bits::sized(layout)}, rows_u32_(bits_.rows.size() * 2, 0) {
+	    : grammar_{std::move(grammar)}, parser_{grammar_}, token_words_{words_for(layout.tokens)}, row_words_{words_for(layout.rows)} {
 		committed_ = parser_.begin(grammar_);
 		frames_.reserve(64);
 	}
@@ -215,38 +197,18 @@ private:
 		return std::nullopt;
 	}
 
-	template<RowMap Map>
-	auto set_leaf(Leaf l) noexcept -> void {
-		if constexpr (Map == RowMap::Identity) { bits_.set_token(l.token); }
-		else { bits_.set(l); }
-	}
-
-	template<RowMap Map>
-	auto clear_leaf(Leaf l) noexcept -> void {
-		if constexpr (Map == RowMap::Identity) { bits_.clear_token(l.token); }
-		else { bits_.clear(l); }
-	}
-
-	template<RowMap Map>
-	auto add_bits(Bits const& other) noexcept -> void {
-		if constexpr (Map == RowMap::Identity) { bits_.add_tokens(other); }
-		else { bits_.add(other); }
-	}
-
-	template<RowMap Map>
 	[[nodiscard]] auto fill_mask(Vocabulary const& vocabulary) -> std::optional<MatchError> {
 		if (++mask_gen_ == 0) {
 			for (auto& entry : first_byte_) { entry.gen = 0; }
 			mask_gen_ = 1;
 		}
-		if constexpr (Map == RowMap::Identity) { bits_.clear_tokens(); }
-		else { bits_.clear(); }
+		bits_.words.assign(vocabulary.mask_words(), 0);
 		if (phase_ == Phase::Open) {
 			if (parser_.accepting(grammar_, committed_)) {
-				for (auto const end : vocabulary.ends()) { set_leaf<Map>({.token = end.token, .row = end.row}); }
+				for (auto const bit : vocabulary.end_bits()) { bits_.set(bit); }
 			}
-			for (auto const [i, one] : std::views::enumerate(vocabulary.slices())) { slice<Map>(one, core::narrow<std::size_t>(i)); }
-			walk_rest<Map>(vocabulary);
+			for (auto const [i, one] : std::views::enumerate(vocabulary.slices())) { slice(one, core::narrow<std::size_t>(i)); }
+			walk_rest(vocabulary);
 		}
 		return health();
 	}
@@ -271,7 +233,6 @@ private:
 		return slot;
 	}
 
-	template<RowMap Map>
 	auto walk(Trie const& trie, std::uint32_t begin, std::uint32_t end, Position const& from) -> void {
 		auto& lexer = parser_.lexer();
 		frames_.clear();
@@ -295,7 +256,7 @@ private:
 						at += node.subtree;
 						continue;
 					}
-					for (auto leaf = node.leaves_begin; leaf < node.leaves_end; ++leaf) { set_leaf<Map>(trie.leaves[leaf]); }
+					for (auto leaf = node.leaves_begin; leaf < node.leaves_end; ++leaf) { bits_.set(trie.leaves[leaf]); }
 					if (node.subtree == 1) { ++at; continue; }
 					auto const top = f.top;
 					auto const next_offset = f.byte_offset + 1;
@@ -327,7 +288,7 @@ private:
 			if (f.tail_len > 0) { pos.rollback.bytes = frame_tails_[depth]; }
 			auto const advanced = parser_.advance(grammar_, pos, node.byte);
 			if (!advanced) { at += node.subtree; continue; }
-			for (auto leaf = node.leaves_begin; leaf < node.leaves_end; ++leaf) { set_leaf<Map>(trie.leaves[leaf]); }
+			for (auto leaf = node.leaves_begin; leaf < node.leaves_end; ++leaf) { bits_.set(trie.leaves[leaf]); }
 			if (node.subtree > 1) {
 				auto const child = frames_.size();
 				if (advanced->rollback.length > 0) {
@@ -340,7 +301,6 @@ private:
 		}
 	}
 
-	template<RowMap Map>
 	auto walk_rest(Vocabulary const& vocabulary) -> void {
 		auto const& trie = vocabulary.rest();
 		auto const size = core::narrow<std::uint32_t>(trie.nodes.size());
@@ -349,62 +309,39 @@ private:
 			auto const sub_end = at + node.subtree;
 			auto const& cached = first_byte_.at(node.byte);
 			if ((cached.gen != mask_gen_ || cached.kind != FirstByteKind::Refused) && accepts_prefix(vocabulary, std::bit_cast<char>(node.byte))) {
-				walk<Map>(trie, at, sub_end, committed_);
+				walk(trie, at, sub_end, committed_);
 			}
 			at = sub_end;
 		}
 	}
 
-	template<RowMap Map>
 	auto slice(Slice const& slice, std::size_t index) -> void {
 		if (contained(slice, index, committed_.lexer, slice.characters.start()) != Containment::Contained) {
-			for (auto const& band : slice.bands) { branches<Map>(slice, band, index); }
+			for (auto const& band : slice.bands) { branches(slice, band, index); }
 			return;
 		}
 		auto const clear = std::ranges::find_if(slice.bands, [this](Band const& b) {
 			return !counts_clear(b.max_characters, committed_.lexer, committed_.units);
 		});
-		if (clear != slice.bands.begin()) { add_bits<Map>(std::prev(clear)->through); }
+		if (clear != slice.bands.begin()) { bits_.add(std::prev(clear)->through); }
 		for (auto const& band : std::ranges::subrange(clear, slice.bands.end())) {
-			if (!overruns(band, committed_)) { branches<Map>(slice, band, index); }
+			if (!overruns(band, committed_)) { branches(slice, band, index); }
 		}
 	}
 
-	template<RowMap Map>
 	auto branches(Slice const& slice, Band const& band, std::size_t index) -> void {
-		if (band.branches.empty()) { return; }
-		core::invariant(band.branches.size() <= branch_kinds_.size());
-		auto taken = std::size_t{0};
-		auto total = std::size_t{0};
-		for (auto const [number, branch] : std::views::enumerate(band.branches)) {
-			auto const idx = core::narrow<std::size_t>(number);
+		// Distinct token IDs may share a row. Refusing one branch cannot revoke another branch's grant.
+		for (auto const& branch : band.branches) {
 			auto const byte = band.trie.nodes[branch.node].byte;
-			total += branch.leaves.size();
 			auto const& next = first_byte(byte);
-			if (next.kind == FirstByteKind::Refused) {
-				branch_kinds_.at(idx) = BranchKind::Refused;
-				continue;
-			}
+			if (next.kind == FirstByteKind::Refused) { continue; }
 			auto const chars = slice.characters.step(slice.characters.start(), byte);
 			if (next.kind == FirstByteKind::Inside && counts_clear(band.max_characters, next.lexer, next.units) &&
 			    contained(slice, index, next.lexer, chars) == Containment::Contained) {
-				branch_kinds_.at(idx) = BranchKind::Whole;
-				taken += branch.leaves.size();
+				for (auto const bit : std::span{band.trie.leaves}.subspan(branch.first, branch.count)) { bits_.set(bit); }
 			} else {
-				branch_kinds_.at(idx) = BranchKind::Walked;
+				walk(band.trie, branch.node, branch.end, committed_);
 			}
-		}
-		// Only stream the full band bitset when net set bits outweigh the memory bandwidth of `add_bits`.
-		auto const bulk = taken * 2 > total + (bits_.tokens.size() / 2);
-		if (bulk) { add_bits<Map>(band.bits); }
-		for (auto const [number, branch] : std::views::enumerate(band.branches)) {
-			auto const kind = branch_kinds_.at(core::narrow<std::size_t>(number));
-			if (kind == BranchKind::Whole) {
-				if (!bulk) { std::ranges::for_each(branch.leaves, [this](Leaf l) { set_leaf<Map>(l); }); }
-				continue;
-			}
-			if (bulk) { std::ranges::for_each(branch.leaves, [this](Leaf l) { clear_leaf<Map>(l); }); }
-			if (kind == BranchKind::Walked) { walk<Map>(band.trie, branch.node, branch.end, committed_); }
 		}
 	}
 
@@ -471,7 +408,6 @@ private:
 		return {.end = end, .lexer = pos.lexer, .top = pos.top, .units = pos.units, .byte_offset = pos.byte_offset,
 		        .lexeme_start = pos.lexeme_start, .accept = pos.rollback.accept, .boundary = pos.boundary, .tail_len = pos.rollback.length};
 	}
-	enum class BranchKind : std::uint8_t { Refused, Whole, Walked };
 
 	Grammar grammar_;
 	Parser parser_;
@@ -481,11 +417,11 @@ private:
 	Phase phase_ = Phase::Open;
 	MaskState mask_state_ = MaskState::Stale;
 	Bits bits_;
-	std::vector<std::uint32_t> rows_u32_;
-	std::vector<std::uint64_t> probe_tokens_;
+	std::size_t token_words_;
+	std::size_t row_words_;
+	std::vector<std::uint32_t> probe_;
 	std::vector<Frame> frames_;
 	std::vector<std::array<std::uint8_t, max_rollback_bytes>> frame_tails_;
-	std::array<BranchKind, 256> branch_kinds_{};
 	std::array<FirstByte, 256> first_byte_{};
 	std::uint64_t mask_gen_ = 0;
 	std::array<std::vector<Containment>, slice_count> containment_;
@@ -496,10 +432,7 @@ static_assert(model::vocab_per_card % 64 == 0, "each card's rows start on a word
 static_assert(tokenizer::vocabulary <= model::vocab, "the mask covers every token the tokenizer has within lm_head");
 
 export inline constexpr std::size_t card_mask_words_u32 = model::card_mask_words * 2;
-
-export [[nodiscard]] auto card_rows(MaskView const& mask, model::Card card) -> std::span<std::uint64_t const, model::card_mask_words> {
-	return mask.rows.subspan(std::size_t{std::to_underlying(card)} * model::card_mask_words).first<model::card_mask_words>();
-}
+static_assert(model::cards * card_mask_words_u32 == words_for(model::vocab));
 
 export [[nodiscard]] auto card_rows_u32(MaskView const& mask, model::Card card) -> std::span<std::uint32_t const, card_mask_words_u32> {
 	return mask.rows_u32.subspan(std::size_t{std::to_underlying(card)} * card_mask_words_u32).first<card_mask_words_u32>();

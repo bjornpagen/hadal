@@ -242,15 +242,8 @@ struct Coverage {
 	auto const view = matcher.mask(vocabulary);
 	if (!view) { return false; }
 	for (auto const card : {engine::model::Card::Zero, engine::model::Card::One}) {
-		auto const u64 = grammar::card_rows(*view, card);
 		auto const u32_matcher = matcher.card_mask_u32(card);
 		if (u32_matcher.size() != grammar::card_mask_words_u32 || !std::ranges::equal(u32_matcher, grammar::card_rows_u32(*view, card))) { return false; }
-		for (auto index = std::size_t{0}; index < u64.size(); ++index) {
-			if (u32_matcher[index * 2] != static_cast<std::uint32_t>(u64[index]) ||
-			    u32_matcher[(index * 2) + 1] != static_cast<std::uint32_t>(u64[index] >> 32U)) {
-				return false;
-			}
-		}
 	}
 	return true;
 }
@@ -288,7 +281,7 @@ auto main(int argc, char** argv) -> int {
 		ctx.expect(unconstrained_requests_skip_grammar(), "unconstrained plain-text requests take 0-cost fast path");
 	});
 	suite.add("tp2_card_masks_u32_match_card_rows", [&](t::Context& ctx) {
-		ctx.expect(tp2_card_masks_u32_match_card_rows(get_loaded().vocabulary), "TP2 32-bit card masks match 64-bit card rows");
+		ctx.expect(tp2_card_masks_u32_match_card_rows(get_loaded().vocabulary), "TP2 32-bit card masks match the row view");
 	});
 	suite.add("refusals_by_kind", [](t::Context& ctx) {
 		struct Case { grammar::OutputRequest req; grammar::Refusal expected; std::string_view label; };

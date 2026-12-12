@@ -77,9 +77,9 @@ struct Sample {
 		for (auto step = std::size_t{0}; step < steps && !matcher.ended(); ++step) {
 			auto const mask = matcher.mask(sample.vocabulary);
 			if (!mask) { std::println("  mask failed: {}", std::to_underlying(mask.error().fault)); return false; }
-			auto const tokens = std::vector<std::uint64_t>{mask->tokens.begin(), mask->tokens.end()};
-			auto const rows = std::vector<std::uint64_t>{mask->rows.begin(), mask->rows.end()};
-			auto const bit = [](std::span<std::uint64_t const> words, std::uint32_t id) { return ((words[id / 64] >> (id % 64U)) & 1U) != 0; };
+			auto const tokens = std::vector<std::uint32_t>{mask->tokens.begin(), mask->tokens.end()};
+			auto const rows = std::vector<std::uint32_t>{mask->rows_u32.begin(), mask->rows_u32.end()};
+			auto const bit = [](std::span<std::uint32_t const> words, std::uint32_t id) { return ((words[id / 32] >> (id % 32U)) & 1U) != 0; };
 			auto allowed = std::vector<grammar::Token>{};
 			for (auto token = grammar::Token{0}; token <= sample.end; ++token) {
 				auto const committed = matcher.advance(sample.vocabulary, token);
@@ -104,12 +104,12 @@ struct Sample {
 	auto matcher = grammar::Matcher::make(compiled, sample.layout);
 	auto const snapshot = [&] {
 		auto const mask = matcher.mask(sample.vocabulary);
-		auto words = std::vector<std::uint64_t>{mask->tokens.begin(), mask->tokens.end()};
-		words.insert(words.end(), mask->rows.begin(), mask->rows.end());
+		auto words = std::vector<std::uint32_t>{mask->tokens.begin(), mask->tokens.end()};
+		words.insert(words.end(), mask->rows_u32.begin(), mask->rows_u32.end());
 		words.push_back(matcher.accepting() ? 1 : 0);
 		return words;
 	};
-	auto history = std::vector<std::vector<std::uint64_t>>{snapshot()};
+	auto history = std::vector<std::vector<std::uint32_t>>{snapshot()};
 	for (auto step = 0; step < 200; ++step) {
 		auto const back = std::uniform_int_distribution<std::size_t>{0, std::min<std::size_t>(5, matcher.committed())}(random);
 		if (back > 0 && std::uniform_int_distribution<int>{0, 2}(random) == 0) {
@@ -209,7 +209,7 @@ struct Sample {
 	auto matcher = grammar::Matcher::make(*pattern, layout);
 	auto const before_mask = matcher.mask(vocab);
 	if (!before_mask) { return false; }
-	auto const before_tokens = std::vector<std::uint64_t>{before_mask->tokens.begin(), before_mask->tokens.end()};
+	auto const before_tokens = std::vector<std::uint32_t>{before_mask->tokens.begin(), before_mask->tokens.end()};
 	auto const chain = matcher.forced_chain(vocab, 32);
 	if (!chain || bytes_of_tokens(*chain) != R"({"name":")" || matcher.committed() != 0) { return false; }
 	if (!matcher.allows(static_cast<grammar::Token>('{')) || matcher.allows(static_cast<grammar::Token>('x'))) { return false; }
@@ -240,7 +240,7 @@ struct Sample {
 		auto const view = matcher.mask(sample.vocabulary);
 		if (!view) { return false; }
 		auto const u32 = matcher.rows_u32();
-		if (u32.size() != view->rows.size() * 2) { return false; }
+		if (u32.size() != view->rows_u32.size()) { return false; }
 		auto allowed = std::vector<grammar::Token>{};
 		for (auto token = grammar::Token{0}; token <= sample.end; ++token) {
 			auto const expected = view->allows(token);
