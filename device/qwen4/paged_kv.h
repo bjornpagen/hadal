@@ -31,7 +31,7 @@ struct TrunkPool {
 	__attribute__((device, always_inline)) static void copy_indexer_warp(prims::Bf16* dst, prims::Bf16 const* src, unsigned lane,
 	                                                                   prims::Policy<Ev> read, prims::Policy<prims::Eviction::Last> write) {
 		static_assert(idx_head_dim * sizeof(prims::Bf16) == 32 * sizeof(prims::Word2));
-		prims::store_v2(aligned_ptr<prims::Word2>(dst) + lane, prims::load_v2(aligned_ptr<prims::Word2>(src) + lane, read), write);
+		prims::store_v2(vector_at<prims::Word2>(dst, lane), prims::load_v2(vector_at<prims::Word2>(src, lane), read), write);
 	}
 
 	template<class Params>
@@ -54,14 +54,14 @@ struct TrunkPool {
 		static_assert(head_dim * sizeof(prims::Bf16) == 32 * sizeof(prims::Chunk));
 		Count const off = static_cast<Count>(row) * head_dim;
 		float k[8], v[8];
-		unpack_chunk_only(prims::load(aligned_ptr<prims::Chunk>(keys + off) + lane, policy), k);
-		unpack_chunk_only(prims::load(aligned_ptr<prims::Chunk>(values + off) + lane, policy), v);
+		unpack_chunk_only(prims::load(vector_at<prims::Chunk>(keys + off, lane), policy), k);
+		unpack_chunk_only(prims::load(vector_at<prims::Chunk>(values + off, lane), policy), v);
 		head_rmsnorm_rope_warp<256U, 32U, model::NormScale::OnePlusWeight, RopeLayout::ChunkedShuffle>(k, k_norm, pos, lane);
 		auto const [page, token] = resolve_address(params.block_tables, slot, pos);
 		auto const once = prims::policy<prims::Eviction::First>();
 		auto* const pool = static_cast<unsigned char*>(params.kv_pool);
-		prims::store(aligned_ptr<prims::Chunk>(pool + kv_vec_byte_offset(page, layer, 0U, token)) + lane, pack_chunk_bf16(k), once);
-		prims::store(aligned_ptr<prims::Chunk>(pool + kv_vec_byte_offset(page, layer, 1U, token)) + lane, pack_chunk_bf16(v), once);
+		prims::store(vector_at<prims::Chunk>(pool + kv_vec_byte_offset(page, layer, 0U, token), lane), pack_chunk_bf16(k), once);
+		prims::store(vector_at<prims::Chunk>(pool + kv_vec_byte_offset(page, layer, 1U, token), lane), pack_chunk_bf16(v), once);
 	}
 
 	template<class Swizzle>
@@ -70,7 +70,7 @@ struct TrunkPool {
 	                                                                                  unsigned slice_idx, unsigned char* swiz_tile,
 	                                                                                  unsigned row_in_tile, unsigned chunk_idx) {
 		auto const* const src = static_cast<unsigned char const*>(kv_pool) + kv_vec_byte_offset(phys_block, layer, is_v, in_block);
-		auto const* const chunk = aligned_ptr<prims::Chunk>(src) + static_cast<Count>(Swizzle::chunks_per_row) * slice_idx + chunk_idx;
+		auto const* const chunk = vector_at<prims::Chunk>(src, static_cast<Count>(Swizzle::chunks_per_row) * slice_idx + chunk_idx);
 		prims::store_shared(prims::shared_address(swiz_tile + Swizzle::offset(static_cast<int>(row_in_tile), static_cast<int>(chunk_idx))),
 		                    prims::load(chunk, prims::policy<prims::Eviction::First>()));
 	}

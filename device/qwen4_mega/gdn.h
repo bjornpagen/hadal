@@ -33,11 +33,10 @@ __attribute__((device, always_inline)) inline void transfer_gdn_state_smem(GdnRe
 	constexpr model::Count elems_per_head = model::gdn_head_dim * model::gdn_head_dim;
 	model::Count const elem_base = ((static_cast<model::Count>(slot) * model::gdn_layers + gdn_layer) * model::gdn_v_heads_per_card + vh) * elems_per_head;
 
-	auto* const base = aligned_ptr<prims::Chunk>(gdn_states) + elem_base / 4;
 #pragma unroll 4
 	for (unsigned c = 0U; c < 16U; ++c) {
 		unsigned const col_v = warp * 16U + c;
-		prims::Chunk* const g_ptr = base + static_cast<model::Count>(col_v) * (model::gdn_head_dim / 4) + lane;
+		auto* const g_ptr = qwen4::vector_at<prims::Chunk>(gdn_states + elem_base + static_cast<model::Count>(col_v) * model::gdn_head_dim, lane);
 		prims::SharedAddress const s_addr = prims::shared_address(&sh.state[col_v][static_cast<model::Count>(lane) * 4U]);
 		if constexpr (Dir == StateTransfer::Load) { prims::store_shared(s_addr, prims::load(g_ptr, once)); }
 		else { prims::store(g_ptr, prims::load_shared(s_addr), once); }

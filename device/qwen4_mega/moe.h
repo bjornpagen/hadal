@@ -32,8 +32,8 @@ __attribute__((device, always_inline)) inline void run_router_topk(MegaExec& exe
 	auto* const topk_out = ws_ptr<RouterChoice>(params.workspace, mega_workspace.moe_router_topk);
 
 	if (unsigned const row = exec.cta; row < params.active_rows) {
-		aligned_ptr<prims::Chunk>(sh.x_bf16)[exec.tid] =
-		    prims::load(aligned_ptr<prims::Chunk>(sub_in + static_cast<model::Count>(row) * model::hidden) + exec.tid, reused);
+		prims::store_shared(prims::shared_address(sh.x_bf16 + model::Count{8} * exec.tid),
+		                    prims::load(qwen4::vector_at<prims::Chunk>(sub_in + static_cast<model::Count>(row) * model::hidden, exec.tid), reused));
 		exec.sync_cta();
 		for (unsigned pass = 0U; pass < 2U; ++pass) {
 			unsigned const rt16 = exec.warp * 2U + pass;
@@ -139,7 +139,7 @@ expert_unique_tile_gemm(MegaExec& exec, unsigned expert_id, unsigned rtile, MoeR
 					    row = static_cast<model::Count>(pr.row) * model::top_k_experts + pr.top_k_slot;
 				    }
 				    auto const index = gemm_chunk_index<OutRows>(row, rtile, cw, half_c);
-				    prims::store(aligned_ptr<prims::Chunk>(out_buf) + index, out, reused);
+				    prims::store(qwen4::vector_at<prims::Chunk>(out_buf, index), out, reused);
 			    };
 			    scatter_gemm_tile_chunks(sh.scratch, cw, acc0, exec.lane, nt_group * 8U, pair_count, store);
 			    if (nt_active == 2U) {
@@ -215,8 +215,8 @@ __attribute__((device, always_inline)) inline void run_moe_layer(MegaExec& exec,
 	if (exec.cta < params.active_rows) {
 		struct SharedGateSmem { float warp_scratch[8]; };
 		auto& sh = arena_as<SharedGateSmem>(*exec.smem);
-		prims::Chunk const sgc = prims::load_constant(aligned_ptr<prims::Chunk>(w.shared_gate_vec) + exec.tid, once);
-		prims::Chunk const xc = prims::load(aligned_ptr<prims::Chunk>(sub_in + static_cast<model::Count>(exec.cta) * model::hidden) + exec.tid, reused);
+		prims::Chunk const sgc = prims::load_constant(qwen4::vector_at<prims::Chunk>(w.shared_gate_vec, exec.tid), once);
+		prims::Chunk const xc = prims::load(qwen4::vector_at<prims::Chunk>(sub_in + static_cast<model::Count>(exec.cta) * model::hidden, exec.tid), reused);
 		float const g_s = prims::sfu::fast_sigmoid(exec.block_sum_f32(qwen4::fma_chunk_dot(xc, sgc, 0.0F), sh.warp_scratch));
 		if (exec.tid == 0U) { shared_gate_scalars[exec.cta] = g_s; }
 	}
@@ -253,8 +253,8 @@ __attribute__((device, always_inline)) inline void run_moe_layer(MegaExec& exec,
 			    [&] __attribute__((always_inline)) (unsigned k) -> prims::Chunk {
 				    return prims::load(aligned_ptr<prims::Chunk>(slot_out + (static_cast<model::Count>(row) * model::top_k_experts + k) * model::hidden + col_base), reused);
 			    });
-			prims::nvlink::store_both(aligned_ptr<prims::Chunk>(local_part + row_tile_off) + exec.lane,
-			                          aligned_ptr<prims::Chunk>(peer_base + row_tile_off) + exec.lane, combined, reused);
+			prims::nvlink::store_both(qwen4::vector_at<prims::Chunk>(local_part + row_tile_off, exec.lane),
+			                          qwen4::vector_at<prims::Chunk>(peer_base + row_tile_off, exec.lane), combined, reused);
 		}
 		prims::sync_warp();
 		if (exec.lane == 0U) { Tiles::publish(exec, params); }

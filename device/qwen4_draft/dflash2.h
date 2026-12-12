@@ -458,8 +458,8 @@ __attribute__((device, always_inline)) inline void hadal_dflash2_draft_block8_im
 	}
 	if (cta < static_cast<unsigned>(model::df2_block_size)) {
 		unsigned const tok_id = cta == 0U ? params.anchor_token : df2_mask_token;
-		prims::store(aligned_ptr<prims::Chunk>(block_hidden + static_cast<Count>(cta) * model::hidden) + tid,
-		             prims::load_constant(aligned_ptr<prims::Chunk>(w->embed_tokens + static_cast<Count>(tok_id) * model::hidden) + tid,
+		prims::store(qwen4::vector_at<prims::Chunk>(block_hidden + static_cast<Count>(cta) * model::hidden, tid),
+		             prims::load_constant(qwen4::vector_at<prims::Chunk>(w->embed_tokens + static_cast<Count>(tok_id) * model::hidden, tid),
 		                                  prims::policy<prims::Eviction::First>()),
 		             prims::policy<prims::Eviction::Last>());
 	}
@@ -533,9 +533,9 @@ __attribute__((device, always_inline)) inline void hadal_dflash2_draft_block8_im
 	constexpr unsigned rows_per_cta = static_cast<unsigned>(model::vocab_per_card / df2_grid_blocks);
 	static_assert(model::hidden * sizeof(prims::Bf16) == df2_draft_budget.threads * sizeof(prims::Chunk));
 	for (unsigned slot = 0U; slot < draft_k; ++slot) {
-		auto const* const row = aligned_ptr<prims::Chunk>(block_norm + static_cast<Count>(slot + 1U) * model::hidden);
+		auto const* const row = block_norm + static_cast<Count>(slot + 1U) * model::hidden;
 		prims::store_shared(prims::shared_address(smem.act_vec).plus(tid * sizeof(prims::Chunk)),
-		                    prims::load(row + tid, prims::policy<prims::Eviction::Last>()));
+		                    prims::load(qwen4::vector_at<prims::Chunk>(row, tid), prims::policy<prims::Eviction::Last>()));
 		prims::sync_block();
 		// Constrained launches contain exactly one draft row.
 		qwen4::screen_and_rescore_cta<static_cast<unsigned>(df2_sel_topk)>(
@@ -628,10 +628,9 @@ __attribute__((device, always_inline)) inline void hadal_dflash2_draft_block8_im
 				Count const off = static_cast<Count>(slot) * df2_sel_topk;
 				static_assert(bytes % sizeof(prims::Chunk) == 0);
 				auto* const peer = ws_ptr<prims::Chunk>(params.peer_workspace, df2_workspace.peer_bilinear + off * sizeof(float));
-				auto const* const local = aligned_ptr<prims::Chunk>(local_bilinear);
 #pragma unroll
 				for (unsigned i = 0; i < bytes / sizeof(prims::Chunk); ++i) {
-					prims::store_peer(peer + i, prims::load(local + i, prims::policy<prims::Eviction::Last>()));
+					prims::store_peer(peer + i, prims::load(qwen4::vector_at<prims::Chunk>(local_bilinear, i), prims::policy<prims::Eviction::Last>()));
 				}
 				unsigned const phase = first + 1U + slot;
 				[[maybe_unused]] auto const drained = prims::nvlink::publish_ready(remote_flag, phase);

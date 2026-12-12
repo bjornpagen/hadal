@@ -75,12 +75,12 @@ template<SyncPolicy Sync, class WeightFn, class RoutedRowFn>
 moe_combine_token_chunk(prims::Bf16 const* sub_in_row, prims::Chunk sg_w, prims::Bf16 const* shared_out_row, float* warp_scratch,
                         unsigned tid, Sync& sync, WeightFn&& route_weight, RoutedRowFn&& routed_row_ptr) -> prims::Chunk {
 	auto const [once, reused] = policies();
-	float const sg_part = fma_chunk_dot(prims::load(aligned_ptr<prims::Chunk>(sub_in_row) + tid, reused), sg_w, 0.0F);
+	float const sg_part = fma_chunk_dot(prims::load(vector_at<prims::Chunk>(sub_in_row, tid), reused), sg_w, 0.0F);
 	float const sg_val = prims::sfu::fast_sigmoid(prims::block_sum_f32<8U>(sg_part, warp_scratch, sync));
 	return moe_combine_chunk(
-	    prims::load(aligned_ptr<prims::Chunk>(shared_out_row) + tid, once), sg_val, route_weight,
+	    prims::load(vector_at<prims::Chunk>(shared_out_row, tid), once), sg_val, route_weight,
 	    [&] __attribute__((always_inline)) (unsigned k) -> prims::Chunk {
-		    return prims::load(aligned_ptr<prims::Chunk>(routed_row_ptr(k)) + tid, once);
+		    return prims::load(vector_at<prims::Chunk>(routed_row_ptr(k), tid), once);
 	    });
 }
 

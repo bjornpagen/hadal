@@ -29,14 +29,12 @@ __attribute__((device, always_inline)) inline void rmsnorm_block256(prims::Bf16 
 	constexpr unsigned chunks_per_thread = Dim / (256U * 8U);
 	unsigned const tid = prims::thread_in_block();
 	auto const [once, reused] = policies();
-	auto const* const in_c = aligned_ptr<prims::Chunk>(input);
-	auto const* const w_c = aligned_ptr<prims::Chunk>(weight);
 	float vals[chunks_per_thread][8];
 	float sum_sq = 0.0F;
 #pragma unroll
 	for (unsigned c = 0U; c < chunks_per_thread; ++c) {
 		Count const off = static_cast<Count>(c) * 256U + tid;
-		sum_sq += unpack_chunk_f32(prims::load(in_c + off, reused), vals[c]);
+		sum_sq += unpack_chunk_f32(prims::load(vector_at<prims::Chunk>(input, off), reused), vals[c]);
 	}
 	float const inv_rms = prims::sfu::rsqrt_approx(
 	    __builtin_fmaf(prims::block_sum_f32<8U>(sum_sq, warp_scratch, sync), 1.0F / static_cast<float>(Dim), model::rms_eps));
@@ -44,14 +42,14 @@ __attribute__((device, always_inline)) inline void rmsnorm_block256(prims::Bf16 
 	for (unsigned c = 0U; c < chunks_per_thread; ++c) {
 		Count const off = static_cast<Count>(c) * 256U + tid;
 		float wv[8];
-		unpack_chunk_only(prims::load_constant(w_c + off, once), wv);
+		unpack_chunk_only(prims::load_constant(vector_at<prims::Chunk>(weight, off), once), wv);
 #pragma unroll
 		for (int i = 0; i < 8; ++i) { vals[c][i] = vals[c][i] * inv_rms * norm_weight<Scale>(wv[i]); }
 		prims::Chunk const out_c = pack_chunk_bf16(vals[c]);
 		if constexpr (Dst == NormDst::Global) {
-			prims::store(aligned_ptr<prims::Chunk>(output) + off, out_c, reused);
+			prims::store(vector_at<prims::Chunk>(output, off), out_c, reused);
 		} else {
-			prims::store_shared(prims::shared_address(aligned_ptr<prims::Chunk>(output) + off), out_c);
+			prims::store_shared(prims::shared_address(vector_at<prims::Chunk>(output, off)), out_c);
 		}
 	}
 	if constexpr (Dst == NormDst::Shared) { sync.sync(); }
@@ -73,7 +71,7 @@ __attribute__((device, always_inline)) inline void head_rmsnorm_rope_warp(float 
 		static_assert(RopePairs % elems == 0U);
 		constexpr unsigned dist = RopePairs / elems;
 		float wv[elems];
-		if constexpr (elems == 8U) { unpack_chunk_only(prims::load_constant(aligned_ptr<prims::Chunk>(norm_w) + lane, once), wv); }
+		if constexpr (elems == 8U) { unpack_chunk_only(prims::load_constant(vector_at<prims::Chunk>(norm_w, lane), once), wv); }
 		else { load_bf16_quad(norm_w, lane, once, wv); }
 #pragma unroll
 		for (unsigned j = 0U; j < elems; ++j) { vals[j] *= inv_rms * norm_weight<Scale>(wv[j]); }
@@ -110,10 +108,10 @@ __attribute__((device, always_inline)) inline void head_rmsnorm_rope_in_place(pr
 	if constexpr (Layout == RopeLayout::ChunkedShuffle) {
 		auto const reused = prims::policy<prims::Eviction::Last>();
 		if constexpr (elems == 8U) {
-			auto* const chunks = aligned_ptr<prims::Chunk>(vec);
-			unpack_chunk_only(prims::load(chunks + lane, reused), vals);
+			auto* const chunk = vector_at<prims::Chunk>(vec, lane);
+			unpack_chunk_only(prims::load(chunk, reused), vals);
 			head_rmsnorm_rope_warp<HeadDim, RopePairs, Scale, Layout>(vals, norm_w, pos, lane);
-			prims::store(chunks + lane, pack_chunk_bf16(vals), reused);
+			prims::store(chunk, pack_chunk_bf16(vals), reused);
 		} else {
 			load_bf16_quad(vec, lane, reused, vals);
 			head_rmsnorm_rope_warp<HeadDim, RopePairs, Scale, Layout>(vals, norm_w, pos, lane);
@@ -132,16 +130,13 @@ __attribute__((device, always_inline)) inline void head_rmsnorm_rope_in_place(pr
 __attribute__((device, always_inline)) inline void swiglu_range(prims::Bf16 const* gate, prims::Bf16 const* up, prims::Bf16* out,
                                                                 Count total_chunks, Count start_chunk, Count stride) {
 	auto const reused = prims::policy<prims::Eviction::Last>();
-	auto const* const gc = aligned_ptr<prims::Chunk>(gate);
-	auto const* const uc = aligned_ptr<prims::Chunk>(up);
-	auto* const oc = aligned_ptr<prims::Chunk>(out);
 	for (Count idx = start_chunk; idx < total_chunks; idx += stride) {
 		float gv[8], uv[8];
-		unpack_chunk_only(prims::load(gc + idx, reused), gv);
-		unpack_chunk_only(prims::load(uc + idx, reused), uv);
+		unpack_chunk_only(prims::load(vector_at<prims::Chunk>(gate, idx), reused), gv);
+		unpack_chunk_only(prims::load(vector_at<prims::Chunk>(up, idx), reused), uv);
 #pragma unroll
 		for (int i = 0; i < 8; ++i) { gv[i] = prims::sfu::fast_silu(gv[i]) * uv[i]; }
-		prims::store(oc + idx, pack_chunk_bf16(gv), reused);
+		prims::store(vector_at<prims::Chunk>(out, idx), pack_chunk_bf16(gv), reused);
 	}
 }
 

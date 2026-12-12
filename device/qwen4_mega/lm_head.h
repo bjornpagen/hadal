@@ -92,7 +92,7 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 		for (unsigned b = 0U; b < nb; ++b) {
 			unsigned const row = base + b;
 			float hv[8];
-			qwen4::unpack_chunk_only(prims::load(aligned_ptr<prims::Chunk>(h_final + static_cast<model::Count>(row) * model::hidden) + exec.tid, reused), hv);
+			qwen4::unpack_chunk_only(prims::load(qwen4::vector_at<prims::Chunk>(h_final + static_cast<model::Count>(row) * model::hidden, exec.tid), reused), hv);
 #pragma unroll
 			for (unsigned i = 0U; i < 8U; ++i) { sh.h[b][exec.tid * 8U + i] = hv[i]; }
 			for (unsigned i = exec.lane; i < top_k; i += 32U) { sh.warp_top64[b][warp_base + i] = qwen4::padding; }

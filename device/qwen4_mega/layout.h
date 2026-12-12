@@ -609,7 +609,7 @@ warp_specialized_dense_gemm(MegaExec& exec, prims::Bf16 const* input, prims::Chu
 		    if constexpr (Output == GemmOutput::HcZ) {
 			    for (auto& word : out.word) { word = qwen4::hc_z_silu({.bits = word}).bits; }
 		    }
-		    prims::store(aligned_ptr<prims::Chunk>(output) + index, out, reused);
+		    prims::store(qwen4::vector_at<prims::Chunk>(output, index), out, reused);
 	    });
 }
 

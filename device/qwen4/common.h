@@ -32,17 +32,23 @@ enum class HcInjectMode : unsigned char { Disabled = 0, Enabled = 1 };
 
 #if defined(__CUDA_ARCH__)
 
-/** Casts a 128-byte-aligned workspace or tile pointer to `Dst*` without triggering `-Wcast-align`. */
 template<class Dst, class Src>
 [[nodiscard]] __attribute__((device, always_inline)) inline auto aligned_ptr(Src* ptr) -> Dst* {
-	/* SAFETY: caller guarantees `ptr` points into a 128-byte-aligned buffer with `alignof(Dst) <= 128`. */
+	/* SAFETY: the tile or workspace layout guarantees alignment at the final PTX address. */
 	return static_cast<Dst*>(__builtin_assume_aligned(ptr, alignof(Dst)));
 }
 
 template<class Dst, class Src>
 [[nodiscard]] __attribute__((device, always_inline)) inline auto aligned_ptr(Src const* ptr) -> Dst const* {
-	/* SAFETY: caller guarantees `ptr` points into a 128-byte-aligned buffer with `alignof(Dst) <= 128`. */
+	/* SAFETY: the tile or workspace layout guarantees alignment at the final PTX address. */
 	return static_cast<Dst const*>(__builtin_assume_aligned(ptr, alignof(Dst)));
+}
+
+// The allocation is an array of scalars. Only the final instruction uses a vector address.
+template<class Vector, class Scalar>
+[[nodiscard]] __attribute__((device, always_inline)) inline auto vector_at(Scalar* base, Count index) {
+	static_assert(sizeof(Vector) % sizeof(Scalar) == 0);
+	return aligned_ptr<Vector>(base + index * (sizeof(Vector) / sizeof(Scalar)));
 }
 
 template<class T>
@@ -52,16 +58,6 @@ template<class T>
 template<class T>
 [[nodiscard]] __attribute__((device, always_inline)) inline auto ws_ptr(unsigned char const* base, Count offset) -> T const* {
 	return aligned_ptr<T>(base + offset);
-}
-template<class T>
-[[nodiscard]] __attribute__((device, always_inline)) inline auto ws_ptr(prims::Line* base, Count offset) -> T* {
-	/* SAFETY: `offset` is a 128-byte-aligned byte offset into the `Line`-aligned workspace. */
-	return aligned_ptr<T>(reinterpret_cast<unsigned char*>(base) + offset);
-}
-template<class T>
-[[nodiscard]] __attribute__((device, always_inline)) inline auto ws_ptr(prims::Line const* base, Count offset) -> T const* {
-	/* SAFETY: `offset` is a 128-byte-aligned byte offset into the `Line`-aligned workspace. */
-	return aligned_ptr<T>(reinterpret_cast<unsigned char const*>(base) + offset);
 }
 
 #endif
@@ -114,13 +110,13 @@ struct Policies {
 template<prims::Eviction Ev>
 [[nodiscard]] __attribute__((device, always_inline)) inline auto load_bf16x2_at(prims::Bf16 const* base, Count pair_idx,
                                                                                  prims::Policy<Ev> pol) -> prims::Bf16x2 {
-	return {.bits = prims::load_word(aligned_ptr<unsigned>(base) + pair_idx, pol)};
+	return {.bits = prims::load_word(vector_at<unsigned>(base, pair_idx), pol)};
 }
 
 template<prims::Eviction Ev>
 __attribute__((device, always_inline)) inline void store_bf16x2_at(prims::Bf16* base, Count pair_idx, prims::Bf16x2 pair,
                                                                    prims::Policy<Ev> pol) {
-	prims::store_word(aligned_ptr<unsigned>(base) + pair_idx, pair.bits, pol);
+	prims::store_word(vector_at<unsigned>(base, pair_idx), pair.bits, pol);
 }
 
 template<prims::Eviction Ev>
@@ -134,7 +130,7 @@ template<prims::Eviction Ev>
 template<prims::Eviction Ev>
 __attribute__((device, always_inline)) inline void load_bf16_quad(prims::Bf16 const* base, Count quad_idx, prims::Policy<Ev> pol,
                                                                   float (&out)[4]) {
-	prims::Word2 const raw = prims::load_v2(aligned_ptr<prims::Word2>(base) + quad_idx, pol);
+	prims::Word2 const raw = prims::load_v2(vector_at<prims::Word2>(base, quad_idx), pol);
 	prims::Bf16x2 const p0 = {.bits = raw.word[0]}, p1 = {.bits = raw.word[1]};
 	out[0] = prims::widen_first(p0); out[1] = prims::widen_second(p0);
 	out[2] = prims::widen_first(p1); out[3] = prims::widen_second(p1);
@@ -145,7 +141,7 @@ template<prims::Eviction Ev>
 __attribute__((device, always_inline)) inline void store_bf16_quad(prims::Bf16* base, Count quad_idx, float const (&in)[4],
                                                                    prims::Policy<Ev> pol) {
 	prims::Word2 const packed = {.word = {prims::pack_bf16x2(in[0], in[1]).bits, prims::pack_bf16x2(in[2], in[3]).bits}};
-	prims::store_v2(aligned_ptr<prims::Word2>(base) + quad_idx, packed, pol);
+	prims::store_v2(vector_at<prims::Word2>(base, quad_idx), packed, pol);
 }
 
 [[nodiscard]] __attribute__((device, always_inline)) inline auto quad_max(float v) -> float {
@@ -176,7 +172,7 @@ struct ConvPair {
                                                                                prims::Policy<prims::Eviction::First> once) -> ConvPair {
 	static_assert(model::gdn_conv_k == model::ple_conv_k && 2 * model::gdn_conv_k * sizeof(prims::Bf16) == sizeof(prims::Chunk));
 	float taps[2 * model::gdn_conv_k];
-	unpack_chunk_only(prims::load_constant(aligned_ptr<prims::Chunk>(weights) + pair, once), taps);
+	unpack_chunk_only(prims::load_constant(vector_at<prims::Chunk>(weights, pair), once), taps);
 	return __builtin_bit_cast(ConvPair, taps);
 }
 

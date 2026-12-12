@@ -110,14 +110,14 @@ __attribute__((device, always_inline)) inline void run_hc_accum_lane(PrefillHcLa
 		model::Count const hn_off = static_cast<model::Count>(tok) * model::hc_hidden + static_cast<model::Count>(params.lane_c) * model::hidden;
 		model::Count const row_off = static_cast<model::Count>(tok) * model::hidden;
 		float hnv[8], upv[8];
-		qwen4::unpack_chunk_only(prims::load(qwen4::aligned_ptr<prims::Chunk>(params.hc_norm + hn_off) + tid, reused), hnv);
-		qwen4::unpack_chunk_only(prims::load(qwen4::aligned_ptr<prims::Chunk>(params.lane + row_off) + tid, once), upv);
-		auto* const acc_c = qwen4::aligned_ptr<prims::Chunk>(params.sub_in_f32 + row_off) + static_cast<model::Count>(tid) * 2U;
+		qwen4::unpack_chunk_only(prims::load(qwen4::vector_at<prims::Chunk>(params.hc_norm + hn_off, tid), reused), hnv);
+		qwen4::unpack_chunk_only(prims::load(qwen4::vector_at<prims::Chunk>(params.lane + row_off, tid), once), upv);
+		auto* const acc = params.sub_in_f32 + row_off + static_cast<model::Count>(tid) * 8U;
 		if (params.lane_c == 0U) {
 #pragma unroll
 			for (int i = 0; i < 8; ++i) { hnv[i] = 0.25F * prims::sfu::fast_sigmoid(upv[i]) * hnv[i]; }
 		} else {
-			prims::Chunk const a0 = prims::load(acc_c, reused), a1 = prims::load(acc_c + 1U, reused);
+			prims::Chunk const a0 = prims::load(qwen4::vector_at<prims::Chunk>(acc, 0), reused), a1 = prims::load(qwen4::vector_at<prims::Chunk>(acc, 1), reused);
 #pragma unroll
 			for (int i = 0; i < 4; ++i) {
 				hnv[i] = __builtin_bit_cast(float, a0.word[i]) + 0.25F * prims::sfu::fast_sigmoid(upv[i]) * hnv[i];
@@ -125,22 +125,22 @@ __attribute__((device, always_inline)) inline void run_hc_accum_lane(PrefillHcLa
 			}
 		}
 		if (params.lane_c < 3U) {
-			prims::store(acc_c,
+			prims::store(qwen4::vector_at<prims::Chunk>(acc, 0),
 			             {.word = {__builtin_bit_cast(unsigned, hnv[0]), __builtin_bit_cast(unsigned, hnv[1]),
 			                       __builtin_bit_cast(unsigned, hnv[2]), __builtin_bit_cast(unsigned, hnv[3])}},
 			             reused);
-			prims::store(acc_c + 1U,
+			prims::store(qwen4::vector_at<prims::Chunk>(acc, 1),
 			             {.word = {__builtin_bit_cast(unsigned, hnv[4]), __builtin_bit_cast(unsigned, hnv[5]),
 			                       __builtin_bit_cast(unsigned, hnv[6]), __builtin_bit_cast(unsigned, hnv[7])}},
 			             reused);
 		} else {
 			// Each thread owns the same eight elements it read from this last up-projection.
 			prims::Chunk const bf16_out = qwen4::pack_chunk_bf16(hnv);
-			prims::store(qwen4::aligned_ptr<prims::Chunk>(params.lane + row_off) + tid, bf16_out, reused);
+			prims::store(qwen4::vector_at<prims::Chunk>(params.lane + row_off, tid), bf16_out, reused);
 			// Each tapped layer starts its chunk suffix at row zero, including after a partially reused prompt.
 			if (params.df2_tap_out != nullptr && tok >= params.tap_start) {
 				model::Count const tap_row = static_cast<model::Count>(tok - params.tap_start) * model::hidden;
-				prims::store(qwen4::aligned_ptr<prims::Chunk>(params.df2_tap_out + tap_row) + tid, bf16_out, once);
+				prims::store(qwen4::vector_at<prims::Chunk>(params.df2_tap_out + tap_row, tid), bf16_out, once);
 			}
 		}
 	}
@@ -151,8 +151,8 @@ __attribute__((device, always_inline)) inline void run_hc_post_inject(PrefillHcI
 	auto const reused = prims::policy<prims::Eviction::Last>();
 	for (uint32_t tok = prims::block(); tok < params.chunk_tokens; tok += prims::grid_blocks()) {
 		model::Count const row_off = static_cast<model::Count>(tok) * model::hidden;
-		prims::store_peer(qwen4::aligned_ptr<prims::Chunk>(params.peer_sub_out_dst + row_off) + tid,
-		                  prims::load(qwen4::aligned_ptr<prims::Chunk>(params.local_sub_out + row_off) + tid, reused));
+		prims::store_peer(qwen4::vector_at<prims::Chunk>(params.peer_sub_out_dst + row_off, tid),
+		                  prims::load(qwen4::vector_at<prims::Chunk>(params.local_sub_out + row_off, tid), reused));
 	}
 	organ_detail::nvlink_sync_and_hc_inject(params.chunk_tokens, params.tok_offset, params.nvlink_generation,
 	                                        params.local_sub_out, params.local_peer_rx, params.peer_flags, params.local_flags,
@@ -298,7 +298,7 @@ __attribute__((device, always_inline)) inline void run_moe_combine(PrefillMoeCom
 	uint32_t const cta = prims::block(), tid = prims::thread_in_block();
 	auto const reused = prims::policy<prims::Eviction::Last>();
 	prims::Chunk const sg_w =
-	    prims::load_constant(qwen4::aligned_ptr<prims::Chunk>(params.shared_gate_vec) + tid, prims::policy<prims::Eviction::First>());
+	    prims::load_constant(qwen4::vector_at<prims::Chunk>(params.shared_gate_vec, tid), prims::policy<prims::Eviction::First>());
 
 	for (uint32_t tok = cta; tok < params.sub_tokens; tok += prims::grid_blocks()) {
 		model::Count const row_off = static_cast<model::Count>(tok) * model::hidden;
@@ -308,8 +308,8 @@ __attribute__((device, always_inline)) inline void run_moe_combine(PrefillMoeCom
 		    [&] __attribute__((always_inline)) (unsigned k) -> prims::Bf16 const* {
 			    return params.slot_out + (static_cast<model::Count>(tok) * model::top_k_experts + k) * model::hidden;
 		    });
-		prims::nvlink::store_both(qwen4::aligned_ptr<prims::Chunk>(params.local_out + row_off) + tid,
-		                          qwen4::aligned_ptr<prims::Chunk>(params.peer_out_dst + row_off) + tid, out_c, reused);
+		prims::nvlink::store_both(qwen4::vector_at<prims::Chunk>(params.local_out + row_off, tid),
+		                          qwen4::vector_at<prims::Chunk>(params.peer_out_dst + row_off, tid), out_c, reused);
 	}
 	organ_detail::nvlink_sync_and_hc_inject(params.sub_tokens, params.tok_offset, params.nvlink_generation,
 	                                        params.local_out, params.local_peer_rx, params.peer_flags, params.local_flags,
@@ -323,7 +323,7 @@ __attribute__((device, always_inline)) inline void run_lm_head_last(PrefillLmHea
 
 	static_assert(model::hidden == 2048);
 	prims::store_shared(prims::shared_address(sh.x_smem).plus(tid * 16U),
-	                    prims::load(qwen4::aligned_ptr<prims::Chunk>(params.h_final) + tid, prims::policy<prims::Eviction::Last>()));
+	                    prims::load(qwen4::vector_at<prims::Chunk>(params.h_final, tid), prims::policy<prims::Eviction::Last>()));
 	prims::sync_block();
 
 	qwen4::LmHeadPlanes const planes = {.hi4 = params.hi4, .mid4 = params.mid4, .lo8 = params.lo8, .row_meta = params.row_meta,

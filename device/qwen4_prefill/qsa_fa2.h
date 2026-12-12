@@ -147,7 +147,7 @@ __attribute__((device, always_inline)) inline void mma_pv_32(prims::Accumulator 
 
 /** Shared gated FA2 output row epilogue (`o * inv_l * fast_sigmoid(gate)`) for both Dense and Sparse paths. */
 template<int DBlocks, int RegLo>
-__attribute__((device, always_inline)) inline void write_gated_fa2_row(unsigned* out_words, prims::Bf16 const* q_gate, uint64_t h_idx,
+__attribute__((device, always_inline)) inline void write_gated_fa2_row(prims::Bf16* out, prims::Bf16 const* q_gate, uint64_t h_idx,
                                                                        int d_warp_base, uint32_t lane_t, float inv_l,
                                                                        prims::Accumulator const (&o_acc)[DBlocks],
                                                                        prims::Policy<prims::Eviction::Last> reused) {
@@ -157,8 +157,8 @@ __attribute__((device, always_inline)) inline void write_gated_fa2_row(unsigned*
 		uint32_t const d0 = static_cast<uint32_t>(d_warp_base + db * 8) + lane_t * 2U;
 		float const g0 = prims::sfu::fast_sigmoid(prims::widen(q_gate[gate_base + d0]));
 		float const g1 = prims::sfu::fast_sigmoid(prims::widen(q_gate[gate_base + d0 + 1U]));
-		prims::store_word(out_words + (out_base + d0) / 2U,
-		                  prims::pack_bf16x2(o_acc[db].reg[RegLo] * inv_l * g0, o_acc[db].reg[RegLo + 1] * inv_l * g1).bits, reused);
+		qwen4::store_bf16x2_at(out, (out_base + d0) / 2U,
+		                        prims::pack_bf16x2(o_acc[db].reg[RegLo] * inv_l * g0, o_acc[db].reg[RegLo + 1] * inv_l * g1), reused);
 	}
 }
 
@@ -198,7 +198,7 @@ __attribute__((device, always_inline)) inline void load_kv_tile_32(QsaFa2Params 
 		qwen4::KvAddress const addr = TrunkPool::resolve_address(params.block_tables, params.slot, pos_for_row(r));
 		prims::copy_async<prims::Prefetch::None>(
 		    dst_addr.plus(static_cast<unsigned>(KvSwizzle::offset(static_cast<int>(r), static_cast<int>(c)))),
-		    qwen4::aligned_ptr<prims::Chunk>(pool_bytes + TrunkPool::kv_vec_byte_offset(addr.phys_block, params.qsa_layer, is_v, addr.in_block)) + c,
+		    qwen4::vector_at<prims::Chunk>(pool_bytes + TrunkPool::kv_vec_byte_offset(addr.phys_block, params.qsa_layer, is_v, addr.in_block), c),
 		    once);
 	}
 	if (mbarrier_or_null != nullptr) { mbar(*mbarrier_or_null).arrive_on_copies(); }
@@ -369,14 +369,13 @@ __attribute__((device, always_inline)) inline void run_dense_fa2(QsaFa2Params co
 		if (prims::thread_in_block() == 0U) {
 			mbar(smem.k_barriers[0]).invalidate(); mbar(smem.k_barriers[1]).invalidate(); mbar(smem.v_barrier).invalidate();
 		}
-		auto* const out_words = qwen4::aligned_ptr<unsigned>(params.out);
 		uint32_t const r0 = static_cast<uint32_t>(q_row_base) + lane_g;
 		if (r0 < tile_valid) {
-			write_gated_fa2_row<16, 0>(out_words, params.q_gate, static_cast<uint64_t>(tok_base + r0) * u_qh + qh,
+			write_gated_fa2_row<16, 0>(params.out, params.q_gate, static_cast<uint64_t>(tok_base + r0) * u_qh + qh,
 			                           d_warp_base, lane_t, prims::sfu::rcp_approx(l_row[0] + 1.0e-30F), o_acc, reused);
 		}
 		if (r0 + 8U < tile_valid) {
-			write_gated_fa2_row<16, 2>(out_words, params.q_gate, static_cast<uint64_t>(tok_base + r0 + 8U) * u_qh + qh,
+			write_gated_fa2_row<16, 2>(params.out, params.q_gate, static_cast<uint64_t>(tok_base + r0 + 8U) * u_qh + qh,
 			                           d_warp_base, lane_t, prims::sfu::rcp_approx(l_row[1] + 1.0e-30F), o_acc, reused);
 		}
 		all_sync.sync();
@@ -389,7 +388,6 @@ __attribute__((device, always_inline)) inline void run_sparse_fa2(QsaFa2Params c
 	               lane_id = prims::lane(), lane_g = lane_id / 4U, lane_t = lane_id % 4U;
 	AllWarpsSync all_sync{};
 	auto const [once, reused] = qwen4::policies();
-	auto* const out_words = qwen4::aligned_ptr<unsigned>(params.out);
 	uint32_t* const cta_scores = params.idx_scores_ws + static_cast<model::Count>(cta) * qsa_max_compressed_blocks;
 	prims::SharedAddress const q_addr = prims::shared_address(smem.sparse.q_rows_buf.bytes), k_addr = prims::shared_address(smem.sparse.k_tile.bytes),
 	                           v_addr = prims::shared_address(smem.sparse.attn.v_tile.bytes);
@@ -469,7 +467,7 @@ __attribute__((device, always_inline)) inline void run_sparse_fa2(QsaFa2Params c
 			mma_pv_32<16, 2>(o_acc, smem.sparse.p_row, 0, v_addr, d_warp_base, lane_id);
 			all_sync.sync();
 		}
-		write_gated_fa2_row<4, 0>(out_words, params.q_gate, static_cast<uint64_t>(tok) * u_qh + lane_g,
+		write_gated_fa2_row<4, 0>(params.out, params.q_gate, static_cast<uint64_t>(tok) * u_qh + lane_g,
 		                          d_warp_base, lane_t, prims::sfu::rcp_approx(smem.sparse.row_l[lane_g] + 1.0e-30F), o_acc, reused);
 		all_sync.sync();
 	}

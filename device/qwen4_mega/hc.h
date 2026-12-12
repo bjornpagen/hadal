@@ -87,10 +87,10 @@ __attribute__((device, always_inline)) inline void mix_from_normalized(MegaExec&
 				scatter_gemm_tile_chunks(sh.scratch, cw, mixed, exec.lane, tok_base, active_rows,
 				    [&] __attribute__((always_inline)) (unsigned tok, unsigned half_c, prims::Chunk out) {
 					    model::Count const off = static_cast<model::Count>(tok) * model::hidden + col_base + model::Count{16} * cw;
-					    prims::store(aligned_ptr<prims::Chunk>(sub_in_out + off) + half_c, out, reused);
+					    prims::store(qwen4::vector_at<prims::Chunk>(sub_in_out + off, half_c), out, reused);
 					    if constexpr (TapMode == DFlash2Tap::Capture) {
 						    model::Count const tap = static_cast<model::Count>(tap_slot) * model::max_verify_rows * model::hidden;
-						    prims::store(aligned_ptr<prims::Chunk>(df2_taps + tap + off) + half_c, out, reused);
+						    prims::store(qwen4::vector_at<prims::Chunk>(df2_taps + tap + off, half_c), out, reused);
 					    }
 				    });
 			}
@@ -101,13 +101,14 @@ __attribute__((device, always_inline)) inline void mix_from_normalized(MegaExec&
 			struct InjShared { float warp_scratch[8]; };
 			auto& sh = arena_as<InjShared>(*exec.smem);
 			unsigned const lane_c = exec.cta - up_col_tiles;
-			auto const* const w_row = aligned_ptr<prims::Chunk>(weights.w_inj + static_cast<model::Count>(lane_c) * model::hc_hidden);
+			auto const* const w_row = weights.w_inj + static_cast<model::Count>(lane_c) * model::hc_hidden;
 			constexpr unsigned chunks_per_hc = static_cast<unsigned>(model::hc_hidden / 8);
 			for (unsigned row = 0U; row < active_rows; ++row) {
-				auto const* const hn_row = aligned_ptr<prims::Chunk>(hn + static_cast<model::Count>(row) * model::hc_hidden);
+				auto const* const hn_row = hn + static_cast<model::Count>(row) * model::hc_hidden;
 				float partial = 0.0F;
 				for (unsigned c = exec.tid; c < chunks_per_hc; c += static_cast<unsigned>(mega_threads)) {
-					partial = qwen4::fma_chunk_dot(prims::load_constant(w_row + c, once), prims::load(hn_row + c, reused), partial);
+					auto const w = prims::load_constant(qwen4::vector_at<prims::Chunk>(w_row, c), once);
+					partial = qwen4::fma_chunk_dot(w, prims::load(qwen4::vector_at<prims::Chunk>(hn_row, c), reused), partial);
 				}
 				float const dot = exec.block_sum_f32(partial, sh.warp_scratch);
 				if (exec.tid == 0U) {

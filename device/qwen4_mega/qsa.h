@@ -183,7 +183,8 @@ __attribute__((device, always_inline)) inline void run_qsa_layer(MegaExec& exec,
 				unsigned const slice = idx / (16U * 8U), r_loc = (idx % (16U * 8U)) / 8U, c_chunk = idx % 8U;
 				prims::Chunk val = {.word = {0U, 0U, 0U, 0U}};
 				if (r_loc < static_cast<unsigned>(model::qsa_q_heads_per_card)) {
-					val = prims::load(aligned_ptr<prims::Chunk>(q_gate_buf + q_row_base + static_cast<model::Count>(r_loc) * (2 * model::qsa_head_dim)) + model::Count{8} * slice + c_chunk, reused);
+					auto const* const gate = q_gate_buf + q_row_base + static_cast<model::Count>(r_loc) * (2 * model::qsa_head_dim);
+					val = prims::load(qwen4::vector_at<prims::Chunk>(gate, model::Count{8} * slice + c_chunk), reused);
 				}
 				prims::store_shared(prims::shared_address(sh.q_tile[slice] + QsaTile16x64::offset(static_cast<int>(r_loc), static_cast<int>(c_chunk))), val);
 			}

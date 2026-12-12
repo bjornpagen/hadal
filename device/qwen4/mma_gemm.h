@@ -85,11 +85,11 @@ __attribute__((device, always_inline)) inline void
 bf16_mma_m16_splitk_partial(prims::Chunk const* w_mat, prims::Bf16 const* input_bf16, unsigned tok_base, unsigned max_tokens,
                             unsigned kw, unsigned ln, float (&warp_acc)[16][8]) {
 	unsigned const g = ln >> 2U, t = ln & 3U;
-	auto const* const x_words = aligned_ptr<unsigned>(input_bf16 + static_cast<Count>((tok_base + g) < max_tokens ? (tok_base + g) : 0U) * KDim);
+	auto const* const x = input_bf16 + static_cast<Count>((tok_base + g) < max_tokens ? (tok_base + g) : 0U) * KDim;
 	auto const reused = prims::policy<prims::Eviction::Last>();
 	auto const acc = bf16_m16_partial<SplitWarps, KDim>(w_mat, 0U, kw, ln, [=] __attribute__((always_inline)) (unsigned kc) -> prims::BFragment {
 		Count const pb = static_cast<Count>(kc) * 8;
-		return {.reg = {prims::load_word(x_words + pb + t, reused), prims::load_word(x_words + pb + t + 4, reused)}};
+		return {.reg = {load_bf16x2_at(x, pb + t, reused).bits, load_bf16x2_at(x, pb + t + 4, reused).bits}};
 	});
 	Count const col2 = Count{2} * t;
 	warp_acc[g][col2] = acc.reg[0];      warp_acc[g][col2 + 1] = acc.reg[1];

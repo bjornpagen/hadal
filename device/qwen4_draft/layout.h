@@ -71,7 +71,7 @@ static_assert(sizeof(SlidingWindowRing) == model::df2_ring_bytes_per_slot() && m
 
 struct Dflash2InjectParams {
 	Dflash2Weights const* weights;
-	prims::Line* workspace;
+	unsigned char* workspace;
 	SlidingWindowRing* ring;
 	TargetMixTap target_taps;
 	unsigned inject_count, inject_start_pos;
@@ -79,7 +79,7 @@ struct Dflash2InjectParams {
 
 struct Dflash2DraftParams {
 	Dflash2Weights const* weights;
-	prims::Line *workspace, *peer_workspace;
+	unsigned char *workspace, *peer_workspace;
 	SlidingWindowRing const* ring;
 	unsigned const* grammar_mask;
 	int* draft_tokens_out;

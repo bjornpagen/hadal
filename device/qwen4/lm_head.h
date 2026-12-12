@@ -317,7 +317,7 @@ nvlink_exchange_and_merge_topk_coop(sampling::Candidate* local_top, sampling::Ca
 	static_assert(TopK * sizeof(sampling::Candidate) % sizeof(prims::Chunk) == 0U);
 	// Only proposed positions have candidates to send.
 	if (tid < num_slots * slot_chunks) {
-		prims::store_peer(remote_peer + tid, prims::load(aligned_ptr<prims::Chunk>(local_top + Count{2} * tid), prims::policy<prims::Eviction::Last>()));
+		prims::store_peer(remote_peer + tid, prims::load(vector_at<prims::Chunk>(local_top, tid), prims::policy<prims::Eviction::Last>()));
 	}
 	prims::sync_block();
 	if (tid == 0U) {
@@ -337,7 +337,7 @@ merge_top64_on_sampler(model::Card card, unsigned lane, sampling::Candidate cons
                        unsigned* flag, unsigned generation, sampling::Candidate* merged) {
 	static_assert(nvlink_top64_bytes == 32U * sizeof(prims::Chunk));
 	if (card == model::Card::One) {
-		prims::store_peer(aligned_ptr<prims::Chunk>(inbox + Count{2} * lane), prims::load_shared(prims::shared_address(local_smem + Count{2} * lane)));
+		prims::store_peer(vector_at<prims::Chunk>(inbox, lane), prims::load_shared(prims::shared_address(local_smem + Count{2} * lane)));
 		prims::sync_warp();
 		if (lane == 0U) { [[maybe_unused]] auto const sent = prims::nvlink::publish_ready(flag, generation); }
 	} else if (lane == 0U) {
