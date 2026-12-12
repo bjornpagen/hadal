@@ -322,9 +322,8 @@ __attribute__((device, always_inline)) inline void run_lm_head_last(PrefillLmHea
 	qwen4::screen_and_rescore_cta<top_k>(
 	    planes, sh.x_smem, row_begin, row_end, params.row_approx, params.row_upper, sh.cta_top64,
 	    params.cta_top64 + static_cast<model::Count>(cta) * lm_head_top_k, sh.warp_l1, sh.warp_l2, tid, prims::warp_in_block(),
-	    ln, sync,
-	    [&] __attribute__((always_inline)) (unsigned lr, unsigned gr) -> bool { return qwen4::warp_token_allowed(params.grammar_mask, lr, gr, ln); },
-	    [&] __attribute__((always_inline)) (unsigned, unsigned gr) -> float {
+	    ln, sync, params.grammar_mask,
+	    [&] __attribute__((always_inline)) (unsigned gr) -> float {
 		    return (params.presence_bitset != nullptr && params.presence_penalty != 0.0F &&
 		            ((params.presence_bitset[gr >> 5U] >> (gr & 31U)) & 1U) != 0U)
 		               ? params.presence_penalty
@@ -338,9 +337,8 @@ __attribute__((device, always_inline)) inline void run_lm_head_last(PrefillLmHea
 		qwen4::reduce_cta_topk<top_k>(sh.cta_top64, sh.tmp_top64, params.cta_top64, n_ctas);
 	}
 	prims::sync_warp();
-	qwen4::merge_top64_on_sampler(params.card, ln, sh.cta_top64, params.sampler_inbox, params.sampler_flag,
-	                              params.nvlink_generation, sh.tmp_top64);
-	if (tid != 0U || params.card != model::Card::Zero) { return; }
+	if (!qwen4::merge_top64_on_sampler(params.card, ln, sh.cta_top64, params.sampler_inbox, params.sampler_flag,
+	                                   params.nvlink_generation, sh.tmp_top64, params.results->score_status)) { return; }
 	if (params.score_output == qwen4::ScoreOutput::Copy) {
 		sampling::Candidate* const dst = params.results->scores + static_cast<model::Count>(params.slot) * lm_head_top_k;
 		for (uint32_t i = 0U; i < top_k; ++i) { dst[i] = sh.tmp_top64[i]; }

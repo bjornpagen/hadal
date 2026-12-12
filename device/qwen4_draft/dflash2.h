@@ -535,9 +535,8 @@ __attribute__((device, always_inline)) inline void hadal_dflash2_draft_block8_im
 		    w->screened_head, smem.act_vec, cta * rows_per_cta, (cta + 1U) * rows_per_cta,
 		    ws.template operator()<float>(df2_workspace.screen_approx), ws.template operator()<float>(df2_workspace.screen_upper),
 		    smem.top_buf, cta_top16 + (static_cast<Count>(slot) * df2_grid_blocks + cta) * df2_sel_topk,
-		    smem.warp_l1, smem.warp_l2, tid, warp, ln, sync,
-		    [&] __attribute__((always_inline)) (unsigned lr, unsigned gr) -> bool { return qwen4::warp_token_allowed(params.grammar_mask, lr, gr, ln); },
-		    [] __attribute__((always_inline)) (unsigned, unsigned) -> float { return 0.0F; });
+		    smem.warp_l1, smem.warp_l2, tid, warp, ln, sync, params.grammar_mask,
+		    [] __attribute__((always_inline)) (unsigned) -> float { return 0.0F; });
 	}
 
 	// Screening and selector projection read the same normalized block. Only their consumer needs a handoff.
@@ -632,15 +631,18 @@ __attribute__((device, always_inline)) inline void hadal_dflash2_draft_block8_im
 					auto const cand = cands[c];
 					// Padding has no embedding or energy, even with a sparse grammar.
 					if (static_cast<unsigned>(cand.id) >= model::sampled_vocabulary) { return qwen4::padding; }
-					return {.logit = cand.logit + local_bilinear[c] + peer_bilinear[off + c], .id = cand.id};
+					return {.logit = qwen4::rankable_logit(cand.logit + local_bilinear[c] + peer_bilinear[off + c]), .id = cand.id};
 				};
 				auto best = energy(0U);
 				for (unsigned c = 1U; c < df2_sel_topk; ++c) {
 					auto const next = energy(c);
 					if (sampling::ranks_before(next, best)) { best = next; }
 				}
-				params.draft_tokens_out[slot] = best.id;
 				smem.chosen_token = static_cast<unsigned>(best.id);
+				if (succ_begin == 0U) {
+					if (best.logit == __builtin_inff()) { params.results->score_status = qwen4::LogitStatus::Nonfinite; }
+					params.results->drafts[slot] = smem.chosen_token;
+				}
 			}
 			prims::sync_block();
 			prev_tok = smem.chosen_token;

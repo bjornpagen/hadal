@@ -152,7 +152,7 @@ exact_row_dot_warp(LmHeadPlanes const& planes, ActElem const* h_smem, unsigned l
 			}
 		}
 	}
-	return prims::warp_sum(dot);
+	return rankable_logit(prims::warp_sum(dot));
 }
 
 [[nodiscard]] __attribute__((device, always_inline)) inline auto
@@ -195,8 +195,11 @@ compute_sound_screen_bounds(float total_qsum, ScreenMeta const& meta, double nor
 	                        4.0 * f32_u * __builtin_fabs(raw) + model::hidden * 0x1p-149;
 	out_approx = static_cast<float>(raw) - penalty;
 	out_upper = prims::sfu::narrow_up(raw + (l2_b < l1_b ? l2_b : l1_b) + fp_slack) - penalty;
-	// An overflowing hi4 dot can hide a finite exact score. Keep such a row eligible even in a partial seed list.
-	if (!__builtin_isfinite(out_approx) || !__builtin_isfinite(out_upper)) { out_approx = out_upper = __builtin_inff(); }
+	// Slack covers twice gamma times the absolute dot bound. Beyond half the FP32 range even a cancelling
+	// dot may overflow before the last reduction. Only the exact score can diagnose a failure.
+	if (!(fp_slack < gamma_n * 0x1p128) || !__builtin_isfinite(out_approx) || !__builtin_isfinite(out_upper)) {
+		out_approx = out_upper = __builtin_inff();
+	}
 }
 
 __attribute__((device, always_inline)) inline void insert_ranked(sampling::Candidate* top, unsigned pos, sampling::Candidate cand) {
@@ -238,18 +241,17 @@ __attribute__((device, always_inline)) inline void reduce_cta_topk(sampling::Can
 }
 
 /** 3-stage screened exact `lm_head` CTA pass for `[row_begin, row_end)` (`8` warps / `256` threads, FP64-sound bounds). */
-template<unsigned TopK, class ActElem, SyncPolicy Sync, class RowAllowedFn, class PenaltyFn>
+template<unsigned TopK, class ActElem, SyncPolicy Sync, class PenaltyFn>
 __attribute__((device, always_inline)) inline void
 screen_and_rescore_cta(LmHeadPlanes const& planes, ActElem const (&h_smem)[model::hidden], unsigned row_begin, unsigned row_end, float* approx_buf,
                        float* upper_buf, sampling::Candidate* smem_topk, sampling::Candidate* cta_topk_out, double* warp_l1, double* warp_l2,
-                       unsigned tid, unsigned warp, unsigned lane, Sync& sync,
-                       RowAllowedFn&& row_allowed, PenaltyFn&& penalty_fn) {
+                       unsigned tid, unsigned warp, unsigned lane, Sync& sync, unsigned const* grammar_mask, PenaltyFn&& penalty_fn) {
 	double norm_l1 = 0.0, norm_l2 = 0.0;
 	compute_act_norms_f64(h_smem, warp_l1, warp_l2, tid, warp, lane, sync, norm_l1, norm_l2);
 
 	for (unsigned local_row = row_begin + warp; local_row < row_end; local_row += 8U) {
 		unsigned const global_row = planes.row_offset + local_row;
-		if (!row_allowed(local_row, global_row)) {
+		if (!warp_token_allowed(grammar_mask, local_row, global_row, lane)) {
 			if (lane == 0U) { approx_buf[local_row] = padding.logit; upper_buf[local_row] = padding.logit; }
 			continue;
 		}
@@ -258,7 +260,7 @@ screen_and_rescore_cta(LmHeadPlanes const& planes, ActElem const (&h_smem)[model
 		if (lane == 0U) {
 			float approx = padding.logit, upper = padding.logit;
 			compute_sound_screen_bounds(qsum[0], load_screen_meta(planes.row_meta[local_row], prims::policy<prims::Eviction::First>()),
-			                            norm_l1, norm_l2, penalty_fn(local_row, global_row), approx, upper);
+			                            norm_l1, norm_l2, penalty_fn(global_row), approx, upper);
 			approx_buf[local_row] = approx;
 			upper_buf[local_row] = upper;
 		}
@@ -277,7 +279,7 @@ screen_and_rescore_cta(LmHeadPlanes const& planes, ActElem const (&h_smem)[model
 		unsigned const lr = static_cast<unsigned>(smem_topk[idx].id);
 		if (lr < static_cast<unsigned>(model::vocab_per_card)) {
 			unsigned const gr = planes.row_offset + lr;
-			float const exact = exact_row_dot_warp(planes, h_smem, lr, lane) - penalty_fn(lr, gr);
+			float const exact = exact_row_dot_warp(planes, h_smem, lr, lane) - penalty_fn(gr);
 			if (lane == 0U) { smem_topk[idx] = {.logit = exact, .id = static_cast<int>(gr)}; upper_buf[lr] = padding.logit; }
 		}
 	}
@@ -291,7 +293,7 @@ screen_and_rescore_cta(LmHeadPlanes const& planes, ActElem const (&h_smem)[model
 	for (unsigned lr = row_begin + warp; lr < row_end; lr += 8U) {
 		if (can_rescore(upper_buf[lr], tau)) {
 			unsigned const gr = planes.row_offset + lr;
-			float const exact = exact_row_dot_warp(planes, h_smem, lr, lane) - penalty_fn(lr, gr);
+			float const exact = exact_row_dot_warp(planes, h_smem, lr, lane) - penalty_fn(gr);
 			if (lane == 0U) { approx_buf[lr] = exact; }
 		}
 	}
@@ -329,9 +331,9 @@ nvlink_exchange_and_merge_topk_coop(sampling::Candidate* local_top, sampling::Ca
 }
 
 // Only rank zero samples. Warp zero sends one chunk per lane directly from shared memory to that rank's inbox.
-__attribute__((device, always_inline)) inline void
+[[nodiscard]] __attribute__((device, always_inline)) inline auto
 merge_top64_on_sampler(model::Card card, unsigned lane, sampling::Candidate const* local_smem, sampling::Candidate* inbox,
-                       unsigned* flag, unsigned generation, sampling::Candidate* merged) {
+                       unsigned* flag, unsigned generation, sampling::Candidate* merged, LogitStatus& status) -> bool {
 	static_assert(nvlink_top64_bytes == 32U * sizeof(prims::Chunk));
 	if (card == model::Card::One) {
 		prims::store_peer(vector_at<prims::Chunk>(inbox, lane), prims::load_shared(prims::shared_address(local_smem + Count{2} * lane)));
@@ -340,7 +342,10 @@ merge_top64_on_sampler(model::Card card, unsigned lane, sampling::Candidate cons
 	} else if (lane == 0U) {
 		[[maybe_unused]] auto const arrived = prims::nvlink::poll_local_sentinel(flag, generation);
 		merge_sorted_topk<lm_head_top_k_bound>(merged, local_smem, inbox);
+		if (merged[0].logit != __builtin_inff()) { return true; }
+		status = LogitStatus::Nonfinite;
 	}
+	return false;
 }
 
 /** Samples one token from `top64` using SMEM `rule` and `surv` (zero `.local` stack spill). */

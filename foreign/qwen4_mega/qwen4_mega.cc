@@ -13,7 +13,7 @@ namespace engine::qwen4_mega {
 
 namespace dm = engine::device::qwen4_mega;
 
-export using device::qwen4::RouterStatus, device::qwen4::ScoreOutput, device::qwen4::StepResults, device::qwen4::padding;
+export using device::qwen4::LogitStatus, device::qwen4::ScoreOutput, device::qwen4::StepResults, device::qwen4::padding;
 export using dm::AscendingBlockWriter, dm::DFlash2Tap, dm::GdnCommitParams, dm::GdnLayerWeights, dm::GdnReplayEntry, dm::HcWeights,
     dm::LmHeadException, dm::LmHeadRowMeta, dm::LmHeadWeights, dm::MegaParams, dm::MegaWeights, dm::MegaWorkspaceLayout,
     dm::MoeLayerWeights, dm::MoeRoutePair, dm::PleWeights, dm::QsaLayerWeights, dm::QsaSplitPartial, dm::RouterChoice,

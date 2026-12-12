@@ -82,7 +82,7 @@ struct Dflash2DraftParams {
 	unsigned char *workspace, *peer_workspace;
 	SlidingWindowRing const* ring;
 	unsigned const* grammar_mask;
-	int* draft_tokens_out;
+	qwen4::StepResults* results;
 	unsigned anchor_token, anchor_pos, draft_k, nvlink_generation;
 };
 static_assert(__is_trivially_copyable(Dflash2InjectParams) && __is_standard_layout(Dflash2InjectParams) && sizeof(Dflash2InjectParams) <= 256U &&

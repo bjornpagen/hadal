@@ -28,20 +28,29 @@ inline constexpr Count l2_line_bytes = model::l2_line_bytes;
 
 inline constexpr sampling::Candidate padding = {.logit = -__builtin_inff(), .id = static_cast<int>(model::vocab)};
 
-enum class RouterStatus : unsigned char { Finite, Nonfinite };
+enum class LogitStatus : unsigned char { Finite, Nonfinite };
 enum class ScoreOutput : unsigned char { Omit, Copy };
-// Both launches return owned host scores before the next can reuse these cells.
+// One host owner waits for both ranks before reading or reusing the mapping.
 struct StepResults {
 	sampling::Candidate scores[model::max_verify_rows * sampling::top_k_bound];
 	sampling::Settled settled[model::slots];
-	RouterStatus routes[model::cards][model::max_verify_rows];
+	LogitStatus routes[model::cards][model::max_verify_rows];
+	unsigned drafts[model::df2_block_size - 1];
+	LogitStatus score_status;
 };
 static_assert(__is_standard_layout(StepResults) && __is_trivially_copyable(StepResults) && alignof(StepResults) == 8 &&
-              sizeof(sampling::Settled) == 8 && sizeof(StepResults) == sizeof(StepResults::scores) + sizeof(StepResults::settled) + sizeof(StepResults::routes));
+              sizeof(sampling::Settled) == 8 && sizeof(StepResults) == model::divide_up(
+                  sizeof(StepResults::scores) + sizeof(StepResults::settled) + sizeof(StepResults::routes) +
+                  sizeof(StepResults::drafts) + sizeof(StepResults::score_status), alignof(StepResults)) * alignof(StepResults));
 
 enum class HcInjectMode : unsigned char { Disabled = 0, Enabled = 1 };
 
 #if defined(__CUDA_ARCH__)
+
+// Any invalid live score must win its existing reduction, even a NaN or negative infinity.
+[[nodiscard]] __attribute__((device, always_inline)) inline auto rankable_logit(float value) -> float {
+	return __builtin_isfinite(value) ? value : __builtin_inff();
+}
 
 template<class Dst, class Src>
 [[nodiscard]] __attribute__((device, always_inline)) inline auto aligned_ptr(Src* ptr) -> Dst* {

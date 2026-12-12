@@ -86,6 +86,9 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 
 	unsigned const total_warps = static_cast<unsigned>(persistent_ctas) * warps, global_warp = exec.cta * warps + exec.warp;
 	bool const use_screened_fast = params.grammar_mask == nullptr;
+	static_assert(model::sampled_vocabulary >= model::vocab_per_card + top_k);
+	unsigned const rows = static_cast<unsigned>(params.card == model::Card::One ? model::sampled_vocabulary - model::vocab_per_card : model::vocab_per_card);
+	bool can_sample = exec.cta == 0U && exec.tid == 0U && params.card == model::Card::Zero;
 
 	// Other CTAs can publish the next tile while CTA 0 is still reducing this one. Keep full row offsets.
 	for (unsigned base = 0U; base < params.active_rows; base += row_tile) {
@@ -108,14 +111,8 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 		exec.sync_cta();
 
 		if (use_screened_fast) {
-			for (unsigned local_r = global_warp; local_r < static_cast<unsigned>(model::vocab_per_card); local_r += total_warps) {
+			for (unsigned local_r = global_warp; local_r < rows; local_r += total_warps) {
 				unsigned const global_tok = card_vocab_base + local_r;
-				if (global_tok >= static_cast<unsigned>(model::sampled_vocabulary)) {
-					if (exec.lane == 0U) {
-						for (unsigned b = 0U; b < nb; ++b) { row_upper[b * model::vocab_per_card + local_r] = -__builtin_inff(); }
-					}
-					continue;
-				}
 				auto const meta = qwen4::load_screen_meta(planes.row_meta[local_r], once);
 				float qsum[row_tile];
 				qwen4::hi4_tile_dot_warp<row_tile>(planes.hi4, sh.h, local_r, nb, exec.lane, qsum);
@@ -140,10 +137,9 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 					reduce_all_ctas_row(row);
 					float min_seed = __builtin_inff();
 					for (unsigned s_idx = exec.warp; s_idx < top_k; s_idx += warps) {
-						if (int const sr = sh.cta_top64[s_idx].id; sr >= 0 && static_cast<unsigned>(sr) < static_cast<unsigned>(model::vocab_per_card)) {
-							float const exact_l = score_exact(b, row, slot, static_cast<unsigned>(sr), card_vocab_base + static_cast<unsigned>(sr));
-							if (exec.lane == 0U) { min_seed = __builtin_fminf(min_seed, exact_l); }
-						}
+						unsigned const sr = static_cast<unsigned>(sh.cta_top64[s_idx].id);
+						float const exact_l = score_exact(b, row, slot, sr, card_vocab_base + sr);
+						if (exec.lane == 0U) { min_seed = __builtin_fminf(min_seed, exact_l); }
 					}
 					if (exec.lane == 0U) { sh.norm_l1_warp[exec.warp] = static_cast<double>(min_seed); }
 					exec.sync_cta();
@@ -163,9 +159,9 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 				float const tau = threshold_buf[b];
 				for (unsigned i = exec.lane; i < top_k; i += 32U) { sh.warp_top64[b][warp_base + i] = qwen4::padding; }
 				prims::sync_warp();
-				for (unsigned local_r = global_warp; local_r < static_cast<unsigned>(model::vocab_per_card); local_r += total_warps) {
+				for (unsigned local_r = global_warp; local_r < rows; local_r += total_warps) {
 					unsigned const global_tok = card_vocab_base + local_r;
-					if (upper_row[local_r] < tau || global_tok >= static_cast<unsigned>(model::sampled_vocabulary)) { continue; }
+					if (upper_row[local_r] < tau) { continue; }
 					float const exact_logit = score_exact(b, row, slot, local_r, global_tok);
 					if (exec.lane == 0U) { qwen4::insert_topk_sorted<top_k>(sh.warp_top64[b] + warp_base, {.logit = exact_logit, .id = static_cast<int>(global_tok)}); }
 				}
@@ -177,7 +173,7 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 				for (unsigned g = global_warp; g < static_cast<unsigned>(lm_head_mask_words_u32); g += total_warps) {
 					for (unsigned m = prims::broadcast(exec.lane == 0U ? prims::load_word(mask_row + g, once) : 0U, 0U); m != 0U; m &= m - 1U) {
 						unsigned const local_r = g * 32U + static_cast<unsigned>(__builtin_ctz(m)), global_tok = card_vocab_base + local_r;
-						if (global_tok >= static_cast<unsigned>(model::sampled_vocabulary)) { continue; }
+						if (local_r >= rows) { continue; }
 						float const exact_logit = score_exact(b, row, slot, local_r, global_tok);
 						if (exec.lane == 0U) { qwen4::insert_topk_sorted<top_k>(sh.warp_top64[b] + warp_base, {.logit = exact_logit, .id = static_cast<int>(global_tok)}); }
 					}
@@ -195,18 +191,16 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 				model::Count const off = static_cast<model::Count>(row) * lm_head_top_k;
 				if (exec.warp == 0U) {
 					auto* const sampler = params.card == model::Card::One ? params.peer_workspace : params.workspace;
-					qwen4::merge_top64_on_sampler(params.card, exec.lane, sh.cta_top64,
-					                              ws_ptr<sampling::Candidate>(sampler, mega_workspace.lm_head_peer_top64) + off,
-					                              ws_ptr<unsigned>(sampler, model::decode_flags.lm_head_peer_flag), generation, merged_top64_buf + off);
+					can_sample = qwen4::merge_top64_on_sampler(params.card, exec.lane, sh.cta_top64,
+					    ws_ptr<sampling::Candidate>(sampler, mega_workspace.lm_head_peer_top64) + off,
+					    ws_ptr<unsigned>(sampler, model::decode_flags.lm_head_peer_flag), generation, merged_top64_buf + off, params.results->score_status) && can_sample;
 				}
 			}
 		}
 	}
 
-	// Only the sampler owns the merged rows and mapped results.
-	if (exec.cta != 0U || exec.tid != 0U || params.card != model::Card::Zero) {
-		return;
-	}
+	// A bad row must still complete every later exchange before the host can refuse this step.
+	if (!can_sample) { return; }
 	auto settle = [&] __attribute__((always_inline)) (unsigned first, unsigned end) -> sampling::Settled {
 		for (unsigned row = first; ; ++row) {
 			unsigned const step = row - first, pos = params.row_positions[row];

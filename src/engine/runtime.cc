@@ -295,8 +295,6 @@ template<kv::Geometry G>
 
 	auto results = contexts[0].allocate_mapped<qwen4_mega::StepResults, 1>(config.host_slab_policy);
 	if (!results) { return std::unexpected(from_device_error(results.error())); }
-	auto draft_rb = contexts[0].allocate_mapped<int, model::max_verify_rows>(config.host_slab_policy);
-	if (!draft_rb) { return std::unexpected(from_device_error(draft_rb.error())); }
 
 	// Startup owns the first window of the empty KV spill slab until both transfers complete.
 	static_assert(kv_layout.host_dma_total_bytes >= weight_upload_chunk_bytes);
@@ -326,7 +324,6 @@ template<kv::Geometry G>
 	    .host_dma_slab = std::move(*host_dma),
 	    .host_control_slab = std::move(*host_ctrl),
 	    .step_results = std::move(*results),
-	    .draft_tokens_readback = std::move(*draft_rb),
 	    .weight_tables = std::move(*weight_tables),
 	    .kv_layout = kv_layout,
 	    .ple_weight_scale = bundle.ple_weight_scale(),

@@ -15,16 +15,16 @@ namespace engine::device::qwen4 {
 
 /** Deterministic warp-cooperative 256-expert softmax + top-8 selection (zero local arrays, zero `.local` spill). */
 template<class LogitElem, class EmitFn>
-__attribute__((device, always_inline)) inline void moe_router_top8_softmax_warp(LogitElem const* logits, unsigned lane, RouterStatus& status, EmitFn&& emit) {
+__attribute__((device, always_inline)) inline void moe_router_top8_softmax_warp(LogitElem const* logits, unsigned lane, LogitStatus& status, EmitFn&& emit) {
 	float vals[8], local_max = -__builtin_inff(), local_sum = 0.0F;
 #pragma unroll
 	for (int e = 0; e < 8; ++e) {
 		vals[e] = act_as_f32(logits[static_cast<unsigned>(e) * 32U + lane]);
-		local_max = __builtin_fmaxf(local_max, __builtin_isfinite(vals[e]) ? vals[e] : __builtin_inff());
+		local_max = __builtin_fmaxf(local_max, rankable_logit(vals[e]));
 	}
 	float const max_l = prims::warp_max(local_max);
 	// A failed row must still finish both ranks' exchanges. The existing max vote covers even a single negative infinity.
-	if (lane == 0U && max_l == __builtin_inff()) { status = RouterStatus::Nonfinite; }
+	if (lane == 0U && max_l == __builtin_inff()) { status = LogitStatus::Nonfinite; }
 #pragma unroll
 	for (int e = 0; e < 8; ++e) { vals[e] = prims::sfu::fast_exp(vals[e] - max_l); local_sum += vals[e]; }
 	float const inv_sum = prims::sfu::rcp_approx(prims::warp_sum(local_sum));

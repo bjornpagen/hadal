@@ -127,7 +127,6 @@ export struct DeviceHardware {
 	driver::MappedSlab host_dma_slab;
 	driver::MappedArray<HostControls, 1> host_control_slab;
 	driver::MappedArray<qwen4_mega::StepResults, 1> step_results;
-	driver::MappedArray<int, model::max_verify_rows> draft_tokens_readback;
 	std::array<CardWeightTables, model::cards> weight_tables;
 	KvPoolLayout kv_layout;
 
@@ -329,12 +328,17 @@ export [[nodiscard]] auto wait_streams(DeviceHardware const& hw, std::array<driv
 	return second;
 }
 
-[[nodiscard]] auto wait_routed(DeviceHardware const& hw, std::chrono::steady_clock::time_point deadline, std::string_view phase)
+[[nodiscard]] auto wait_logits(DeviceHardware const& hw, std::chrono::steady_clock::time_point deadline, std::string_view phase)
     -> core::Result<void, EngineError> {
 	auto const ready = wait_streams(hw, hw.compute_streams, deadline, phase);
 	// The mapping starts finite. A fault ends the worker, so the host never has to clear a live device result.
-	if (ready && std::ranges::contains(hw.step_results.host().front().routes | std::views::join, qwen4_mega::RouterStatus::Nonfinite)) {
+	if (!ready) { return ready; }
+	auto const& [_, _, routes, _, score_status] = hw.step_results.host().front();
+	if (std::ranges::contains(routes | std::views::join, qwen4_mega::LogitStatus::Nonfinite)) {
 		return refuse(EngineFault::RuntimeFailed, "nonfinite MoE router logit");
+	}
+	if (score_status == qwen4_mega::LogitStatus::Nonfinite) {
+		return refuse(EngineFault::RuntimeFailed, std::format("nonfinite {} score", phase));
 	}
 	return ready;
 }
@@ -780,7 +784,6 @@ export [[nodiscard]] auto draft_tokens(DeviceHardware& hw, sched::Row const& row
 	core::invariant(count > 0 && count < model::df2_block_size && (!masks || count == 1));
 	++hw.draft;
 	auto const enqueued = both_cards([&](std::size_t idx) -> core::Result<void, EngineError> {
-		auto const& stream = hw.compute_streams[idx];
 		auto const st = hw.state_slabs[idx].address();
 		auto df2 = qwen4_draft::Dflash2DraftParams{};
 		bind_device(df2.weights, st + device_state_layout.dflash2_weights);
@@ -789,28 +792,19 @@ export [[nodiscard]] auto draft_tokens(DeviceHardware& hw, sched::Row const& row
 		bind_device(df2.ring, st + device_state_layout.dflash2_rings + row.slot.index() * model::df2_ring_bytes_per_slot());
 		if (auto ok = stage_masks(hw, idx, masks, 1); !ok) { return ok; }
 		bind_device(df2.grammar_mask, mask_address(masks, st));
-		bind_device(df2.draft_tokens_out, st + device_state_layout.token_ids);
+		bind_device(df2.results, hw.step_results.device_address());
 		df2.anchor_token = row.token;
 		df2.anchor_pos = core::narrow<unsigned>(row.position);
 		df2.draft_k = plan.draft_depth;
 		df2.nvlink_generation = hw.draft;
-		return qwen4_draft::launch_dflash2_draft(hw.contexts[idx], hw.draft_programs[idx], stream, df2).transform_error(from_device_error);
+		return qwen4_draft::launch_dflash2_draft(hw.contexts[idx], hw.draft_programs[idx], hw.compute_streams[idx], df2).transform_error(from_device_error);
 	});
 	if (!enqueued) { return std::unexpected(enqueued.error()); }
-	if (auto const copied = hw.contexts[0].copy_dtoh_vmm(hw.compute_streams[0], hw.draft_tokens_readback, 0, hw.state_slabs[0],
-	                                                      device_state_layout.token_ids, count * sizeof(int)); !copied) {
-		return std::unexpected(from_device_error(copied.error()));
-	}
-	if (auto const waited = wait_streams(hw, hw.compute_streams, deadline, "DFlash2"); !waited) { return std::unexpected(waited.error()); }
-	auto tokens = std::vector<tokenizer::Id>{};
-	tokens.reserve(count);
-	for (auto const token : hw.draft_tokens_readback.host().first(count)) {
-		if (token < 0 || std::cmp_greater_equal(token, model::sampled_vocabulary)) {
-			return refuse(EngineFault::RuntimeFailed, "invalid DFlash2 proposal");
-		}
-		tokens.push_back(core::narrow<tokenizer::Id>(token));
-	}
-	return tokens;
+	if (auto const waited = wait_logits(hw, deadline, "DFlash2"); !waited) { return std::unexpected(waited.error()); }
+	auto const& [_, _, _, drafts, _] = hw.step_results.host().front();
+	auto const tokens = std::span{drafts}.first(count);
+	if (std::ranges::max(tokens) >= model::sampled_vocabulary) { return refuse(EngineFault::RuntimeFailed, "invalid DFlash2 proposal"); }
+	return std::vector<tokenizer::Id>{tokens.begin(), tokens.end()};
 }
 
 [[nodiscard]] auto pack_decode(DecodeControl& control, DecodeStepInput const& input) -> qwen4_mega::MegaParams {
@@ -1135,8 +1129,8 @@ export struct CudaBackend {
 	[[nodiscard]] auto complete_prefill(DeviceHardware& hw, PrefillStepInput const& input) const
 	    -> core::Result<PrefillStepOutput, EngineError> {
 		auto const start = std::chrono::steady_clock::now();
-		if (auto const waited = wait_routed(hw, input.deadline, "prefill"); !waited) { return std::unexpected(waited.error()); }
-		auto const& [candidates, settlements, _] = hw.step_results.host().front();
+		if (auto const waited = wait_logits(hw, input.deadline, "prefill"); !waited) { return std::unexpected(waited.error()); }
+		auto const& [candidates, settlements, _, _, _] = hw.step_results.host().front();
 		auto output = PrefillStepOutput{};
 		if (input.chunk.read == sched::Read::Last) {
 			auto const slot = core::narrow<std::size_t>(input.chunk.slot.index());
@@ -1169,8 +1163,8 @@ export struct CudaBackend {
 	[[nodiscard]] auto complete_decode(DeviceHardware& hw, DecodeStepInput const& input) const
 	    -> core::Result<DecodeStepOutput, EngineError> {
 		auto const start = std::chrono::steady_clock::now();
-		if (auto const waited = wait_routed(hw, input.deadline, "decode"); !waited) { return std::unexpected(waited.error()); }
-		auto const& [candidates, settlements, _] = hw.step_results.host().front();
+		if (auto const waited = wait_logits(hw, input.deadline, "decode"); !waited) { return std::unexpected(waited.error()); }
+		auto const& [candidates, settlements, _, _, _] = hw.step_results.host().front();
 		auto results = std::vector<DecodeRowResult>{};
 		results.reserve(input.rows.size());
 		auto commit_mask = std::uint64_t{0};
