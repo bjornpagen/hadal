@@ -82,10 +82,8 @@ export template<json::Bounds B>
 			return out;
 		}
 		for (auto const& property : props->members) {
-			auto casts = casts_of(property.value);
-			if (!casts.empty()) {
-				out.push_back(ParameterCasts{.name = property.name, .casts = std::move(casts)});
-			}
+			// A declared string has no cast, but the grammar still guarantees its key is unique.
+			out.push_back(ParameterCasts{.name = property.name, .casts = casts_of(property.value)});
 		}
 		return out;
 	});

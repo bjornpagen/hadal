@@ -25,19 +25,13 @@ export enum class Text : std::uint8_t { Reasoning, Answer };
 /** Reconciles incremental streamed call text against the authoritative closing text, returning any trailing delta to emit. */
 [[nodiscard]] auto reconcile_call_text(std::string& current, std::string&& final_text, std::size_t& text_bytes)
     -> std::optional<std::string> {
-	if (current.empty()) {
-		text_bytes += final_text.size();
-		current = final_text;
-		return final_text.empty() ? std::nullopt : std::optional{std::move(final_text)};
-	}
-	if (final_text.size() > current.size() && std::string_view{final_text}.starts_with(current)) {
-		auto rest = final_text.substr(current.size());
-		text_bytes += rest.size();
-		current = std::move(final_text);
-		return rest;
-	}
-	if (current != final_text) { current = std::move(final_text); }
-	return std::nullopt;
+	// Already emitted bytes cannot be withdrawn. Custom calls deliver their entire payload at close.
+	core::invariant(final_text.starts_with(current));
+	auto const emitted = current.size();
+	if (emitted == final_text.size()) { return std::nullopt; }
+	text_bytes += final_text.size() - emitted;
+	current = std::move(final_text);
+	return current.substr(emitted);
 }
 
 template<class Item>
@@ -116,8 +110,6 @@ public:
 	[[nodiscard]] auto call_delta(CallDelta delta) -> std::vector<Step> {
 		core::invariant(calling_.has_value() && delta.index + 1 == calls_);
 		auto const index = calling_.value();
-		// `hadal-lark` calls exclusively emit a complete self-contained base64 HDT1 binary tape when closed.
-		if (hadal_lark_definition(index).has_value()) { return {}; }
 		text_bytes_ += delta.text.size();
 		std::visit([&delta](auto& held) { grown_text(held).append(delta.text); }, response_.output[index]);
 		return {Delta{.index = index, .text = std::move(delta.text)}};

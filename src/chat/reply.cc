@@ -37,20 +37,19 @@ struct Casting {
 	std::vector<Signature> signatures;
 	json::Reader<json::fragment_bounds> reader;
 
-	[[nodiscard]] auto casts(std::string_view tool, std::string_view parameter) const -> std::span<Cast const> {
+	[[nodiscard]] auto parameter(std::string_view tool, std::string_view name) const -> std::optional<ParameterCasts const&> {
 		auto const rev = signatures | std::views::reverse;
 		auto const named = std::ranges::find(rev, tool, &Signature::name);
-		if (named == std::ranges::end(rev)) {
-			return {};
-		}
-		auto const found = std::ranges::find(named->parameters, parameter, &ParameterCasts::name);
-		return found == named->parameters.end() ? std::span<Cast const>{} : std::span<Cast const>{found->casts};
+		if (named == std::ranges::end(rev)) { return std::nullopt; }
+		auto const found = std::ranges::find(named->parameters, name, &ParameterCasts::name);
+		if (found == named->parameters.end()) { return std::nullopt; }
+		return *found;
 	}
 };
 
 enum class Field : std::uint8_t { Reasoning, Content };
 enum class Segment : std::uint8_t { Fresh, Started };
-enum class ObjectBrace : std::uint8_t { Unopened, Opened };
+enum class ParameterOrder : std::uint8_t { Arbitrary, DeclaredFirst };
 enum class Feed : std::uint8_t { Open, Ended };
 enum class HeaderMatch : std::uint8_t { Complete, Partial, Invalid };
 
@@ -58,19 +57,16 @@ struct InText { Field field; Segment segment = Segment::Fresh; std::string pendi
 struct OpeningCall { std::string before; std::string header; };
 struct SeekingParameter {};
 struct StreamingString {};
-struct BufferingCast { std::string name; std::string value; };
-struct SkippingDuplicate {};
-struct ClosedBody {};
+struct BufferingCast { std::vector<Cast> casts; std::string value; };
+struct DeferredParameters {};
 
-using CallStream = std::variant<SeekingParameter, StreamingString, BufferingCast, SkippingDuplicate, ClosedBody>;
+using CallStream = std::variant<SeekingParameter, StreamingString, BufferingCast, DeferredParameters>;
 
 struct InCall {
 	std::size_t index;
 	std::string name;
-	std::string body;
+	std::string arguments;
 	std::string tail;
-	std::vector<std::string> seen_params;
-	ObjectBrace brace;
 	CallStream stream;
 };
 
@@ -130,30 +126,30 @@ struct CloserHit { std::size_t position; std::size_t consumed; };
 	return std::nullopt;
 }
 
+inline constexpr auto parameter_open = std::string_view{"<parameter="};
+
 /** Extracts `<parameter=(?P<key>.*?)>\r?\n(?P<value>.*?)\r?\n</parameter>`; repeated keys keep first position, last value. */
 [[nodiscard]] auto written_parameters(std::string_view body) -> std::vector<Written> {
-	auto constexpr open = std::string_view{"<parameter="};
 	auto out = std::vector<Written>{};
-	for (auto at = body.find(open); at != std::string_view::npos;) {
-		auto const name_begin = at + open.size();
+	for (auto at = body.find(parameter_open); at != std::string_view::npos;) {
+		auto const name_begin = at + parameter_open.size();
 		auto const header = find_param_header_end(body, name_begin);
-		auto const closer = header ? find_param_close(body, header->value_begin) : std::nullopt;
-		if (!header || !closer) {
-			break;
-		}
+		if (!header) { break; }
+		auto const closer = find_param_close(body, header->value_begin);
 		auto const param = Written{.name = body.substr(name_begin, header->gt - name_begin),
-		                           .text = body.substr(header->value_begin, closer->position - header->value_begin)};
+		                           .text = body.substr(header->value_begin, (closer ? closer->position : body.size()) - header->value_begin)};
 		if (auto const same = std::ranges::find(out, param.name, &Written::name); same == out.end()) {
 			out.push_back(param);
 		} else {
 			same->text = param.text;
 		}
-		at = body.find(open, closer->position + closer->consumed);
+		// A token limit can cut the last value before its delimiter. Keep every byte already received.
+		if (!closer) { break; }
+		at = body.find(parameter_open, closer->position + closer->consumed);
 	}
 	return out;
 }
 
-inline constexpr auto seeking_tags = std::to_array<std::string_view>({"<parameter=", "</function>"});
 inline constexpr auto param_close_tags = std::to_array<std::string_view>({"\r\n</parameter>", "\n</parameter>"});
 
 /** Earliest index in `text` whose non-empty suffix is a prefix of any tag in `tags`, or `text.size()` if none. */
@@ -172,10 +168,16 @@ inline constexpr auto param_close_tags = std::to_array<std::string_view>({"\r\n<
 	return text.size();
 }
 
-auto emit_delta(std::vector<Event>& events, std::size_t index, std::string delta) -> void {
-	if (!delta.empty()) {
-		events.emplace_back(ToolCallDelta{.index = index, .text = std::move(delta)});
+auto emit_delta(std::vector<Event>& events, InCall const& call, std::size_t begin) -> void {
+	if (begin < call.arguments.size()) {
+		events.emplace_back(ToolCallDelta{.index = call.index, .text = call.arguments.substr(begin)});
 	}
+}
+
+auto open_member(std::string& arguments, std::string_view name) -> void {
+	arguments.append(arguments.empty() ? "{" : ", ");
+	json::put_string(arguments, name);
+	arguments.append(": ");
 }
 
 [[nodiscard]] constexpr auto opening_field(Thinking thinking) -> Field {
@@ -213,6 +215,9 @@ public:
 			return Parser{region, Casting{.signatures = std::move(signatures), .reader = std::move(reader)}};
 		});
 	}
+
+	/** The caller's grammar emits each declared key at most once, before any additional keys. */
+	auto stream_declared_parameters() -> void { order_ = ParameterOrder::DeclaredFirst; }
 
 	/** Consumes one generated token id and returns all final events it produced. On error nothing changes. */
 	[[nodiscard]] auto push(tokenizer::Tokenizer const& tokenizer, tokenizer::Id token)
@@ -305,9 +310,7 @@ private:
 			    step_opening(events, opening);
 		    },
 		    [&](InCall& call) {
-			    call.body.append(text);
-			    call.tail.append(text);
-			    stream_call(events);
+			    stream_call(events, call, text);
 		    },
 		    [&](InText& in) { deliver_text(events, in, text); });
 	}
@@ -345,14 +348,10 @@ private:
 			auto const rest = opening.header.substr(parsed.end);
 			auto const index = calls_++;
 			events.emplace_back(ToolCallStart{.index = index, .name = name});
-			region_ = InCall{.index = index, .name = std::move(name), .body = {}, .tail = {}, .seen_params = {},
-			                 .brace = ObjectBrace::Unopened, .stream = SeekingParameter{}};
-			if (!rest.empty()) {
-				auto& call = std::get<InCall>(region_);
-				call.body.append(rest);
-				call.tail.append(rest);
-				stream_call(events);
-			}
+			auto& call = region_.emplace<InCall>(InCall{
+			    .index = index, .name = std::move(name), .arguments = {}, .tail = {},
+			    .stream = order_ == ParameterOrder::DeclaredFirst ? CallStream{SeekingParameter{}} : CallStream{DeferredParameters{}}});
+			stream_call(events, call, rest);
 			return;
 		}
 		restore(events, opening);
@@ -366,137 +365,88 @@ private:
 		deliver_text(events, in, restored);
 	}
 
-	auto append_value(std::string& out, std::string_view tool, std::string_view param, std::string_view raw) -> void {
-		auto const casts = casting_ ? casting_->casts(tool, param) : std::span<Cast const>{};
-		if (casting_ && !casts.empty()) {
-			out.append(cast_argument(raw, casts, casting_->reader));
-		} else {
-			json::put_string(out, raw);
-		}
+	auto append_value(std::string& out, std::string_view value, std::span<Cast const> casts) -> void {
+		if (casts.empty()) { json::put_string(out, value); }
+		else { out.append(cast_argument(value, casts, casting_.value().reader)); }
 	}
 
-	auto stream_call(std::vector<Event>& events) -> void {
-		auto& call = std::get<InCall>(region_);
-		auto constexpr open_tag = std::string_view{"<parameter="};
-		auto constexpr fn_close = std::string_view{"</function>"};
-		auto const open_member = [&](std::string_view key, std::string_view suffix) {
-			auto delta = std::string{call.brace == ObjectBrace::Opened ? ", " : "{"};
-			json::put_string(delta, key);
-			delta.append(suffix);
-			call.brace = ObjectBrace::Opened;
-			return delta;
-		};
-		auto const step_param = [&](auto const& on_partial, auto const& on_close) -> bool {
-			auto const view = std::string_view{call.tail};
-			if (auto const hit = find_param_close(view, 0)) {
-				on_close(view.substr(0, hit->position));
-				call.tail.erase(0, hit->position + hit->consumed);
-				call.stream = SeekingParameter{};
-				return true;
-			}
-			auto const safe = suffix_hold(view, param_close_tags);
-			on_partial(view.substr(0, safe));
-			call.tail.erase(0, safe);
-			return false;
-		};
-
+	auto stream_call(std::vector<Event>& events, InCall& call, std::string_view text) -> void {
+		call.tail.append(text);
+		auto& out = call.arguments;
+		auto const begin = out.size();
 		while (core::match(
 		    call.stream,
-		    [&](ClosedBody) -> bool {
-			    call.tail.clear();
-			    return false;
-		    },
+		    [&](DeferredParameters) -> bool { return false; },
 		    [&](SeekingParameter) -> bool {
 			    auto const view = std::string_view{call.tail};
-			    auto const param_at = view.find(open_tag);
-			    auto const close_at = view.find(fn_close);
-			    if (close_at != std::string_view::npos && (param_at == std::string_view::npos || close_at < param_at)) {
-				    emit_delta(events, call.index, call.brace == ObjectBrace::Opened ? "}" : "{}");
-				    call.brace = ObjectBrace::Opened;
-				    call.tail.clear();
-				    call.stream = ClosedBody{};
+			    auto const at = view.find(parameter_open);
+			    if (at == std::string_view::npos) { return false; }
+			    auto const start = at + parameter_open.size();
+			    auto const header = find_param_header_end(view, start);
+			    if (!header) { return false; }
+			    auto const name = view.substr(start, header->gt - start);
+			    auto const field = casting_ ? casting_->parameter(call.name, name) : std::nullopt;
+			    // All following keys are additional. A later value can still replace any of them.
+			    if (!field) {
+				    call.stream = DeferredParameters{};
 				    return false;
 			    }
-			    if (param_at == std::string_view::npos) {
-				    call.tail.erase(0, suffix_hold(view, seeking_tags));
-				    return false;
-			    }
-			    auto const name_begin = param_at + open_tag.size();
-			    auto const header = find_param_header_end(view, name_begin);
-			    if (!header) {
-				    call.tail.erase(0, param_at);
-				    return false;
-			    }
-			    auto name = std::string{view.substr(name_begin, header->gt - name_begin)};
+			    open_member(out, name);
 			    call.tail.erase(0, header->value_begin);
-			    if (std::ranges::contains(call.seen_params, name)) {
-				    call.stream = SkippingDuplicate{};
-				    return true;
-			    }
-			    call.seen_params.push_back(name);
-			    if (auto const casts = casting_ ? casting_->casts(call.name, name) : std::span<Cast const>{}; casting_ && !casts.empty()) {
-				    call.stream = BufferingCast{.name = std::move(name), .value = {}};
-			    } else {
-				    emit_delta(events, call.index, open_member(name, ": \""));
+			    if (field->casts.empty()) {
+				    out.push_back('"');
 				    call.stream = StreamingString{};
+			    } else {
+				    call.stream = BufferingCast{.casts = field->casts, .value = {}};
 			    }
 			    return true;
 		    },
-		    [&](StreamingString) -> bool {
-			    return step_param(
-			        [&](std::string_view chunk) {
-				        if (!chunk.empty()) {
-					        auto delta = std::string{};
-					        json::put_string_body(delta, chunk);
-					        emit_delta(events, call.index, std::move(delta));
-				        }
-			        },
-			        [&](std::string_view tail) {
-				        auto delta = std::string{};
-				        json::put_string_body(delta, tail);
-				        delta.push_back('"');
-				        emit_delta(events, call.index, std::move(delta));
-			        });
-		    },
-		    [&](BufferingCast& buf) -> bool {
-			    return step_param(
-			        [&](std::string_view chunk) { buf.value.append(chunk); },
-			        [&](std::string_view tail) {
-				        buf.value.append(tail);
-				        auto delta = open_member(buf.name, ": ");
-				        append_value(delta, call.name, buf.name, buf.value);
-				        emit_delta(events, call.index, std::move(delta));
-			        });
-		    },
-		    [&](SkippingDuplicate) -> bool { return step_param([](std::string_view) {}, [](std::string_view) {}); })) {
+		    [&](auto& field) -> bool {
+			    auto const view = std::string_view{call.tail};
+			    auto const close = find_param_close(view, 0);
+			    auto const length = close ? close->position : suffix_hold(view, param_close_tags);
+			    if constexpr (requires { field.casts; }) {
+				    field.value.append(view.substr(0, length));
+				    if (close) { append_value(out, field.value, field.casts); }
+			    } else {
+				    json::put_string_body(out, view.substr(0, length));
+				    if (close) { out.push_back('"'); }
+			    }
+			    call.tail.erase(0, length + (close ? close->consumed : 0));
+			    if (!close) { return false; }
+			    call.stream = SeekingParameter{};
+			    return true;
+		    })) {
 		}
+		emit_delta(events, call, begin);
 	}
 
 	auto close_call(std::vector<Event>& events) -> void {
 		auto& call = std::get<InCall>(region_);
-		if (std::holds_alternative<StreamingString>(call.stream)) {
-			emit_delta(events, call.index, "\"}");
-			call.stream = ClosedBody{};
-		} else if (!std::holds_alternative<ClosedBody>(call.stream)) {
-			emit_delta(events, call.index, call.brace == ObjectBrace::Opened ? "}" : "{}");
-			call.stream = ClosedBody{};
-		}
-		events.emplace_back(ToolCallEnd{.index = call.index, .arguments = arguments(call.name, call.body)});
+		auto& out = call.arguments;
+		auto const begin = out.size();
+		core::match(
+		    call.stream,
+		    [&](DeferredParameters) {
+			    for (auto const& param : written_parameters(call.tail)) {
+				    open_member(out, param.name);
+				    auto const field = casting_ ? casting_->parameter(call.name, param.name) : std::nullopt;
+				    append_value(out, param.text, field ? std::span<Cast const>{field->casts} : std::span<Cast const>{});
+			    }
+		    },
+		    [&](StreamingString) {
+			    json::put_string_body(out, call.tail);
+			    out.push_back('"');
+		    },
+		    [&](BufferingCast& field) { append_value(out, field.value.append(call.tail), field.casts); },
+		    [](SeekingParameter) {});
+		out.append(out.empty() ? "{}" : "}");
+		emit_delta(events, call, begin);
+		events.emplace_back(ToolCallEnd{.index = call.index, .arguments = std::move(out)});
 		region_ = InText{.field = Field::Content, .pending = {}};
 	}
 
-	[[nodiscard]] auto arguments(std::string_view name, std::string_view body) -> std::string {
-		auto out = std::string{"{"};
-		for (auto const [index, param] : std::views::enumerate(written_parameters(body))) {
-			out.append(index == 0 ? "" : ", ");
-			json::put_string(out, param.name);
-			out.append(": ");
-			append_value(out, name, param.name, param.text);
-		}
-		out.push_back('}');
-		return out;
-	}
-
+	ParameterOrder order_ = ParameterOrder::Arbitrary;
 	std::optional<Casting> casting_;
 	tokenizer::Detokenizer detokenizer_;
 	Region region_;
@@ -582,7 +532,7 @@ export struct Reply {
 		    },
 		    [this](ToolCallEnd const& e) {
 			    core::invariant(e.index + 1 == calls.size());
-			    calls.back().arguments = e.arguments;
+			    core::invariant(calls.back().arguments == e.arguments);
 		    });
 	}
 

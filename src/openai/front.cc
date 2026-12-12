@@ -128,6 +128,8 @@ public:
 		auto const thinking = thinking_of(submission.prompt);
 		auto parser = chat::Parser::make(submission.tools, thinking);
 		core::invariant(parser.has_value());
+		// Only grammar-constrained calls have a unique declared prefix before arbitrary additional keys.
+		if (submission.grammar) { parser->stream_declared_parameters(); }
 		auto matcher = submission.grammar.transform([](grammar::Grammar g) { return grammar::Matcher::make(std::move(g), grammar::engine_layout); });
 		return Prepared<Tag, Grammar, Reply>{
 		    .tag = std::move(submission.tag),
