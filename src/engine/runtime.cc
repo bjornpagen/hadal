@@ -771,7 +771,7 @@ private:
 
 	// An exhausted matcher cannot enter a cycle without a mask. The scheduler finish owns its sole terminal output.
 	auto overrun(sched::RequestHandle request, Constraint& constraint, grammar::MatchError fault) -> void {
-		core::invariant(openai::outgrown(fault));
+		core::invariant(openai::outgrown(fault) || fault.fault == grammar::MatchFault::NoContinuation);
 		constraint = openai::Overran{.fault = fault};
 		scheduler_->cancel(request);
 	}
@@ -779,6 +779,7 @@ private:
 	auto refresh_mask(sched::RequestHandle request, Constraint& constraint) -> void {
 		auto const mask = std::get<grammar::Matcher>(constraint).mask(grammar_vocab_);
 		if (!mask) { overrun(request, constraint, mask.error()); }
+		else if (mask->empty()) { overrun(request, constraint, {.fault = grammar::MatchFault::NoContinuation}); }
 	}
 
 	[[nodiscard]] auto build_prefill_input(sched::Chunk const& chunk, std::chrono::steady_clock::time_point deadline) -> PrefillStepInput {
@@ -849,29 +850,32 @@ private:
 			if (!proposals) { return std::unexpected(proposals.error()); }
 			core::invariant(proposals->size() == count && count < step_ctx.verify_row_budget);
 			if (grammar_view && count > 0) {
-				auto const expanded = grammar_view->probe([&](grammar::Matcher& matcher) -> core::Result<void, grammar::MatchError> {
+				auto const expanded = grammar_view->probe([&](grammar::Matcher& matcher) -> core::Result<std::size_t, grammar::MatchError> {
 					for (auto const [i, token] : std::views::enumerate(*proposals)) {
 						if (!matcher.allows(token)) { return std::unexpected(grammar::MatchError{.fault = grammar::MatchFault::Refused}); }
 						// Both terminators end verification. Their unused bonus row retains the last legal mask.
 						if (sched::ends_turn(token)) {
 							if (std::cmp_not_equal(i + 1, count)) { return std::unexpected(grammar::MatchError{.fault = grammar::MatchFault::Ended}); }
 						} else {
-							if (auto stepped = matcher.advance(grammar_vocab_, token); !stepped) { return stepped; }
-							if (auto mask = matcher.mask(grammar_vocab_); !mask) { return std::unexpected(mask.error()); }
+							if (auto stepped = matcher.advance(grammar_vocab_, token); !stepped) { return std::unexpected(stepped.error()); }
+							auto const mask = matcher.mask(grammar_vocab_);
+							if (!mask) { return std::unexpected(mask.error()); }
+							// A speculative dead end is not committed. Keep the earlier choices and their last live bonus row.
+							if (mask->empty()) { return core::narrow<std::size_t>(i); }
 						}
 						grammar_masks[0].append_range(matcher.card_mask_u32(model::Card::Zero));
 						grammar_masks[1].append_range(matcher.card_mask_u32(model::Card::One));
 					}
-					return {};
+					return count;
 				});
 				if (!expanded) {
 					if (!openai::outgrown(expanded.error())) { return refuse(EngineFault::RuntimeFailed, "proposal violates the active grammar"); }
 					grammar_view.reset();
 					overrun(row.request, slot.grammar, expanded.error());
 					for (auto& mask : grammar_masks) { mask.resize(grammar::card_mask_words_u32); }
-					proposals->clear();
-					source = spec::DraftSource::None;
 				}
+				proposals->resize(expanded.value_or(0UZ));
+				if (proposals->empty()) { source = spec::DraftSource::None; }
 			}
 			record_spec_source(source);
 			auto pres_cards = std::array<std::vector<std::uint32_t>, model::cards>{};

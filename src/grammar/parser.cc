@@ -99,6 +99,9 @@ public:
 		scratch_key_.guard = std::nullopt;
 		scratch_key_.unit = std::nullopt;
 		auto const add = [&](Lexeme lexeme) {
+			// Greedy rollback can retry the delimiter separately after a fused close failed.
+			if (carried && grammar.guard(carried->region).close == lexeme.index &&
+			    !grammar.guard(carried->region).text.accepting(carried->text)) { return; }
 			auto const& compiled = grammar.lexeme(lexeme);
 			scratch_key_.entries.push_back({.lexeme = lexeme, .state = compiled.automaton.start()});
 			if (compiled.counting) { scratch_key_.unit = grammar.unit(compiled.counting->unit).start(); }

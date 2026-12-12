@@ -48,7 +48,12 @@ struct Types {
 }
 
 enum class Readback : std::uint8_t { Client, ChatFormat };
-struct Place { std::span<std::string_view const> markers; Readback readback; regex::Expr top_numbers_excluded; };
+struct Place {
+	std::span<std::string_view const> markers;
+	Readback readback;
+	regex::Expr top_numbers_excluded;
+	std::span<chat::Cast const> top_casts;
+};
 enum class Extra : std::uint8_t { Unspecified, Closed, Schema };
 enum class Union : std::uint8_t { AnyOf, OneOf };
 
@@ -93,6 +98,59 @@ inline constexpr auto keyword_names = core::EnumMap<Keyword, 16>{{{
     {"required", Keyword::Required}, {"additionalProperties", Keyword::AdditionalProperties},
 }}};
 static_assert(keyword_names.valid_unique());
+
+[[nodiscard]] auto exact_readback(json::DomValue const& value, std::span<chat::Cast const> casts) -> bool {
+	if (auto const number = core::alternative<json::DomNumber>(value.held)) {
+		auto const result = chat::readback_number(casts, number->text);
+		return result && read_decimal(*result) == read_decimal(number->text);
+	}
+	if (auto const list = core::alternative<json::DomArray>(value.held)) {
+		return std::ranges::all_of(*list, [](auto const& item) { return exact_readback(item, {}); });
+	}
+	if (auto const obj = core::alternative<json::DomObject>(value.held)) {
+		return std::ranges::all_of(obj->members, [](auto const& item) { return exact_readback(item.value, {}); });
+	}
+	return true;
+}
+
+// Normalization removed leading and trailing zeroes. Equal decimal-point positions can use plain digit order.
+[[nodiscard]] auto less(Decimal const& a, Decimal const& b) -> bool {
+	auto const magnitude = [](Decimal const& x, Decimal const& y) {
+		if (x.digits.empty() || y.digits.empty()) { return !y.digits.empty(); }
+		auto const left = core::narrow<std::int64_t>(x.digits.size()) + x.exponent;
+		auto const right = core::narrow<std::int64_t>(y.digits.size()) + y.exponent;
+		return left == right ? x.digits < y.digits : left < right;
+	};
+	return a.negative != b.negative ? a.negative : (a.negative ? magnitude(b, a) : magnitude(a, b));
+}
+
+[[nodiscard]] auto safe_bounds(Facets const& facets, Type type, std::span<chat::Cast const> casts) -> bool {
+	if (casts.empty() && type == Type::Integer) { return true; }
+	auto const strict = type == Type::Number && ((facets.minimum && facets.minimum->exclusive) || (facets.maximum && facets.maximum->exclusive));
+	auto const endpoint = [&](std::optional<Bound> const& bound, Round side) {
+		if (!bound) { return true; }
+		auto const decimal = read_decimal(bound->literal).value();
+		auto const safe = [&](std::string const& text) {
+			auto const result = chat::readback_number(casts, text);
+			auto const actual = result ? read_decimal(*result) : std::nullopt;
+			if (!actual) { return false; }
+			if (*actual == decimal) { return !bound->exclusive; }
+			return side == Round::Up ? less(decimal, *actual) : less(*actual, decimal);
+		};
+		// The integer reader is monotone. Check the nearest emitted integer, including the step past a strict bound.
+		if (!casts.empty()) {
+			auto const n = integer_endpoint(bound, side);
+			if (n && (!strict || n->magnitude.size() <= strict_number_chars) && !safe((n->negative ? "-" : "") + n->magnitude)) { return false; }
+		}
+		// A dot leaves at most 15 digits under the strict writer. Otherwise the dotted reader is monotone as well.
+		if (type == Type::Integer || strict) { return true; }
+		auto const parts = split(decimal);
+		if (!parts || parts->whole.size() > max_integer_digits ||
+		    core::narrow<std::int64_t>(decimal.digits.size()) + decimal.exponent < -std::int64_t{max_fraction_digits}) { return true; }
+		return safe((decimal.negative ? "-" : "") + parts->whole + "." + (parts->fraction.empty() ? "0" : parts->fraction));
+	};
+	return endpoint(facets.minimum, Round::Up) && endpoint(facets.maximum, Round::Down);
+}
 
 inline constexpr auto count_keywords = std::to_array<std::pair<std::string_view, std::optional<std::uint32_t> Facets::*>>({
     {"minLength", &Facets::min_length}, {"maxLength", &Facets::max_length}, {"minItems", &Facets::min_items}, {"maxItems", &Facets::max_items},
@@ -256,6 +314,7 @@ inline constexpr auto annotations = std::to_array<std::string_view>({
 	return facets;
 }
 
+struct Alternative { Symbol symbol; Types types; };
 struct Usage { std::size_t properties = 0; std::size_t enum_values = 0; };
 struct AnyString {};
 struct SomeStrings { regex::Expr values; };
@@ -291,10 +350,14 @@ public:
 	    : builder_{builder}, store_{builder.store()}, root_{root}, root_path_{std::move(root_path)}, place_{place},
 	      forbidden_{any_literal(builder.store(), place.markers)}, usage_{usage} {}
 
-	[[nodiscard]] auto value(json::DomValue const& schema, std::string const& path, Types filter, std::size_t depth) -> Result<Symbol> {
+	// oneOf checks unfiltered schema types, even when the reply template can read back only a subset.
+	[[nodiscard]] auto branch(json::DomValue const& schema, std::string const& path, Types filter, std::size_t depth) -> Result<Alternative> {
 		auto opened = open_schema(schema, path, depth);
 		if (!opened) { return std::unexpected(opened.error()); }
-		if (auto const flag = core::alternative<bool>(*opened)) { return *flag ? any(filter, path) : Result<Symbol>{builder_.nonterminal()}; }
+		if (auto const flag = core::alternative<bool>(*opened)) {
+			if (!*flag) { return Alternative{.symbol = builder_.nonterminal(), .types = Types::none()}; }
+			return any(filter, path).transform([](Symbol s) { return Alternative{.symbol = s, .types = Types::all()}; });
+		}
 		auto const& facets = std::get<Facets>(*opened);
 		if (facets.ref) { return reference(facets, path, filter, depth); }
 		if (facets.choices) { return choices(facets, path, filter, depth); }
@@ -307,58 +370,23 @@ public:
 			if (!alt) { return std::unexpected(alt.error()); }
 			if (*alt) { builder_.rule(out, {**alt}); }
 		}
-		return out;
+		return Alternative{.symbol = out, .types = facets.effective_types()};
 	}
 
-	[[nodiscard]] auto strings(json::DomValue const& schema, std::string const& path, std::size_t depth) -> Result<std::optional<StringLanguage>> {
-		auto opened = open_schema(schema, path, depth);
-		if (!opened) { return std::unexpected(opened.error()); }
-		if (auto const flag = core::alternative<bool>(*opened)) { return *flag ? std::optional<StringLanguage>{AnyString{}} : std::nullopt; }
-		auto const& facets = std::get<Facets>(*opened);
-		if (facets.ref) { return resolve(facets, path).and_then([&](auto const& target) { return strings(target.first, target.second, depth + 1); }); }
-		if (facets.choices) {
-			if (auto const extra = constrains_besides(facets, {"anyOf", "oneOf"})) { return refuse(Refusal::SchemaKeyword, pointer(path, *extra)); }
-			auto languages = std::vector<regex::Expr>{};
-			auto any_string = false;
-			for (auto const [i, choice] : std::views::enumerate(*facets.choices)) {
-				auto lang = strings(choice, std::format("{}/{}/{}", path, facets.choice_kind == Union::AnyOf ? "anyOf" : "oneOf", i), depth + 1);
-				if (!lang) { return lang; }
-				if (!*lang) { continue; }
-				if (std::holds_alternative<AnyString>(**lang)) { any_string = true; }
-				else { languages.push_back(values_of(store_, **lang)); }
-			}
-			if (any_string) { return std::optional<StringLanguage>{AnyString{}}; }
-			return languages.empty() ? std::optional<StringLanguage>{} : std::optional<StringLanguage>{SomeStrings{.values = store_.any_of(languages)}};
-		}
-		auto const types = facets.effective_types();
-		if (facets.values) {
-			auto literals = std::vector<regex::Expr>{};
-			for (auto const& m : *facets.values) {
-				if (auto const text = core::alternative<std::string>(m.held); text && types.contains(Type::String)) { literals.push_back(store_.literal(*text)); }
-			}
-			return literals.empty() ? std::optional<StringLanguage>{} : std::optional<StringLanguage>{SomeStrings{.values = store_.any_of(literals)}};
-		}
-		return types.contains(Type::String) ? string_facets(facets, path) : Result<std::optional<StringLanguage>>{std::nullopt};
+	[[nodiscard]] auto value(json::DomValue const& schema, std::string const& path, Types filter, std::size_t depth) -> Result<Symbol> {
+		return branch(schema, path, filter, depth).transform([](Alternative alt) { return alt.symbol; });
 	}
 
-	[[nodiscard]] auto types_of(json::DomValue const& schema, std::size_t depth) -> Types {
-		auto opened = open_schema(schema, "", depth);
-		if (!opened) { return Types::all(); }
-		if (auto const flag = core::alternative<bool>(*opened)) { return *flag ? Types::all() : Types::none(); }
-		auto const& facets = std::get<Facets>(*opened);
-		if (facets.ref) { auto const target = resolve(facets, ""); return target ? types_of(target->first, depth + 1) : Types::all(); }
-		if (facets.choices) {
-			auto out = Types::none();
-			for (auto const& choice : *facets.choices) { out = out.joined(types_of(choice, depth + 1)); }
-			return out;
+	/** A single lazy terminal owns the parameter delimiter even when many alternatives match the same text. */
+	[[nodiscard]] auto strings() -> std::optional<StringLanguage> {
+		if (raw_.empty()) { return std::nullopt; }
+		if (raw_.size() == 1) { return raw_.front(); }
+		auto languages = std::vector<regex::Expr>{};
+		for (auto const& lang : raw_) {
+			if (std::holds_alternative<AnyString>(lang)) { return AnyString{}; }
+			languages.push_back(values_of(store_, lang));
 		}
-		auto const types = facets.effective_types();
-		if (!facets.values) { return types; }
-		auto out = Types::none();
-		for (auto const& m : *facets.values) {
-			if (auto const type = type_of(m); admits(types, type)) { out = out.with(type); }
-		}
-		return out;
+		return SomeStrings{.values = store_.any_of(languages)};
 	}
 
 	[[nodiscard]] auto any(Types filter, std::string const& path) -> Result<Symbol> {
@@ -368,10 +396,10 @@ public:
 		}
 		auto const out = builder_.nonterminal();
 		any_.emplace_back(filter, out);
-		auto const nest = Nest{nested_};
 		for (auto const type : all_types) {
-			if (!filter.contains(type) || type == Type::Integer) { continue; }
+			if (!filter.contains(type) || (type == Type::Integer && filter.contains(Type::Number))) { continue; }
 			if (type == Type::Array || type == Type::Object) {
+				auto const nest = Nest{nested_};
 				auto inner = any(Types::all(), path);
 				if (!inner) { return inner; }
 				builder_.rule(out, {type == Type::Array ? list(*inner, 0, regex::unbounded) : open_object(*inner)});
@@ -406,6 +434,8 @@ private:
 	private:
 		std::size_t& depth_;
 	};
+
+	[[nodiscard]] auto raw_top() const -> bool { return nested_ == 0 && place_.readback == Readback::ChatFormat; }
 
 	[[nodiscard]] auto open_schema(json::DomValue const& schema, std::string const& path, std::size_t depth) -> Result<std::variant<bool, Facets>> {
 		if (depth > builder_.bounds().schema_depth) { return refuse(Refusal::SchemaTooLarge, path); }
@@ -446,64 +476,68 @@ private:
 		return refuse(Refusal::SchemaReference, at);
 	}
 
-	[[nodiscard]] auto reference(Facets const& facets, std::string const& path, Types filter, std::size_t depth) -> Result<Symbol> {
+	[[nodiscard]] auto reference(Facets const& facets, std::string const& path, Types filter, std::size_t depth) -> Result<Alternative> {
 		if (auto const extra = constrains_besides(facets, {"$ref"})) { return refuse(Refusal::SchemaKeyword, pointer(path, *extra)); }
 		auto target = resolve(facets, path);
 		if (!target) { return std::unexpected(target.error()); }
 		auto const key = std::tuple{target->second, filter.bits, nested_ == 0};
 		if (auto const found = references_.find(key); found != references_.end()) {
 			return place_.readback == Readback::ChatFormat && compiling_.contains(target->second)
-			           ? Result<Symbol>{refuse(Refusal::SchemaRecursiveArgument, pointer(path, "$ref"))}
-			           : Result<Symbol>{found->second};
+			           ? Result<Alternative>{refuse(Refusal::SchemaRecursiveArgument, pointer(path, "$ref"))}
+			           : Result<Alternative>{found->second};
 		}
 		auto const out = builder_.nonterminal();
-		references_.emplace(key, out);
+		auto& cached = references_.emplace(key, Alternative{.symbol = out, .types = Types::all()}).first->second;
 		compiling_.insert(target->second);
-		auto body = value(target->first, target->second, filter, depth + 1);
+		auto body = branch(target->first, target->second, filter, depth + 1);
 		compiling_.erase(target->second);
-		return body.transform([this, out](Symbol s) -> Symbol { builder_.rule(out, {s}); return out; });
+		if (!body) { return body; }
+		builder_.rule(out, {body->symbol});
+		cached.types = body->types;
+		return cached;
 	}
 
-	[[nodiscard]] auto choices(Facets const& facets, std::string const& path, Types filter, std::size_t depth) -> Result<Symbol> {
+	[[nodiscard]] auto choices(Facets const& facets, std::string const& path, Types filter, std::size_t depth) -> Result<Alternative> {
 		if (auto const extra = constrains_besides(facets, {"anyOf", "oneOf"})) { return refuse(Refusal::SchemaKeyword, pointer(path, *extra)); }
 		auto const keyword = facets.choice_kind == Union::AnyOf ? "anyOf" : "oneOf";
-		if (facets.choice_kind == Union::OneOf) {
-			auto seen = Types::none();
-			auto constexpr numeric_types = Types::only(Type::Integer).with(Type::Number);
-			for (auto const& choice : facets.choices.value()) {
-				auto const types = types_of(choice, depth + 1);
-				if (!seen.meet(types).empty() || (!seen.meet(numeric_types).empty() && !types.meet(numeric_types).empty())) {
-					return refuse(Refusal::SchemaOneOf, pointer(path, keyword));
-				}
-				seen = seen.joined(types);
-			}
-		}
 		auto const out = builder_.nonterminal();
+		auto seen = Types::none();
+		auto constexpr numbers = Types::only(Type::Integer).with(Type::Number);
 		for (auto const [i, choice] : std::views::enumerate(facets.choices.value())) {
-			auto alt = value(choice, std::format("{}/{}/{}", path, keyword, i), filter, depth + 1);
+			auto alt = branch(choice, std::format("{}/{}/{}", path, keyword, i), filter, depth + 1);
 			if (!alt) { return alt; }
-			builder_.rule(out, {*alt});
+			if (facets.choice_kind == Union::OneOf &&
+			    (!seen.meet(alt->types).empty() || (!seen.meet(numbers).empty() && !alt->types.meet(numbers).empty()))) {
+				return refuse(Refusal::SchemaOneOf, pointer(path, keyword));
+			}
+			seen = seen.joined(alt->types);
+			builder_.rule(out, {alt->symbol});
 		}
-		return out;
+		return Alternative{.symbol = out, .types = seen};
 	}
 
-	[[nodiscard]] auto enumeration(Facets const& facets, std::string const& path, Types types) -> Result<Symbol> {
+	[[nodiscard]] auto enumeration(Facets const& facets, std::string const& path, Types types) -> Result<Alternative> {
 		if (auto const extra = constrains_besides(facets, {"enum", "const", "type"})) { return refuse(Refusal::SchemaKeyword, pointer(path, *extra)); }
 		usage_.enum_values += facets.values.value().size();
 		if (usage_.enum_values > builder_.bounds().enum_values) { return refuse(Refusal::SchemaTooMany, pointer(path, "enum")); }
 		auto const out = builder_.nonterminal();
+		auto seen = Types::none();
 		for (auto const& member : facets.values.value()) {
 			auto const type = type_of(member);
+			if (admits(facets.effective_types(), type)) { seen = seen.with(type); }
 			if (!admits(types, type)) { continue; }
-			if (place_.readback == Readback::ChatFormat && type == Type::Number) {
-				auto const decimal = read_decimal(std::get<json::DomNumber>(member.held).text);
-				if (!decimal || decimal->digits.size() > 15) { return refuse(Refusal::SchemaBound, pointer(path, "enum")); }
+			if (type == Type::String && raw_top()) {
+				raw_.emplace_back(SomeStrings{.values = store_.literal(std::get<std::string>(member.held))});
+				continue;
+			}
+			if (place_.readback == Readback::ChatFormat && !exact_readback(member, raw_top() ? place_.top_casts : std::span<chat::Cast const>{})) {
+				return refuse(Refusal::SchemaBound, pointer(path, "enum"));
 			}
 			auto const text = json::encode_dom(member, json::DomFormat::Spaced);
 			auto const num = type == Type::Integer || type == Type::Number;
 			builder_.rule(out, {num ? builder_.lexeme(numeric(store_.literal(text)), Mode::Greedy, std::nullopt) : guarded_literal(text, regex::empty)});
 		}
-		return out;
+		return Alternative{.symbol = out, .types = seen};
 	}
 
 	[[nodiscard]] auto string_lexeme(StringLanguage const& language) -> Symbol {
@@ -519,17 +553,17 @@ private:
 		    [this](SomeStrings const& s) { return guarded(plain_json_string(store_, s.values)); });
 	}
 
-	[[nodiscard]] auto string_facets(Facets const& facets, std::string const& path) -> Result<std::optional<StringLanguage>> {
-		if (!facets.min_length && !facets.max_length && !facets.pattern && !facets.format) { return std::optional<StringLanguage>{AnyString{}}; }
+	[[nodiscard]] auto string_facets(Facets const& facets, std::string const& path) -> Result<StringLanguage> {
+		if (!facets.min_length && !facets.max_length && !facets.pattern && !facets.format) { return AnyString{}; }
 		auto parts = std::vector<regex::Expr>{regex::any_text(store_)};
 		if (facets.min_length || facets.max_length) {
 			auto const low = facets.min_length.value_or(0);
 			auto const high = facets.max_length.value_or(regex::unbounded);
-			if (low > high) { return std::optional<StringLanguage>{SomeStrings{.values = regex::nothing}}; }
+			if (low > high) { return SomeStrings{.values = regex::nothing}; }
 			if (low > regex::max_repetition || (high != regex::unbounded && high > regex::max_repetition)) {
 				return refuse(Refusal::SchemaTooLarge, pointer(path, "maxLength"));
 			}
-			if (!facets.pattern && !facets.format) { return std::optional<StringLanguage>{BoundedStrings{.min = low, .max = high}}; }
+			if (!facets.pattern && !facets.format) { return BoundedStrings{.min = low, .max = high}; }
 			parts.push_back(store_.repeat(regex::any_character(store_), low, high));
 		}
 		if (facets.pattern) {
@@ -539,10 +573,16 @@ private:
 			parts.push_back(*parsed);
 		}
 		if (facets.format) { parts.push_back(format_language(store_, *facets.format)); }
-		return std::optional<StringLanguage>{SomeStrings{.values = store_.all_of(parts)}};
+		return SomeStrings{.values = store_.all_of(parts)};
 	}
 
 	[[nodiscard]] auto typed(Facets const& facets, std::string const& path, Type type, std::size_t depth) -> Result<std::optional<Symbol>> {
+		if (place_.readback == Readback::ChatFormat && (type == Type::Integer || type == Type::Number)) {
+			auto const casts = raw_top() ? place_.top_casts : std::span<chat::Cast const>{};
+			if (!safe_bounds(facets, type, casts)) {
+				return refuse(Refusal::SchemaBound, path);
+			}
+		}
 		switch (type) {
 		case Type::Null: return std::optional<Symbol>{builder_.literal("null")};
 		case Type::Boolean: {
@@ -570,7 +610,11 @@ private:
 			return std::optional<Symbol>{builder_.lexeme(numeric(*range), Mode::Greedy, std::nullopt)};
 		}
 		case Type::String:
-			return string_facets(facets, path).transform([this](std::optional<StringLanguage> lang) { return std::optional<Symbol>{string_lexeme(lang.value())}; });
+			return string_facets(facets, path).transform([this](StringLanguage lang) -> std::optional<Symbol> {
+				if (!raw_top()) { return string_lexeme(lang); }
+				raw_.push_back(lang);
+				return std::nullopt;
+			});
 		case Type::Array: {
 			auto const nest = Nest{nested_};
 			auto elem = facets.items ? value(*facets.items, pointer(path, "items"), Types::all(), depth + 1) : any(Types::all(), pointer(path, "items"));
@@ -667,76 +711,78 @@ private:
 	regex::Expr forbidden_;
 	Usage& usage_;
 	std::vector<std::pair<Types, Nonterminal>> any_;
-	std::map<std::tuple<std::string, std::uint8_t, bool>, Nonterminal> references_;
+	std::map<std::tuple<std::string, std::uint8_t, bool>, Alternative> references_;
+	std::vector<StringLanguage> raw_;
 	std::set<std::string> compiling_;
 	std::size_t nested_ = 0;
 };
 
-inline constexpr auto call_markers = std::to_array<std::string_view>({"<tool_call>", "</tool_call>", "<parameter=", "</parameter>", "</function>"});
+inline constexpr auto call_markers = std::to_array<std::string_view>({"<parameter=", "</parameter>", "</function>"});
 inline constexpr std::string_view parameter_close = "\n</parameter>\n";
 static_assert(std::ranges::none_of(parameter_close, [](char c) { return (static_cast<unsigned char>(c) & 0x80U) != 0; }));
 
-[[nodiscard]] auto captured_words(regex::Store& store, std::span<chat::Cast const> casts) -> regex::Expr {
+[[nodiscard]] auto captured_words(Builder& builder, std::span<chat::Cast const> casts) -> regex::Expr {
+	auto& store = builder.store();
 	auto words = std::vector<regex::Expr>{};
 	if (std::ranges::contains(casts, chat::Cast::Null)) { words.push_back(store.literal("null")); words.push_back(store.literal("None")); }
 	if (std::ranges::contains(casts, chat::Cast::Boolean)) { words.push_back(regex_of(store, "(?i:true|false)|1|0")); }
-	auto const space = regex_of(store, R"([\x09-\x0d\x1c-\x20\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*)");
+	auto const space = builder.memo("cast spaces", [&store] { return regex_of(store, R"([\x09-\x0d\x1c-\x20\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*)"); });
 	return store.sequence(std::array{space, store.any_of(words), space});
 }
 
-[[nodiscard]] auto reads_back(std::span<chat::Cast const> casts, Type type) -> bool {
-	auto const has = [&](chat::Cast c) { return std::ranges::contains(casts, c); };
-	switch (type) {
-	case Type::Null: return has(chat::Cast::Null);
-	case Type::Boolean: return has(chat::Cast::Boolean);
-	case Type::Integer: return has(chat::Cast::Integer) || has(chat::Cast::Number);
-	case Type::Number: return has(chat::Cast::Number);
-	case Type::Object: return has(chat::Cast::Object);
-	case Type::Array: return has(chat::Cast::Array);
-	case Type::String: return false;
+[[nodiscard]] constexpr auto reads_back(chat::Cast cast) -> Types {
+	switch (cast) {
+	case chat::Cast::Null: return Types::only(Type::Null);
+	case chat::Cast::Boolean: return Types::only(Type::Boolean);
+	case chat::Cast::Integer: return Types::only(Type::Integer);
+	case chat::Cast::Number: return Types::only(Type::Number).with(Type::Integer);
+	case chat::Cast::Object: return Types::only(Type::Object);
+	case chat::Cast::Array: return Types::only(Type::Array);
 	}
 	std::unreachable();
 }
 
+[[nodiscard]] auto parameter_text(Builder& builder) -> regex::Expr {
+	return builder.memo("raw argument", [&store = builder.store()] {
+		// The reserved control byte is invalid UTF-8. The reader consumes a final CR with the delimiter.
+		auto const text = regex::any_text(store);
+		auto const final_cr = store.concat(text, store.literal("\r"));
+		return store.all_of(std::array{text, avoiding(store, any_literal(store, call_markers)), store.complement(final_cr)});
+	});
+}
+
 [[nodiscard]] auto raw_value(Builder& builder, StringLanguage const& language, regex::Expr excluded) -> Symbol {
 	auto& store = builder.store();
-	auto const forbidden = builder.memo("call markers", [&store] { return any_literal(store, call_markers); });
-	auto const shape = [&](regex::Expr values) {
-		return store.concat(store.all_of(std::array{values, store.complement(excluded), avoiding(store, forbidden)}), store.literal(parameter_close));
-	};
+	auto const readable = store.both(parameter_text(builder), store.complement(excluded));
+	auto const shape = [&](regex::Expr values) { return store.concat(store.both(values, readable), store.literal(parameter_close)); };
 	if (auto const b = core::alternative<BoundedStrings>(language)) {
-		auto const text = builder.memo("text", [&store] { return regex::any_text(store); });
 		auto const closing = core::narrow<std::uint32_t>(parameter_close.size());
-		return builder.counted(shape(text), Mode::Lazy, {.unit = Unit::Character, .min = widened(b->min, closing), .max = widened(b->max, closing), .fallback = shape(values_of(store, language))});
+		return builder.counted(shape(regex::everything), Mode::Lazy, {.unit = Unit::Character, .min = widened(b->min, closing), .max = widened(b->max, closing), .fallback = shape(values_of(store, language))});
 	}
 	return builder.lexeme(shape(values_of(store, language)), Mode::Lazy, std::nullopt);
 }
 
-[[nodiscard]] auto argument(Builder& builder, json::DomValue const& root, json::DomValue const& schema, std::span<chat::Cast const> casts,
+[[nodiscard]] auto argument(Builder& builder, json::DomValue const& root, json::DomValue const& schema,
                             std::string const& path, Usage& usage) -> Result<Symbol> {
 	auto& store = builder.store();
-	auto compiler = SchemaCompiler{builder, root, "", {.markers = call_markers, .readback = Readback::ChatFormat, .top_numbers_excluded = regex::nothing}, usage};
-	auto strings = compiler.strings(schema, path, 0);
-	if (!strings) { return std::unexpected(strings.error()); }
-	if (*strings && std::ranges::any_of(casts, [](chat::Cast c) { return c != chat::Cast::Null && c != chat::Cast::Boolean; })) {
+	auto const casts = chat::casts_of(schema);
+	auto json_types = Types::none();
+	for (auto const cast : casts) { json_types = json_types.joined(reads_back(cast)); }
+	auto const boolean = std::ranges::find(casts, chat::Cast::Boolean);
+	auto const numeric = std::ranges::find_if(casts, [](chat::Cast c) { return c == chat::Cast::Integer || c == chat::Cast::Number; });
+	auto const excluded = boolean != casts.end() && boolean < numeric ? store.either(store.literal("0"), store.literal("1")) : regex::nothing;
+	auto compiler = SchemaCompiler{builder, root, "", {.markers = call_markers, .readback = Readback::ChatFormat, .top_numbers_excluded = excluded, .top_casts = casts}, usage};
+	auto value = compiler.branch(schema, path, json_types.with(Type::String), 0);
+	if (!value) { return std::unexpected(value.error()); }
+	auto const strings = compiler.strings();
+	if (strings && std::ranges::any_of(casts, [](chat::Cast c) { return c != chat::Cast::Null && c != chat::Cast::Boolean; })) {
 		return refuse(Refusal::SchemaStringUnion, path);
 	}
 	auto const out = builder.nonterminal();
-	if (*strings) { builder.rule(out, {raw_value(builder, **strings, casts.empty() ? regex::nothing : captured_words(store, casts))}); }
-	auto json_types = Types::none();
-	for (auto const type : all_types) {
-		if (type != Type::String && reads_back(casts, type)) { json_types = json_types.with(type); }
-	}
-	if (!json_types.empty()) {
-		auto const boolean = std::ranges::find(casts, chat::Cast::Boolean);
-		auto const numeric = std::ranges::find_if(casts, [](chat::Cast c) { return c == chat::Cast::Integer || c == chat::Cast::Number; });
-		auto const excluded = boolean != casts.end() && boolean < numeric ? store.either(store.literal("0"), store.literal("1")) : regex::nothing;
-		auto typed = SchemaCompiler{builder, root, "", {.markers = call_markers, .readback = Readback::ChatFormat, .top_numbers_excluded = excluded}, usage};
-		auto value = typed.value(schema, path, json_types, 0);
-		if (!value) { return value; }
-		builder.rule(out, {*value, builder.literal(parameter_close)});
-	}
-	return !*strings && json_types.empty() ? Result<Symbol>{refuse(Refusal::Empty, path)} : Result<Symbol>{out};
+	if (strings) { builder.rule(out, {raw_value(builder, *strings, casts.empty() ? regex::nothing : captured_words(builder, casts))}); }
+	if (!json_types.empty()) { builder.rule(out, {value->symbol, builder.literal(parameter_close)}); }
+	// A false schema can only be omitted. The enclosing object's required list decides whether that is possible.
+	return !strings && json_types.empty() && !value->types.empty() ? Result<Symbol>{refuse(Refusal::Empty, path)} : Result<Symbol>{out};
 }
 
 [[nodiscard]] auto writable_name(std::string_view name) -> bool {
@@ -744,12 +790,7 @@ static_assert(std::ranges::none_of(parameter_close, [](char c) { return (static_
 }
 
 /** Compiles a function tool's `parameters` schema into Qwen4 `<parameter=NAME>\n...\n</parameter>\n` rules. */
-[[nodiscard]] auto parameters(Builder& builder, json::DomValue const& root, std::string_view schema_text, std::string const& path, Usage& usage)
-    -> Result<Symbol> {
-	auto const declared = SchemaReader::make()
-	                          .and_then([schema_text](SchemaReader reader) { return chat::parameter_casts(reader, schema_text); })
-	                          .transform_error([&path](json::ReadError const& e) { return refuse_json(e, path).error(); });
-	if (!declared) { return std::unexpected(declared.error()); }
+[[nodiscard]] auto parameters(Builder& builder, json::DomValue const& root, std::string const& path, Usage& usage) -> Result<Symbol> {
 	auto const obj = core::alternative<json::DomObject>(root.held);
 	if (!obj) { return refuse(Refusal::ToolParameters, path); }
 	auto facets = read_facets(*obj, path);
@@ -770,10 +811,10 @@ static_assert(std::ranges::none_of(parameter_close, [](char c) { return (static_
 	} else {
 		auto values = std::optional<StringLanguage>{AnyString{}};
 		if (facets->extra == Extra::Schema) {
-			auto compiler = SchemaCompiler{builder, root, "", {.markers = {}, .readback = Readback::ChatFormat, .top_numbers_excluded = regex::nothing}, usage};
-			auto read = compiler.strings(facets->extra_schema.value(), pointer(path, "additionalProperties"), 0);
+			auto compiler = SchemaCompiler{builder, root, "", {.markers = call_markers, .readback = Readback::ChatFormat, .top_numbers_excluded = regex::nothing, .top_casts = {}}, usage};
+			auto read = compiler.value(facets->extra_schema.value(), pointer(path, "additionalProperties"), Types::only(Type::String), 0);
 			if (!read) { return std::unexpected(read.error()); }
-			values = *read;
+			values = compiler.strings();
 		}
 		auto const other_names = exclude_names(store, regex_of(store, R"([^\n<>]+)"), properties);
 		auto const extra = builder.nonterminal();
@@ -787,9 +828,7 @@ static_assert(std::ranges::none_of(parameter_close, [](char c) { return (static_
 		auto const& prop = properties[index - 1];
 		auto const at = pointer(pointer(path, "properties"), prop.name);
 		if (!writable_name(prop.name)) { return refuse(Refusal::ToolName, at); }
-		auto const named = std::ranges::find(*declared, prop.name, &chat::ParameterCasts::name);
-		auto const casts = named == declared->end() ? std::span<chat::Cast const>{} : std::span<chat::Cast const>{named->casts};
-		auto value = argument(builder, root, prop.value, casts, at, usage);
+		auto value = argument(builder, root, prop.value, at, usage);
 		if (!value) { return value; }
 		rest[index - 1] = builder.nonterminal();
 		builder.rule(rest[index - 1], {builder.literal(std::format("<parameter={}>\n", prop.name)), *value, rest[index]});

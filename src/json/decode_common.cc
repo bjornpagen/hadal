@@ -46,27 +46,26 @@ template<class T>
 }
 
 template<Bounds B> [[nodiscard]] auto kind_of(Value<B>& value) -> Decoded<Kind> { return lift(value.kind()); }
-template<Bounds B> [[nodiscard]] auto text(Value<B>& value) -> Decoded<std::string> {
-	return lift(value.as_string()).transform([](std::string_view read) { return std::string{read}; });
+// The body reader owns unescaped bytes for this entire document. Only request and error fields escape the parse.
+[[nodiscard]] auto read_view(Body& value) -> Decoded<std::string_view> { return lift(value.as_string()); }
+[[nodiscard]] auto read_text(Body& value) -> Decoded<std::string> {
+	return read_view(value).transform([](std::string_view read) { return std::string{read}; });
+}
+[[nodiscard]] auto read_int(Body& value) -> Decoded<std::int64_t> { return lift(value.as_integer()); }
+[[nodiscard]] auto read_real(Body& value) -> Decoded<double> { return lift(value.as_real()); }
+
+template<class T>
+[[nodiscard]] auto read_flag(T yes, T no) {
+	return [yes, no](Body& value) { return lift(value.as_boolean()).transform([yes, no](bool flag) { return flag ? yes : no; }); };
 }
 
-inline constexpr auto read_text = [](Body& value) -> Decoded<std::string> { return text(value); };
-inline constexpr auto read_int = [](Body& value) -> Decoded<std::int64_t> { return lift(value.as_integer()); };
-inline constexpr auto read_real = [](Body& value) -> Decoded<double> { return lift(value.as_real()); };
-inline constexpr auto read_bool = [](Body& value) -> Decoded<bool> { return lift(value.as_boolean()); };
-
-template<class T, Bounds B, class Read>
-[[nodiscard]] auto nullable(Value<B>& value, Read const& read) -> Decoded<std::optional<T>> {
-	return kind_of(value).and_then([&](Kind kind) -> Decoded<std::optional<T>> {
-		if (kind == Kind::Null) {
-			return lift(value.as_null()).transform([] { return std::optional<T>{}; });
-		}
-		return read(value).transform([](T decoded) { return std::optional<T>{std::move(decoded)}; });
-	});
+template<class Action>
+[[nodiscard]] auto if_present(Body& value, Action const& action) -> Decoded<void> {
+	return kind_of(value).and_then([&](Kind kind) { return kind == Kind::Null ? lift(value.as_null()) : action(value); });
 }
 
-template<Bounds B, class Visit>
-[[nodiscard]] auto each_member(Value<B>& value, Visit const& visit) -> Decoded<void> {
+template<class Visit>
+[[nodiscard]] auto each_member(Body& value, Visit const& visit) -> Decoded<void> {
 	auto object = lift(value.as_object());
 	if (!object) {
 		return std::unexpected(object.error());
@@ -84,8 +83,8 @@ template<Bounds B, class Visit>
 	}
 }
 
-template<Bounds B, class Visit>
-[[nodiscard]] auto each_element(Value<B>& value, Visit const& visit) -> Decoded<void> {
+template<class Visit>
+[[nodiscard]] auto each_element(Body& value, Visit const& visit) -> Decoded<void> {
 	auto array = lift(value.as_array());
 	if (!array) {
 		return std::unexpected(array.error());
@@ -113,20 +112,10 @@ template<Bounds B, class Visit>
 }
 
 template<class T, class Read>
-[[nodiscard]] auto assign(std::optional<T>& slot, Body& value, Read const& read) -> Decoded<void> {
-	return read(value).transform([&slot](T decoded) { slot = std::move(decoded); });
-}
-
-template<class T, class Read>
 [[nodiscard]] auto assign_list(std::vector<T>& out, Body& value, Read const& read) -> Decoded<void> {
 	return each_element(value, [&](std::size_t, Body& element) {
 		return read(element).transform([&out](T decoded) { out.push_back(std::move(decoded)); });
 	});
-}
-
-template<class T, class Read>
-[[nodiscard]] auto assign_nullable_list(std::vector<T>& out, Body& value, Read const& read) -> Decoded<void> {
-	return kind_of(value).and_then([&](Kind kind) { return kind == Kind::Null ? lift(value.as_null()) : assign_list(out, value, read); });
 }
 
 template<class Action>
@@ -135,34 +124,39 @@ struct FieldRule {
 	Action action;
 };
 
-template<class T, class Read>
-[[nodiscard]] auto field(std::string_view name, std::optional<T>& slot, Read const& read) {
-	return FieldRule{.name = name, .action = [&slot, &read](Body& value) { return assign(slot, value, read); }};
+template<class Action>
+[[nodiscard]] auto on_field(std::string_view name, Action action) {
+	return FieldRule{.name = name, .action = std::move(action)};
+}
+
+template<class Action>
+[[nodiscard]] auto opt_on_field(std::string_view name, Action action) {
+	return on_field(name, [fn = std::move(action)](Body& value) { return if_present(value, fn); });
 }
 
 template<class T, class Read>
-[[nodiscard]] auto opt_field(std::string_view name, std::optional<T>& slot, Read const& read) {
-	return FieldRule{.name = name, .action = [&slot, &read](Body& value) {
-		                 return nullable<T>(value, read).transform([&slot](std::optional<T> decoded) { slot = std::move(decoded); });
-	                 }};
+[[nodiscard]] auto field(std::string_view name, T& slot, Read read) {
+	return on_field(name, [&slot, fn = std::move(read)](Body& value) {
+		return fn(value).transform([&slot](auto decoded) { slot = std::move(decoded); });
+	});
+}
+
+template<class T, class Read>
+[[nodiscard]] auto opt_field(std::string_view name, T& slot, Read read) {
+	return opt_on_field(name, field(name, slot, std::move(read)).action);
 }
 
 template<class T, class Read>
 [[nodiscard]] auto opt_list_field(std::string_view name, std::vector<T>& out, Read read) {
-	return FieldRule{.name = name, .action = [&out, fn = std::move(read)](Body& value) { return assign_nullable_list(out, value, fn); }};
+	return opt_on_field(name, [&out, fn = std::move(read)](Body& value) { return assign_list(out, value, fn); });
 }
 
 template<class T, class Read>
 [[nodiscard]] auto list_field(std::string_view name, std::optional<std::vector<T>>& slot, Read read) {
-	return FieldRule{.name = name, .action = [&slot, fn = std::move(read)](Body& value) {
-		                 auto list = std::vector<T>{};
-		                 return assign_list(list, value, fn).transform([&slot, &list] { slot = std::move(list); });
-	                 }};
-}
-
-template<class Action>
-[[nodiscard]] auto on_field(std::string_view name, Action action) {
-	return FieldRule{.name = name, .action = std::move(action)};
+	return field(name, slot, [fn = std::move(read)](Body& value) {
+		auto list = std::vector<T>{};
+		return assign_list(list, value, fn).transform([&list] { return std::move(list); });
+	});
 }
 
 inline constexpr auto reject_unknown = [](std::string_view, Body&) -> Decoded<void> { return refuse(Violation::UnknownField); };
@@ -187,7 +181,7 @@ template<class Fallback, class... Rules>
 }
 
 template<class Fallback, class... Rules>
-[[nodiscard]] auto read_deferred(Body& value, std::vector<std::string>& seen, Fallback const& fallback, Rules const&... rules) -> Decoded<void> {
+[[nodiscard]] auto read_deferred(Body& value, std::vector<std::string_view>& seen, Fallback const& fallback, Rules const&... rules) -> Decoded<void> {
 	return each_member(value, [&](std::string_view name, Body& member) {
 		seen.emplace_back(name);
 		return dispatch_member(name, member, fallback, rules...);
@@ -200,12 +194,15 @@ template<class T>
 }
 
 template<class Fallback, class... Rules>
-[[nodiscard]] auto read_typed(Body& value, std::vector<std::string>& seen, Fallback const& fallback, Rules const&... rules) -> Decoded<std::string> {
-	auto type = std::optional<std::string>{};
-	return read_deferred(value, seen, fallback, field("type", type, read_text), rules...).and_then([&] { return require(type, "type"); });
+[[nodiscard]] auto read_typed(Body& value, std::vector<std::string_view>& seen, Fallback const& fallback, Rules const&... rules)
+    -> Decoded<std::string_view> {
+	auto type = std::optional<std::string_view>{};
+	return read_deferred(value, seen, fallback, field("type", type, read_view), rules...).and_then([&] { return require(type, "type"); });
 }
 
-[[nodiscard]] auto check_allowed(std::span<std::string const> seen, std::span<std::string_view const> allowed) -> Decoded<void> {
+using Keys = std::span<std::string_view const>;
+
+[[nodiscard]] auto check_allowed(Keys seen, Keys allowed) -> Decoded<void> {
 	for (auto const& name : seen) {
 		if (!std::ranges::contains(allowed, name)) {
 			return refuse_at(name, Violation::UnknownField);
@@ -214,27 +211,17 @@ template<class Fallback, class... Rules>
 	return {};
 }
 
-[[nodiscard]] auto schema_of(Body& value) -> Decoded<std::optional<JsonText>> {
-	return nullable<JsonText>(value, [](Body& inner) -> Decoded<JsonText> {
-		return kind_of(inner).and_then([&inner](Kind kind) -> Decoded<JsonText> {
-			return kind == Kind::Object ? lift(inner.capture()) : refuse(WrongShape{.expected = Expected::Object, .found = kind});
-		});
+inline constexpr auto capture_object = []<Bounds B>(Value<B>& value) -> Decoded<JsonText> {
+	return kind_of(value).and_then([&value](Kind kind) -> Decoded<JsonText> {
+		return kind == Kind::Object ? lift(value.capture()) : refuse(WrongShape{.expected = Expected::Object, .found = kind});
 	});
-}
+};
 
-[[nodiscard]] auto any_boolean(Body& value) -> Decoded<void> {
-	return nullable<bool>(value, read_bool).transform([](std::optional<bool>) {});
-}
-
-/** Parses a stringified JSON object (function call `arguments`) under `fragment_bounds`, kept verbatim. */
+/** Parses a stringified JSON object (function call arguments) under fragment bounds, kept verbatim. */
 [[nodiscard]] auto parse_arguments(Body& value, Fragments& fragments) -> Decoded<JsonText> {
-	return text(value)
-	    .and_then([&fragments](std::string const& written) { return lift(fragments.read_copy(written)); })
-	    .and_then([](Value<fragment_bounds> root) -> Decoded<JsonText> {
-		    return kind_of(root).and_then([&root](Kind kind) -> Decoded<JsonText> {
-			    return kind == Kind::Object ? lift(root.capture()) : refuse(WrongShape{.expected = Expected::Object, .found = kind});
-		    });
-	    })
+	return read_view(value)
+	    .and_then([&fragments](std::string_view written) { return lift(fragments.read_copy(written)); })
+	    .and_then([](Value<fragment_bounds> root) { return capture_object(root); })
 	    .and_then([&fragments](JsonText held) {
 		    return lift(fragments.finish()).transform([out = std::move(held)] mutable { return std::move(out); });
 	    });
@@ -258,60 +245,43 @@ inline constexpr auto neutral_words = std::array<NeutralWords, 6>{{
     {.kind = Neutral::AllTurns, .first = "auto", .second = "all_turns"},
 }};
 
-template<Bounds B>
-[[nodiscard]] auto holds_neutral(Value<B>& value, Neutral wanted) -> Decoded<bool> {
+[[nodiscard]] auto holds_neutral(Body& value, Neutral wanted) -> Decoded<bool> {
 	if (auto const words = std::ranges::find(neutral_words, wanted, &NeutralWords::kind); words != neutral_words.end()) {
-		return text(value).transform([words](std::string const& s) { return s == words->first || (!words->second.empty() && s == words->second); });
+		return read_view(value).transform([words](std::string_view s) { return s == words->first || (!words->second.empty() && s == words->second); });
 	}
 	switch (wanted) {
 	case Neutral::Null:
 	case Neutral::Deprecated:
 		return false;
 	case Neutral::AnyString:
-		return text(value).transform([](std::string const&) { return true; });
+		return read_view(value).transform([](std::string_view) { return true; });
 	case Neutral::False:
 		return lift(value.as_boolean()).transform([](bool flag) { return !flag; });
 	case Neutral::True:
 		return lift(value.as_boolean());
 	case Neutral::Zero:
-		return lift(value.as_real()).transform([](double number) { return number == 0.0; });
+		return read_real(value).transform([](double number) { return number == 0.0; });
 	case Neutral::One:
-		return lift(value.as_integer()).transform([](std::int64_t count) { return count == 1; });
-	case Neutral::EmptyArray: {
-		auto empty = true;
-		auto const ok = each_element(value, [&empty](std::size_t, Value<B>&) -> Decoded<void> { empty = false; return {}; });
-		return ok ? Decoded<bool>{empty} : std::unexpected(ok.error());
-	}
-	case Neutral::DirectCaller: {
-		auto direct = false;
-		auto other = false;
-		auto const ok = each_member(value, [&](std::string_view name, Value<B>& m) -> Decoded<void> {
-			if (name != "type") {
-				other = true;
-				return {};
-			}
-			auto const type = text(m);
-			if (!type) {
-				return std::unexpected(type.error());
-			}
-			direct = *type == "direct";
-			return {};
-		});
-		return ok ? Decoded<bool>{direct && !other} : std::unexpected(ok.error());
-	}
+		return read_int(value).transform([](std::int64_t count) { return count == 1; });
+	case Neutral::EmptyArray:
+	case Neutral::DirectCaller:
 	case Neutral::DirectCallers: {
-		auto direct = std::size_t{0};
-		auto other = false;
-		auto const ok = each_element(value, [&](std::size_t, Value<B>& elem) -> Decoded<void> {
-			auto const caller = text(elem);
-			if (!caller) {
-				return std::unexpected(caller.error());
-			}
-			direct += *caller == "direct" ? 1 : 0;
-			other = other || *caller != "direct";
-			return {};
-		});
-		return ok ? Decoded<bool>{direct > 0 && !other} : std::unexpected(ok.error());
+		struct Counts { std::size_t total; std::size_t direct; };
+		auto counts = Counts{};
+		// Scan the whole container so a malformed caller wins over a non-neutral value.
+		auto const read_caller = [&counts](Body& item) {
+			return read_view(item).transform([&counts](std::string_view caller) { counts.direct += caller == "direct" ? 1 : 0; });
+		};
+		if (wanted == Neutral::DirectCaller) {
+			return each_member(value, [&](std::string_view name, Body& member) {
+				++counts.total;
+				return name == "type" ? read_caller(member) : Decoded<void>{};
+			}).transform([&counts] { return counts.total == 1 && counts.direct == 1; });
+		}
+		return each_element(value, [&](std::size_t, Body& item) {
+			++counts.total;
+			return wanted == Neutral::DirectCallers ? read_caller(item) : Decoded<void>{};
+		}).transform([&counts, wanted] { return wanted == Neutral::EmptyArray ? counts.total == 0 : counts.total != 0 && counts.direct == counts.total; });
 	}
 	case Neutral::Completed:
 	case Neutral::Medium:
@@ -324,20 +294,12 @@ template<Bounds B>
 	std::unreachable();
 }
 
-template<Bounds B>
-[[nodiscard]] auto neutral(Value<B>& value, Neutral wanted) -> Decoded<void> {
-	auto const kind = kind_of(value);
-	if (!kind) {
-		return std::unexpected(kind.error());
-	}
-	if (*kind == Kind::Null) {
-		return lift(value.as_null());
-	}
-	auto const holds = holds_neutral(value, wanted);
-	if (!holds) {
-		return std::unexpected(holds.error());
-	}
-	return *holds ? Decoded<void>{} : refuse(wanted == Neutral::Deprecated ? Violation::Deprecated : Violation::Unsupported);
+[[nodiscard]] auto neutral(Body& value, Neutral wanted) -> Decoded<void> {
+	return if_present(value, [wanted](Body& member) {
+		return holds_neutral(member, wanted).and_then([wanted](bool holds) -> Decoded<void> {
+			return holds ? Decoded<void>{} : refuse(wanted == Neutral::Deprecated ? Violation::Deprecated : Violation::Unsupported);
+		});
+	});
 }
 
 enum class UnknownPolicy : std::uint8_t { Reject, Defer };
@@ -371,7 +333,7 @@ inline constexpr auto unsupported_choice_types = std::to_array<std::string_view>
 enum class ApiDialect : std::uint8_t { Responses, Chat };
 
 [[nodiscard]] auto decode_effort(Body& value, ApiDialect dialect) -> Decoded<Effort> {
-	return text(value).and_then([dialect](std::string const& read) -> Decoded<Effort> {
+	return read_view(value).and_then([dialect](std::string_view read) -> Decoded<Effort> {
 		if (dialect == ApiDialect::Chat && read == "off") {
 			return Effort::None;
 		}
@@ -398,19 +360,19 @@ struct NamedSchemaDraft {
 	std::optional<JsonText> schema;
 };
 
-[[nodiscard]] auto decode_named_schema(Body& value, std::string_view schema_key) -> Decoded<NamedSchemaDraft> {
-	auto draft = NamedSchemaDraft{};
-	return read_object(
-	           value, reject_unknown, field("name", draft.name, read_text), opt_field("description", draft.description, read_text),
-	           on_field(schema_key, [&](Body& m) { return schema_of(m).transform([&](std::optional<JsonText> s) { draft.schema = std::move(s); }); }),
-	           on_field("strict", any_boolean))
-	    .transform([&draft] { return std::move(draft); });
+template<class Fallback>
+[[nodiscard]] auto named_schema_fallback(NamedSchemaDraft& draft, std::string_view schema_key, Fallback fallback) {
+	return [&draft, schema_key, fallback](std::string_view name, Body& member) {
+		return dispatch_member(name, member, fallback, field("name", draft.name, read_text), opt_field("description", draft.description, read_text),
+		                       opt_field(schema_key, draft.schema, capture_object),
+		                       opt_on_field("strict", [](Body& m) { return lift(m.as_boolean()).transform([](bool) {}); }));
+	};
 }
 
 [[nodiscard]] auto decode_tool_choice(Body& value, ApiDialect dialect) -> Decoded<ToolChoice> {
 	return kind_of(value).and_then([&](Kind kind) -> Decoded<ToolChoice> {
 		if (kind == Kind::String) {
-			return text(value).and_then([](std::string const& mode) -> Decoded<ToolChoice> {
+			return read_view(value).and_then([](std::string_view mode) -> Decoded<ToolChoice> {
 				auto const parsed = tool_choice_names.parse(mode);
 				return parsed ? Decoded<ToolChoice>{*parsed} : refuse(Violation::UnknownValue);
 			});
@@ -419,50 +381,39 @@ struct NamedSchemaDraft {
 			return refuse(WrongShape{.expected = Expected::ToolChoice, .found = kind});
 		}
 		auto name = std::optional<std::string>{};
-		auto nested_fn = std::optional<std::optional<std::string>>{};
-		auto seen = std::vector<std::string>{};
-		auto const read_nested = [&](Body& m) -> Decoded<void> {
-			auto inner = std::optional<std::string>{};
-			return read_object(m, reject_unknown, field("name", inner, read_text)).transform([&] { nested_fn = std::move(inner); });
-		};
+		auto seen = std::vector<std::string_view>{};
+		auto const read_nested = [&name](Body& m) { return read_object(m, reject_unknown, field("name", name, read_text)); };
 		auto const typed = dialect == ApiDialect::Responses ? read_typed(value, seen, defer_unknown, field("name", name, read_text))
 		                                                    : read_typed(value, seen, defer_unknown, on_field("function", read_nested));
-		return typed.and_then([&](std::string const& checked_type) -> Decoded<ToolChoice> {
+		return typed.and_then([&](std::string_view checked_type) -> Decoded<ToolChoice> {
 			auto const is_fn = checked_type == "function";
 			if (!is_fn && (dialect != ApiDialect::Responses || checked_type != "custom")) {
 				return refuse_type(unsupported_choice_types, checked_type);
 			}
 			auto constexpr resp_fields = std::to_array<std::string_view>({"type", "name"});
 			auto constexpr chat_fields = std::to_array<std::string_view>({"type", "function"});
-			if (auto const ok = check_allowed(seen, dialect == ApiDialect::Responses ? std::span<std::string_view const>{resp_fields}
-			                                                                         : std::span<std::string_view const>{chat_fields});
-			    !ok) {
+			if (auto const ok = check_allowed(seen, dialect == ApiDialect::Responses ? Keys{resp_fields} : Keys{chat_fields}); !ok) {
 				return std::unexpected(ok.error());
 			}
-			if (dialect == ApiDialect::Chat) {
-				return require(nested_fn, "function").and_then([](std::optional<std::string> fn) -> Decoded<ToolChoice> {
-					return fn ? Decoded<ToolChoice>{ForcedFunction{.name = std::move(*fn)}} : refuse_nested("function", "name", Violation::MissingField);
-				});
+			if (dialect == ApiDialect::Chat && !std::ranges::contains(seen, "function")) {
+				return refuse_at("function", Violation::MissingField);
 			}
-			return require(name, "name").transform([is_fn](std::string req_name) -> ToolChoice {
-				return is_fn ? ToolChoice{ForcedFunction{.name = std::move(req_name)}} : ToolChoice{ForcedCustom{.name = std::move(req_name)}};
-			});
+			if (!name) {
+				return dialect == ApiDialect::Chat ? refuse_nested("function", "name", Violation::MissingField)
+				                                   : refuse_at("name", Violation::MissingField);
+			}
+			return is_fn ? ToolChoice{ForcedFunction{.name = std::move(*name)}} : ToolChoice{ForcedCustom{.name = std::move(*name)}};
 		});
 	});
 }
 
 [[nodiscard]] auto decode_text_format(Body& value, ApiDialect dialect) -> Decoded<TextFormat> {
-	auto flat = NamedSchemaDraft{};
-	auto nested = std::optional<NamedSchemaDraft>{};
-	auto seen = std::vector<std::string>{};
-	auto const read_nested = [](Body& inner) { return decode_named_schema(inner, "schema"); };
-	auto const typed =
-	    dialect == ApiDialect::Responses
-	        ? read_typed(value, seen, defer_unknown, field("name", flat.name, read_text), opt_field("description", flat.description, read_text),
-	                     on_field("schema", [&](Body& m) { return schema_of(m).transform([&](std::optional<JsonText> s) { flat.schema = std::move(s); }); }),
-	                     on_field("strict", any_boolean))
-	        : read_typed(value, seen, defer_unknown, field("json_schema", nested, read_nested));
-	return typed.and_then([&](std::string const& checked_type) -> Decoded<TextFormat> {
+	auto draft = NamedSchemaDraft{};
+	auto seen = std::vector<std::string_view>{};
+	auto const read_nested = [&draft](Body& inner) { return each_member(inner, named_schema_fallback(draft, "schema", reject_unknown)); };
+	auto const typed = dialect == ApiDialect::Responses ? read_typed(value, seen, named_schema_fallback(draft, "schema", defer_unknown))
+	                                                    : read_typed(value, seen, defer_unknown, on_field("json_schema", read_nested));
+	return typed.and_then([&](std::string_view checked_type) -> Decoded<TextFormat> {
 		auto const mode = text_format_names.parse(checked_type);
 		if (!mode && checked_type != "json_schema") {
 			return refuse_at("type", Violation::UnknownValue);
@@ -470,30 +421,49 @@ struct NamedSchemaDraft {
 		auto constexpr mode_fields = std::to_array<std::string_view>({"type"});
 		auto constexpr resp_fields = std::to_array<std::string_view>({"type", "name", "description", "schema", "strict"});
 		auto constexpr chat_fields = std::to_array<std::string_view>({"type", "json_schema"});
-		auto const allowed = mode ? std::span<std::string_view const>{mode_fields}
-		                          : (dialect == ApiDialect::Responses ? std::span<std::string_view const>{resp_fields}
-		                                                              : std::span<std::string_view const>{chat_fields});
+		auto const allowed = mode ? Keys{mode_fields} : (dialect == ApiDialect::Responses ? Keys{resp_fields} : Keys{chat_fields});
 		if (auto const ok = check_allowed(seen, allowed); !ok) {
 			return std::unexpected(ok.error());
 		}
 		if (mode) {
 			return *mode;
 		}
-		auto schema = dialect == ApiDialect::Chat ? require(nested, "json_schema") : Decoded<NamedSchemaDraft>{std::move(flat)};
-		return std::move(schema).and_then([dialect](NamedSchemaDraft draft) -> Decoded<TextFormat> {
-			auto const missing = [dialect](std::string_view key) {
-				return dialect == ApiDialect::Chat ? refuse_nested("json_schema", key, Violation::MissingField)
-				                                   : refuse_at(key, Violation::MissingField);
-			};
-			if (!draft.name) {
-				return missing("name");
-			}
-			if (!draft.schema) {
-				return missing("schema");
-			}
-			return JsonSchemaFormat{.name = std::move(*draft.name), .description = std::move(draft.description), .schema = std::move(*draft.schema)};
-		});
+		if (dialect == ApiDialect::Chat && !std::ranges::contains(seen, "json_schema")) {
+			return refuse_at("json_schema", Violation::MissingField);
+		}
+		if (!draft.name || !draft.schema) {
+			auto const missing = draft.name ? std::string_view{"schema"} : std::string_view{"name"};
+			return dialect == ApiDialect::Chat ? refuse_nested("json_schema", missing, Violation::MissingField)
+			                                   : refuse_at(missing, Violation::MissingField);
+		}
+		return JsonSchemaFormat{.name = std::move(*draft.name), .description = std::move(draft.description), .schema = std::move(*draft.schema)};
 	});
+}
+
+template<ApiDialect Dialect, class Request, class ToolReader, class Fallback, class... Rules>
+[[nodiscard]] auto read_request(Body& root, Request& request, ToolReader tool, Fallback const& fallback, Rules const&... rules)
+    -> Decoded<std::optional<IncludeUsage>> {
+	request.tool_choice = ToolChoiceMode::Auto;
+	request.format = TextFormatMode::Text;
+	request.effort = Effort::High;
+	request.delivery = Delivery::Whole;
+	auto options = std::optional<IncludeUsage>{};
+	auto const read_options = [](Body& value) {
+		auto const obfuscation = on_field("include_obfuscation", [](Body& m) { return neutral(m, Neutral::False); });
+		if constexpr (Dialect == ApiDialect::Chat) {
+			auto usage = IncludeUsage::No;
+			return read_object(value, reject_unknown, obfuscation, opt_field("include_usage", usage, read_flag(IncludeUsage::Yes, IncludeUsage::No)))
+			    .transform([&usage] { return usage; });
+		} else {
+			return read_object(value, reject_unknown, obfuscation).transform([] { return IncludeUsage::No; });
+		}
+	};
+	return read_object(root, fallback, field("model", request.model, read_text), opt_list_field("tools", request.tools, tool),
+	                   opt_field("tool_choice", request.tool_choice, [](Body& m) { return decode_tool_choice(m, Dialect); }),
+	                   opt_field("temperature", request.temperature, read_real), opt_field("top_p", request.top_p, read_real),
+	                   opt_field("stream", request.delivery, read_flag(Delivery::Stream, Delivery::Whole)),
+	                   opt_field("stream_options", options, read_options), rules...)
+	    .transform([&options] { return options; });
 }
 
 /** Shared owning body + fragment reader backing both `RequestDecoder` and `ChatRequestDecoder`. */

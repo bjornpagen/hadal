@@ -107,16 +107,15 @@ export template<Bounds B, NumberPolicy P>
 			return value.as_string().transform([](std::string_view read) { return DomValue{.held = std::string{read}}; });
 		case Kind::Array: {
 			auto elements = DomArray{};
-			return walk_array(value, [&](Value<B>& elem) {
+			return walk(value.as_array(), [&](Value<B>& elem) {
 				return parse_dom(std::move(elem), numbers).transform([&](DomValue parsed) { elements.push_back(std::move(parsed)); });
 			}).transform([&] { return DomValue{.held = std::move(elements)}; });
 		}
 		case Kind::Object: {
 			auto members = DomObject{};
-			return walk_object(value, [&](std::string_view key, Value<B>& member) {
-				auto name = std::string{key};
-				return parse_dom(std::move(member), numbers).transform([&](DomValue parsed) {
-					members.members.push_back(DomMember{.name = std::move(name), .value = std::move(parsed)});
+			return walk(value.as_object(), [&](Member<B>& member) {
+				return parse_dom(std::move(member.value), numbers).transform([&](DomValue parsed) {
+					members.members.push_back(DomMember{.name = std::string{member.name}, .value = std::move(parsed)});
 				});
 			}).transform([&] { return DomValue{.held = std::move(members)}; });
 		}

@@ -69,10 +69,10 @@ public:
 
 	/** Validates the entire value recursively under `B` and captures its exact text. */
 	[[nodiscard]] auto capture() -> core::Result<JsonText, ReadError> {
-		auto const text = reader_.text();
+		auto const text = reader_.text_;
 		return lift_parse(value_.offset(text)).and_then([this, text](std::size_t begin) -> core::Result<JsonText, ReadError> {
 			return check(*this).transform([this, text, begin] {
-				auto const end = reader_.offset();
+				auto const end = reader_.parser_->offset();
 				core::invariant(begin <= end && end <= text.size());
 				auto const written = text.substr(begin, end - begin);
 				return JsonText{written.substr(0, written.find_last_not_of(" \t\n\r") + 1)};
@@ -246,8 +246,6 @@ private:
 	friend class Object<B>;
 	friend class Value<B>;
 
-	[[nodiscard]] auto text() const -> std::string_view { return text_; }
-	[[nodiscard]] auto offset() const -> std::size_t { return parser_->offset(); }
 	explicit Reader(std::unique_ptr<simdjson::Parser> parser) : parser_{std::move(parser)}, names_(B.depth + 1) {}
 
 	std::unique_ptr<simdjson::Parser> parser_;
@@ -256,33 +254,16 @@ private:
 	std::vector<std::unordered_set<std::string_view>> names_;
 };
 
-template<Bounds B, class Visit>
-    requires Enforceable<B>
-[[nodiscard]] auto walk_array(Value<B>& value, Visit const& visit) -> core::Result<void, ReadError> {
-	return value.as_array().and_then([&visit](Array<B> array) -> core::Result<void, ReadError> {
+template<class Cursor, class Visit>
+[[nodiscard]] auto walk(core::Result<Cursor, ReadError> opened, Visit const& visit) -> core::Result<void, ReadError> {
+	return opened.and_then([&visit](Cursor& cursor) -> core::Result<void, ReadError> {
 		while (true) {
-			auto elem = array.next();
-			if (!elem || !*elem) {
-				return elem ? core::Result<void, ReadError>{} : std::unexpected(elem.error());
+			auto item = cursor.next();
+			if (!item || !*item) {
+				return item ? core::Result<void, ReadError>{} : std::unexpected(item.error());
 			}
-			if (auto const ok = visit(**elem); !ok) {
-				return ok;
-			}
-		}
-	});
-}
-
-template<Bounds B, class Visit>
-    requires Enforceable<B>
-[[nodiscard]] auto walk_object(Value<B>& value, Visit const& visit) -> core::Result<void, ReadError> {
-	return value.as_object().and_then([&visit](Object<B> object) -> core::Result<void, ReadError> {
-		while (true) {
-			auto member = object.next();
-			if (!member || !*member) {
-				return member ? core::Result<void, ReadError>{} : std::unexpected(member.error());
-			}
-			auto& entry = **member;
-			if (auto const ok = visit(entry.name, entry.value); !ok) {
+			auto& entry = **item;
+			if (auto const ok = visit(entry); !ok) {
 				return ok;
 			}
 		}
@@ -307,9 +288,9 @@ auto check(Value<B> value) -> core::Result<void, ReadError> {
 		case Kind::String:
 			return drop(value.as_string());
 		case Kind::Array:
-			return walk_array(value, [](Value<B>& elem) { return check(std::move(elem)); });
+			return walk(value.as_array(), [](Value<B>& elem) { return check(std::move(elem)); });
 		case Kind::Object:
-			return walk_object(value, [](std::string_view, Value<B>& member) { return check(std::move(member)); });
+			return walk(value.as_object(), [](Member<B>& member) { return check(std::move(member.value)); });
 		}
 		std::unreachable();
 	});

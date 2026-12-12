@@ -13,7 +13,7 @@ import :tokens;
 
 namespace engine::grammar {
 
-export enum class MatchFault : std::uint8_t { Refused, Ended, UnknownToken, LexerTooLarge, RowTooLarge };
+export enum class MatchFault : std::uint8_t { Refused, Ended, UnknownToken, LexerTooLarge, RowTooLarge, NoContinuation };
 
 export struct [[nodiscard]] MatchError {
 	MatchFault fault;
@@ -21,7 +21,7 @@ export struct [[nodiscard]] MatchError {
 	[[nodiscard]] constexpr auto retry() const -> core::Retry {
 		switch (fault) {
 		case MatchFault::Refused: case MatchFault::Ended: case MatchFault::UnknownToken:
-		case MatchFault::LexerTooLarge: case MatchFault::RowTooLarge:
+		case MatchFault::LexerTooLarge: case MatchFault::RowTooLarge: case MatchFault::NoContinuation:
 			return core::Retry::Permanent;
 		}
 		std::unreachable();
@@ -47,20 +47,15 @@ auto copy_rows_u32(std::span<std::uint32_t> dst, std::span<std::uint64_t const> 
 	}
 }
 
-auto sync_identity_rows(std::span<std::uint64_t> rows, std::span<std::uint32_t> rows_u32,
-                        std::span<std::uint64_t const> tokens) noexcept -> void {
-	constexpr auto half_max = std::numeric_limits<std::size_t>::max() / 2;
-	auto const n = tokens.size();
-	auto const m = rows.size();
-	auto const u = rows_u32.size();
-	[[assume(n <= m && m <= half_max && u == m * 2)]];
-	for (auto i = std::size_t{0}; i < n; ++i) { rows[i] = tokens[i]; }
-	for (auto i = n; i < m; ++i) { rows[i] = 0; }
-	for (auto i = std::size_t{0}; i < m; ++i) {
-		auto const word = rows[i];
-		rows_u32[i * 2] = static_cast<std::uint32_t>(word);
-		rows_u32[(i * 2) + 1] = static_cast<std::uint32_t>(word >> 32U);
+[[nodiscard]] inline auto single_token(std::span<std::uint64_t const> tokens) noexcept -> std::optional<Token> {
+	auto found = std::optional<Token>{};
+	for (auto i = std::size_t{0}; i < tokens.size(); ++i) {
+		auto const word = tokens[i];
+		if (word == 0) { continue; }
+		if (found || (word & (word - 1)) != 0) { return std::nullopt; }
+		found = static_cast<Token>((i * 64) + static_cast<std::size_t>(std::countr_zero(word)));
 	}
+	return found;
 }
 
 /** Borrowed mask bitsets in token-id order, 64-bit row order, and 32-bit warp-broadcast row order. */
@@ -72,22 +67,17 @@ export struct MaskView {
 	[[nodiscard]] auto allows(Token token) const noexcept -> bool { return bit_set(tokens, token); }
 	[[nodiscard]] auto allows_row(std::uint32_t row) const noexcept -> bool { return bit_set(rows, row); }
 
+	[[nodiscard]] auto empty() const noexcept -> bool {
+		return std::ranges::all_of(tokens, [](auto word) { return word == 0; });
+	}
+
 	[[nodiscard]] auto count() const noexcept -> std::size_t {
 		auto total = std::size_t{0};
 		for (auto const word : tokens) { total += static_cast<std::size_t>(std::popcount(word)); }
 		return total;
 	}
 
-	[[nodiscard]] auto sole_token() const noexcept -> std::optional<Token> {
-		auto found = std::optional<Token>{};
-		for (auto i = std::size_t{0}; i < tokens.size(); ++i) {
-			auto const word = tokens[i];
-			if (word == 0) { continue; }
-			if (found || (word & (word - 1)) != 0) { return std::nullopt; }
-			found = static_cast<Token>((i * 64) + static_cast<std::size_t>(std::countr_zero(word)));
-		}
-		return found;
-	}
+	[[nodiscard]] auto sole_token() const noexcept -> std::optional<Token> { return single_token(tokens); }
 };
 
 enum class Phase : std::uint8_t { Open, Ended };
@@ -105,13 +95,13 @@ public:
 		if (vocabulary.ends_with(token)) {
 			if (!parser_.accepting(grammar_, committed_)) { return std::unexpected(MatchError{.fault = MatchFault::Refused}); }
 			history_.push_back(committed_);
-			byte_history_.push_back(committed_bytes_.size());
 			phase_ = Phase::Ended;
 			mask_state_ = MaskState::Stale;
 			return {};
 		}
 		auto const bytes = vocabulary.bytes(token);
 		if (!bytes) { return std::unexpected(MatchError{.fault = MatchFault::UnknownToken}); }
+		if (!accepts_prefix(vocabulary, bytes->front())) { return std::unexpected(MatchError{.fault = MatchFault::Refused}); }
 		auto position = committed_;
 		for (auto const letter : *bytes) {
 			auto const next = parser_.advance(grammar_, position, std::bit_cast<std::uint8_t>(letter));
@@ -120,8 +110,8 @@ public:
 			position = *next;
 		}
 		history_.push_back(committed_);
-		byte_history_.push_back(committed_bytes_.size());
 		committed_bytes_.append(*bytes);
+		if (vocabulary.is_control(bytes->front())) { committed_bytes_[committed_.byte_offset] = '<'; }
 		committed_ = position;
 		mask_state_ = MaskState::Stale;
 		return {};
@@ -132,8 +122,7 @@ public:
 		if (tokens == 0) { return; }
 		committed_ = history_[history_.size() - tokens];
 		history_.resize(history_.size() - tokens);
-		committed_bytes_.resize(byte_history_[byte_history_.size() - tokens]);
-		byte_history_.resize(byte_history_.size() - tokens);
+		committed_bytes_.resize(committed_.byte_offset);
 		phase_ = Phase::Open;
 		mask_state_ = MaskState::Stale;
 		parser_.truncate(committed_.top);
@@ -146,52 +135,44 @@ public:
 	[[nodiscard]] auto peak_row_items() const -> std::size_t { return parser_.peak_row_items(); }
 
 	[[nodiscard]] auto mask(Vocabulary const& vocabulary) -> core::Result<MaskView, MatchError> {
-		if (++mask_gen_ == 0) {
-			for (auto& entry : first_byte_) { entry.gen = 0; }
-			mask_gen_ = 1;
-		}
 		auto const identity = vocabulary.row_map() == RowMap::Identity;
-		if (identity) { fill_mask<RowMap::Identity>(vocabulary); }
-		else { fill_mask<RowMap::Permuted>(vocabulary); }
-		if (auto const fault = health()) { mask_state_ = MaskState::Stale; return std::unexpected(*fault); }
-		if (identity) { sync_identity_rows(bits_.rows, rows_u32_, bits_.tokens); }
-		else { copy_rows_u32(rows_u32_, bits_.rows); }
+		auto const fault = identity ? fill_mask<RowMap::Identity>(vocabulary) : fill_mask<RowMap::Permuted>(vocabulary);
+		if (fault) { mask_state_ = MaskState::Stale; return std::unexpected(*fault); }
+		if (identity) { std::ranges::fill(std::ranges::copy(bits_.tokens, bits_.rows.begin()).out, bits_.rows.end(), 0); }
+		copy_rows_u32(rows_u32_, bits_.rows);
 		mask_state_ = MaskState::Fresh;
-		return current_view();
+		return MaskView{.tokens = bits_.tokens, .rows = bits_.rows, .rows_u32 = rows_u32_};
 	}
 
 	/** Grammar Jump-Forward: discovers up to `max_tokens` forced single-choice tokens without mutating state. */
 	[[nodiscard]] auto forced_chain(Vocabulary const& vocabulary, std::size_t max_tokens) -> core::Result<std::vector<Token>, MatchError> {
-		enum class Snapshot : std::uint8_t { None, Saved };
 		auto chain = std::vector<Token>{};
-		auto snapshot = Snapshot::None;
 		auto error = std::optional<MatchError>{};
-		while (chain.size() < max_tokens && phase_ == Phase::Open && !parser_.accepting(grammar_, committed_)) {
-			if (mask_state_ == MaskState::Stale) {
-				if (auto const refreshed = mask(vocabulary); !refreshed) { error = refreshed.error(); break; }
+		while (chain.size() < max_tokens && phase_ == Phase::Open) {
+			auto const done = parser_.accepting(grammar_, committed_);
+			error = health();
+			if (error || done) { break; }
+			if (!chain.empty()) {
+				// Lookahead only needs token IDs. Preserve the anchor rows even for a permuted vocabulary.
+				probe_tokens_.resize(bits_.tokens.size());
+				std::swap(bits_.tokens, probe_tokens_);
+				error = fill_mask<RowMap::Identity>(vocabulary);
+				std::swap(bits_.tokens, probe_tokens_);
+				if (error) { break; }
+			} else if (mask_state_ == MaskState::Stale) {
+				if (auto const anchor = mask(vocabulary); !anchor) { return std::unexpected(anchor.error()); }
 			}
-			auto const sole = current_view().sole_token();
+			auto const sole = single_token(chain.empty() ? bits_.tokens : probe_tokens_);
 			if (!sole || vocabulary.ends_with(*sole)) { break; }
-			if (snapshot == Snapshot::None) {
-				if (saved_bits_.tokens.empty()) {
-					saved_bits_ = Bits::sized(layout_);
-					saved_u32_.resize(rows_u32_.size(), 0);
-				}
-				saved_bits_.copy_from(bits_);
-				std::ranges::copy(rows_u32_, saved_u32_.begin());
-				chain.reserve(max_tokens);
-				snapshot = Snapshot::Saved;
-			}
 			if (auto const stepped = advance(vocabulary, *sole); !stepped) { error = stepped.error(); break; }
 			chain.push_back(*sole);
 		}
-		if (snapshot == Snapshot::Saved) {
+		if (!chain.empty()) {
 			rollback(chain.size());
-			std::swap(bits_, saved_bits_);
-			std::swap(rows_u32_, saved_u32_);
 			mask_state_ = MaskState::Fresh;
 		}
-		return error ? core::Result<std::vector<Token>, MatchError>{std::unexpected(*error)} : chain;
+		if (error) { return std::unexpected(*error); }
+		return chain;
 	}
 
 	[[nodiscard]] auto allows(Token token) const noexcept -> bool {
@@ -218,12 +199,15 @@ public:
 
 private:
 	Matcher(Grammar grammar, Layout layout)
-	    : grammar_{std::move(grammar)}, parser_{grammar_}, layout_{layout}, bits_{Bits::sized(layout)}, rows_u32_(bits_.rows.size() * 2, 0) {
+	    : grammar_{std::move(grammar)}, parser_{grammar_}, bits_{Bits::sized(layout)}, rows_u32_(bits_.rows.size() * 2, 0) {
 		committed_ = parser_.begin(grammar_);
 		frames_.reserve(64);
 	}
 
-	[[nodiscard]] auto current_view() const noexcept -> MaskView { return {.tokens = bits_.tokens, .rows = bits_.rows, .rows_u32 = rows_u32_}; }
+	// Byte complements may accept the private encoding of a control ID. Only the reply grammar names those IDs.
+	[[nodiscard]] auto accepts_prefix(Vocabulary const& vocabulary, char first) const -> bool {
+		return grammar_.alphabet() == Alphabet::Reply || !vocabulary.is_control(first);
+	}
 
 	[[nodiscard]] auto health() const -> std::optional<MatchError> {
 		if (parser_.lexer().exhaustion() == Exhaustion::Exhausted) { return MatchError{.fault = MatchFault::LexerTooLarge}; }
@@ -250,15 +234,21 @@ private:
 	}
 
 	template<RowMap Map>
-	auto fill_mask(Vocabulary const& vocabulary) -> void {
+	[[nodiscard]] auto fill_mask(Vocabulary const& vocabulary) -> std::optional<MatchError> {
+		if (++mask_gen_ == 0) {
+			for (auto& entry : first_byte_) { entry.gen = 0; }
+			mask_gen_ = 1;
+		}
 		if constexpr (Map == RowMap::Identity) { bits_.clear_tokens(); }
 		else { bits_.clear(); }
-		if (phase_ != Phase::Open) { return; }
-		if (parser_.accepting(grammar_, committed_)) {
-			for (auto const end : vocabulary.ends()) { set_leaf<Map>({.token = end.token, .row = end.row}); }
+		if (phase_ == Phase::Open) {
+			if (parser_.accepting(grammar_, committed_)) {
+				for (auto const end : vocabulary.ends()) { set_leaf<Map>({.token = end.token, .row = end.row}); }
+			}
+			for (auto const [i, one] : std::views::enumerate(vocabulary.slices())) { slice<Map>(one, core::narrow<std::size_t>(i)); }
+			walk_rest<Map>(vocabulary);
 		}
-		for (auto const [i, one] : std::views::enumerate(vocabulary.slices())) { slice<Map>(one, core::narrow<std::size_t>(i)); }
-		walk_rest<Map>(vocabulary.rest());
+		return health();
 	}
 
 	enum class FirstByteKind : std::uint8_t { Refused, Inside, Crossed };
@@ -354,13 +344,14 @@ private:
 	}
 
 	template<RowMap Map>
-	auto walk_rest(Trie const& trie) -> void {
+	auto walk_rest(Vocabulary const& vocabulary) -> void {
+		auto const& trie = vocabulary.rest();
 		auto const size = core::narrow<std::uint32_t>(trie.nodes.size());
 		for (auto at = std::uint32_t{1}; at < size;) {
 			auto const& node = trie.nodes[at];
 			auto const sub_end = at + node.subtree;
 			auto const& cached = first_byte_.at(node.byte);
-			if (cached.gen != mask_gen_ || cached.kind != FirstByteKind::Refused) {
+			if ((cached.gen != mask_gen_ || cached.kind != FirstByteKind::Refused) && accepts_prefix(vocabulary, std::bit_cast<char>(node.byte))) {
 				walk<Map>(trie, at, sub_end, committed_);
 			}
 			at = sub_end;
@@ -487,17 +478,14 @@ private:
 
 	Grammar grammar_;
 	Parser parser_;
-	Layout layout_{};
 	Position committed_{};
 	std::vector<Position> history_;
 	std::string committed_bytes_;
-	std::vector<std::size_t> byte_history_;
 	Phase phase_ = Phase::Open;
 	MaskState mask_state_ = MaskState::Stale;
 	Bits bits_;
 	std::vector<std::uint32_t> rows_u32_;
-	Bits saved_bits_{};
-	std::vector<std::uint32_t> saved_u32_;
+	std::vector<std::uint64_t> probe_tokens_;
 	std::vector<Frame> frames_;
 	std::vector<std::array<std::uint8_t, max_rollback_bytes>> frame_tails_;
 	std::array<BranchKind, 256> branch_kinds_{};
@@ -521,20 +509,21 @@ export [[nodiscard]] auto card_rows_u32(MaskView const& mask, model::Card card) 
 }
 
 export [[nodiscard]] auto engine_vocabulary(tokenizer::Tokenizer const& tokenizer) -> Vocabulary {
-	auto const is_markup = [](tokenizer::Added t) {
-		return t == tokenizer::Added::think || t == tokenizer::Added::think_end || t == tokenizer::Added::tool_call || t == tokenizer::Added::tool_call_end;
-	};
 	auto tokens = std::vector<TokenBytes>{};
 	tokens.reserve(tokenizer::vocabulary);
 	for (auto id = tokenizer::Id{0}; id < tokenizer::vocabulary; ++id) {
-		if (auto const added = tokenizer::added(id); added && tokenizer::entry(*added).role == tokenizer::Role::Special && !is_markup(*added)) { continue; }
-		tokens.push_back({.token = id, .bytes = std::string{tokenizer.token(id).value()}, .row = id});
+		if (auto const added = tokenizer::added(id); added && tokenizer::entry(*added).role == tokenizer::Role::Special) { continue; }
+		auto const text = tokenizer.token(id).value();
+		if (!text.contains(control_prefix)) { tokens.push_back({.token = id, .bytes = std::string{text}, .row = id}); }
 	}
+	tokens.insert(tokens.end(), {call_start, call_end, think_end});
 	auto const ends = std::array{
 	    EndToken{.token = tokenizer::id(tokenizer::Added::im_end), .row = tokenizer::id(tokenizer::Added::im_end)},
 	    EndToken{.token = tokenizer::id(tokenizer::Added::endoftext), .row = tokenizer::id(tokenizer::Added::endoftext)},
 	};
-	return Vocabulary::make(tokens, ends, engine_layout);
+	auto out = Vocabulary::make(tokens, ends, engine_layout);
+	out.control_ = control_prefix;
+	return out;
 }
 
 }

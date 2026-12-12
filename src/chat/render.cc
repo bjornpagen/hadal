@@ -63,45 +63,34 @@ inline constexpr std::string_view tools_example_body =
 	std::unreachable();
 }
 
-/** Mirrors Qwen4's `EncodeSegment` IR: every segment ends with `Boundary`; data segments read strictly as characters. */
+// Only explicit Added pieces carry control tokens. Adjacent text segments must never merge across template boundaries.
+static_assert(std::ranges::none_of(tokenizer::added_tokens, [](auto const& added) {
+	return tools_prose_open.contains(added.spelling) || tools_prose_mid.contains(added.spelling);
+}));
+
 class Pieces {
 public:
 	auto token(tokenizer::Added added) -> void {
-		if (added == tokenizer::Added::im_start) {
-			++blocks_;
-		}
+		if (added == tokenizer::Added::im_start) { ++blocks_; }
 		pieces_.emplace_back(added);
 	}
 
-	auto special(std::string_view text) -> void { put(text, tokenizer::Spelling::Token); }
-	auto data(std::string_view text) -> void { put(text, tokenizer::Spelling::Characters); }
-
-	auto special_open(tokenizer::Added added, std::string_view tail) -> void {
-		token(added);
-		if (!tail.empty()) {
-			pieces_.emplace_back(tokenizer::Text{.utf8 = tail, .spelling = tokenizer::Spelling::Token});
+	auto text(std::string_view value) -> void {
+		if (!value.empty()) {
+			pieces_.emplace_back(tokenizer::Text{.utf8 = value, .spelling = tokenizer::Spelling::Characters});
+			pieces_.emplace_back(tokenizer::Boundary{});
 		}
-		pieces_.emplace_back(tokenizer::Boundary{});
 	}
 
-	auto special_token(tokenizer::Added added) -> void { special_open(added, {}); }
-
-	auto special_tool_close() -> void {
-		pieces_.emplace_back(tokenizer::Text{.utf8 = "\n", .spelling = tokenizer::Spelling::Token});
-		special_open(tokenizer::Added::im_end, "\n");
+	auto open(tokenizer::Added added, std::string_view tail) -> void {
+		token(added);
+		text(tail);
 	}
 
 	[[nodiscard]] auto blocks() const -> std::size_t { return blocks_; }
 	[[nodiscard]] auto pieces() const -> std::span<tokenizer::Piece const> { return pieces_; }
 
 private:
-	auto put(std::string_view text, tokenizer::Spelling spelling) -> void {
-		if (!text.empty()) {
-			pieces_.emplace_back(tokenizer::Text{.utf8 = text, .spelling = spelling});
-			pieces_.emplace_back(tokenizer::Boundary{});
-		}
-	}
-
 	std::vector<tokenizer::Piece> pieces_;
 	std::size_t blocks_ = 0;
 };
@@ -115,10 +104,10 @@ struct EncodedPrompt {
 [[nodiscard]] auto finalize_prompt(tokenizer::Tokenizer const& tokenizer, Pieces& out, Options options)
     -> core::Result<EncodedPrompt, RenderError> {
 	auto const generation_block = out.blocks();
-	out.special_open(tokenizer::Added::im_start, "assistant\n");
-	out.special_token(tokenizer::Added::think);
+	out.open(tokenizer::Added::im_start, "assistant\n");
+	out.token(tokenizer::Added::think);
 	if (options.effort == Effort::Off) {
-		out.special_token(tokenizer::Added::think_end);
+		out.token(tokenizer::Added::think_end);
 	}
 	auto ids = tokenizer.encode(out.pieces());
 	if (!ids) {
@@ -134,46 +123,31 @@ struct EncodedPrompt {
 	return EncodedPrompt{.ids = std::move(*ids), .starts = std::move(starts), .generation_block = generation_block};
 }
 
-/** Reorders each consecutive `ToolTurn` run to match the preceding `AssistantTurn`'s `calls[].id` order when all resolve. */
-[[nodiscard]] auto ordered_turn_indices(std::span<Turn const> turns) -> std::vector<std::size_t> {
-	auto order = std::vector<std::size_t>{};
-	order.reserve(turns.size());
-	auto id_positions = std::vector<std::pair<std::string_view, std::size_t>>{};
-	auto const find_pos = [&id_positions](std::string_view cid) -> std::optional<std::size_t> {
-		auto const found = std::ranges::find(id_positions, cid, &std::pair<std::string_view, std::size_t>::first);
-		return found == id_positions.end() ? std::nullopt : std::optional{found->second};
+auto emit_tools(Pieces& out, std::span<Turn const> turns, std::span<Call const> calls) -> void {
+	auto const emit = [&](ToolTurn const& tool) {
+		out.open(tokenizer::Added::im_start, "tool\n");
+		out.text(tool.content);
+		out.text("\n");
+		out.open(tokenizer::Added::im_end, "\n");
 	};
-	for (auto index = std::size_t{0}; index < turns.size();) {
-		if (auto const assistant = core::alternative<AssistantTurn>(turns[index])) {
-			id_positions.clear();
-			for (auto const [pos, call] : std::views::enumerate(assistant->calls)) {
-				if (call.id && !find_pos(*call.id)) {
-					id_positions.emplace_back(*call.id, core::narrow<std::size_t>(pos) + 1);
-				}
-			}
-			order.push_back(index++);
-			continue;
-		}
-		if (!std::holds_alternative<ToolTurn>(turns[index])) {
-			order.push_back(index++);
-			continue;
-		}
-		auto run = std::vector<std::pair<std::size_t, std::size_t>>{};
-		auto unresolved = false;
-		while (index < turns.size() && std::holds_alternative<ToolTurn>(turns[index])) {
-			auto const& tool = std::get<ToolTurn>(turns[index]);
-			auto const pos = tool.call_id ? find_pos(*tool.call_id) : std::nullopt;
-			unresolved = unresolved || !pos;
-			run.emplace_back(pos.value_or(0), index++);
-		}
-		if (!unresolved) {
-			std::ranges::stable_sort(run, {}, &std::pair<std::size_t, std::size_t>::first);
-		}
-		for (auto const [_, turn_index] : run) {
-			order.push_back(turn_index);
+	// Duplicate call IDs resolve to the first matching call. One unresolved tool preserves the entire run in input order.
+	auto order = std::vector<std::pair<std::size_t, std::size_t>>{};
+	if (turns.size() > 1 && !calls.empty()) {
+		order.reserve(turns.size());
+		for (auto i = 0UZ; i < turns.size(); ++i) {
+			auto const& id = std::get<ToolTurn>(turns[i]).call_id;
+			if (!id) { break; }
+			auto const found = std::ranges::find(calls, id, &Call::id);
+			if (found == calls.end()) { break; }
+			order.emplace_back(core::narrow<std::size_t>(found - calls.begin()), i);
 		}
 	}
-	return order;
+	if (order.size() == turns.size()) {
+		std::ranges::sort(order);
+		for (auto const& [_, i] : order) { emit(std::get<ToolTurn>(turns[i])); }
+	} else {
+		for (auto const& turn : turns) { emit(std::get<ToolTurn>(turn)); }
+	}
 }
 
 [[nodiscard]] auto last_user_index(std::span<Turn const> turns) -> std::optional<std::size_t> {
@@ -200,40 +174,34 @@ public:
 			++leading_systems;
 		}
 		auto held = std::deque<std::string>{};
-		auto tools = std::vector<std::string_view>{};
-		for (auto const& def : conversation.tools) {
-			auto const value = load(reader_, def);
-			if (!value) {
-				return std::unexpected(RenderError{.cause = value.error()});
-			}
-			tools.emplace_back(held.emplace_back(dumps(*value)));
-		}
 		auto out = Pieces{};
-		out.special_open(tokenizer::Added::im_start, "system\n");
-		out.data(reasoning_instructions(options.effort));
-		if (!tools.empty()) {
-			out.special("\n\n");
-			out.special(tools_prose_open);
-			for (auto const tool : tools) {
-				out.data(tool);
-				out.special("\n");
+		out.open(tokenizer::Added::im_start, "system\n");
+		out.text(reasoning_instructions(options.effort));
+		if (!conversation.tools.empty()) {
+			out.text("\n\n");
+			out.text(tools_prose_open);
+			for (auto const& def : conversation.tools) {
+				auto const value = load(reader_, def);
+				if (!value) { return std::unexpected(RenderError{.cause = value.error()}); }
+				out.text(held.emplace_back(dumps(*value)));
+				out.text("\n");
 			}
-			out.special(tools_prose_mid);
-			out.special_open(tokenizer::Added::tool_call, "\n");
-			out.data(tools_example_body);
-			out.special_token(tokenizer::Added::tool_call_end);
+			out.text(tools_prose_mid);
+			out.open(tokenizer::Added::tool_call, "\n");
+			out.text(tools_example_body);
+			out.token(tokenizer::Added::tool_call_end);
 		}
-		out.special_open(tokenizer::Added::im_end, "\n");
-		auto const first_turn_block = out.blocks() + leading_systems;
-		auto const last_query_block = append_turns(out, held, turns, options, last_user_index(turns));
-		if (!last_query_block) {
-			return std::unexpected(last_query_block.error());
+		out.open(tokenizer::Added::im_end, "\n");
+		auto const base = out.blocks();
+		auto const last_query = last_user_index(turns);
+		if (auto const appended = append_turns(out, held, turns, options, last_query); !appended) {
+			return std::unexpected(appended.error());
 		}
 		return finalize_prompt(tokenizer, out, options).transform([&](EncodedPrompt encoded) {
 			return Prompt{
 			    .ids = std::move(encoded.ids),
-			    .first_turn = encoded.starts.at(first_turn_block),
-			    .last_query = *last_query_block ? std::optional<std::size_t>{encoded.starts.at(**last_query_block)} : std::nullopt,
+			    .first_turn = encoded.starts.at(base + leading_systems),
+			    .last_query = last_query ? std::optional{encoded.starts.at(base + *last_query)} : std::nullopt,
 			    .generation = encoded.starts.at(encoded.generation_block),
 			};
 		});
@@ -244,7 +212,7 @@ public:
 		auto held = std::deque<std::string>{};
 		auto out = Pieces{};
 		// Assistant turns end with `<|im_end|>` followed by a standalone `\n` segment; stored tokens end at `<|im_end|>`.
-		out.special("\n");
+		out.text("\n");
 		if (auto const appended = append_turns(out, held, turns, options, last_user_index(turns)); !appended) {
 			return std::unexpected(appended.error());
 		}
@@ -282,55 +250,51 @@ private:
 	}
 
 	[[nodiscard]] auto append_turns(Pieces& out, std::deque<std::string>& held, std::span<Turn const> turns, Options options,
-	                                std::optional<std::size_t> last_query) -> core::Result<std::optional<std::size_t>, RenderError> {
-		auto last_query_block = std::optional<std::size_t>{};
+	                                std::optional<std::size_t> last_query) -> core::Result<void, RenderError> {
+		auto calls = std::span<Call const>{};
 		auto const emit_simple = [&out](std::string_view role, std::string_view text) -> core::Result<void, RenderError> {
-			out.special_open(tokenizer::Added::im_start, role);
-			out.data(text);
-			out.special_open(tokenizer::Added::im_end, "\n");
+			out.open(tokenizer::Added::im_start, role);
+			out.text(text);
+			out.open(tokenizer::Added::im_end, "\n");
 			return {};
 		};
-		for (auto const index : ordered_turn_indices(turns)) {
+		for (auto index = 0UZ; index < turns.size(); ++index) {
 			auto const ok = core::match(
 			    turns[index],
 			    [&](SystemTurn const& s) { return emit_simple("system\n", s.text); },
-			    [&](UserTurn const& u) {
-				    if (index == last_query) {
-					    last_query_block = out.blocks();
-				    }
-				    return emit_simple("user\n", u.text);
-			    },
+			    [&](UserTurn const& u) { return emit_simple("user\n", u.text); },
 			    [&](AssistantTurn const& a) -> core::Result<void, RenderError> {
-				    out.special_open(tokenizer::Added::im_start, "assistant\n");
+				    calls = a.calls;
+				    out.open(tokenizer::Added::im_start, "assistant\n");
 				    auto const keep = options.past_thinking == PastThinking::Preserved || !last_query || index > *last_query;
-				    out.special_token(tokenizer::Added::think);
-				    out.data(keep ? strip(a.reasoning) : std::string_view{});
-				    out.special_token(tokenizer::Added::think_end);
-				    out.data(strip(a.content));
+				    out.token(tokenizer::Added::think);
+				    out.text(keep ? strip(a.reasoning) : std::string_view{});
+				    out.token(tokenizer::Added::think_end);
+				    out.text(strip(a.content));
 				    for (auto const& call : a.calls) {
 					    auto const body = call_body(held, call);
 					    if (!body) {
 						    return std::unexpected(RenderError{.cause = body.error()});
 					    }
-					    out.special_open(tokenizer::Added::tool_call, "\n");
-					    out.data(*body);
-					    out.special_token(tokenizer::Added::tool_call_end);
+					    out.open(tokenizer::Added::tool_call, "\n");
+					    out.text(*body);
+					    out.token(tokenizer::Added::tool_call_end);
 				    }
-				    out.special_token(tokenizer::Added::im_end);
-				    out.special("\n");
+				    out.token(tokenizer::Added::im_end);
+				    out.text("\n");
 				    return {};
 			    },
-			    [&](ToolTurn const& t) -> core::Result<void, RenderError> {
-				    out.special_open(tokenizer::Added::im_start, "tool\n");
-				    out.data(t.content);
-				    out.special_tool_close();
+			    [&](ToolTurn const&) -> core::Result<void, RenderError> {
+				    auto const first = index;
+				    while (index + 1 < turns.size() && std::holds_alternative<ToolTurn>(turns[index + 1])) { ++index; }
+				    emit_tools(out, turns.subspan(first, index - first + 1), calls);
 				    return {};
 			    });
 			if (!ok) {
 				return std::unexpected(ok.error());
 			}
 		}
-		return last_query_block;
+		return {};
 	}
 
 	json::Reader<json::fragment_bounds> reader_;

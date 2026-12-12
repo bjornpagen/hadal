@@ -25,6 +25,7 @@ export [[nodiscard]] constexpr auto outgrown(grammar::MatchError error) -> bool 
 	switch (error.fault) {
 	case grammar::MatchFault::LexerTooLarge:
 	case grammar::MatchFault::RowTooLarge: return true;
+	case grammar::MatchFault::NoContinuation:
 	case grammar::MatchFault::Refused:
 	case grammar::MatchFault::Ended:
 	case grammar::MatchFault::UnknownToken: return false;

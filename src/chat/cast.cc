@@ -52,6 +52,18 @@ auto add_casts(std::vector<Cast>& casts, json::DomValue const& schema) -> void {
 	}
 }
 
+/** Tool schemas keep exact decimal spellings for the grammar, but must also be readable by the reply template. */
+export [[nodiscard]] auto tool_number(std::string_view literal, std::size_t max_chars) -> core::Result<std::string, json::ParseError> {
+	return PythonNumber{}(literal, max_chars).transform([literal](auto const&) { return std::string{literal}; });
+}
+
+/** Numeric nullable values require Python-normalized numbers. Tool grammars require nullable to be a boolean. */
+export [[nodiscard]] auto casts_of(json::DomValue const& schema) -> std::vector<Cast> {
+	auto casts = std::vector<Cast>{};
+	add_casts(casts, schema);
+	return casts;
+}
+
 export struct ParameterCasts {
 	std::string name;
 	std::vector<Cast> casts;
@@ -70,8 +82,7 @@ export template<json::Bounds B>
 			return out;
 		}
 		for (auto const& property : props->members) {
-			auto casts = std::vector<Cast>{};
-			add_casts(casts, property.value);
+			auto casts = casts_of(property.value);
 			if (!casts.empty()) {
 				out.push_back(ParameterCasts{.name = property.name, .casts = std::move(casts)});
 			}
@@ -91,9 +102,17 @@ inline constexpr auto decimal_zeros = std::to_array<char32_t>({
 static_assert(std::ranges::is_sorted(decimal_zeros));
 static_assert(std::ranges::adjacent_find(decimal_zeros, [](char32_t a, char32_t b) { return b - a < 10; }) == decimal_zeros.end());
 
-/** Normalizes text for Python's `int()` / `float()`: non-ASCII whitespace -> ' ', Unicode decimal digits -> ASCII. */
-[[nodiscard]] auto number_text(std::string_view raw) -> std::optional<std::string> {
+enum class Sign : std::uint8_t { Positive, Negative };
+
+struct NumberText {
+	Sign sign;
+	std::string magnitude;
+};
+
+/** Python's int and float share the same Unicode decimal digits, whitespace, sign and digit separators. */
+[[nodiscard]] auto number_text(std::string_view raw) -> std::optional<NumberText> {
 	auto out = std::string{};
+	out.reserve(raw.size());
 	while (!raw.empty()) {
 		auto const c = front(raw);
 		if (!c) {
@@ -111,83 +130,50 @@ static_assert(std::ranges::adjacent_find(decimal_zeros, [](char32_t a, char32_t 
 		}
 		raw.remove_prefix(c->length);
 	}
-	return out;
-}
-
-// C's `isspace` includes `\v` and `\f` in addition to `core::ascii_space`; Python's number parsers trim all six.
-[[nodiscard]] constexpr auto trim_py_ascii(std::string_view text) -> std::string_view {
-	auto const space = [](char c) { return core::ascii_space(c) || c == '\v' || c == '\f'; };
-	while (!text.empty() && space(text.front())) {
-		text.remove_prefix(1);
+	// Numeric casts trim only these six ASCII spaces. Python's str.strip() accepts more.
+	constexpr auto spaces = std::string_view{" \t\n\r\v\f"};
+	auto begin = out.find_first_not_of(spaces);
+	if (begin == std::string::npos) {
+		return std::nullopt;
 	}
-	while (!text.empty() && space(text.back())) {
-		text.remove_suffix(1);
+	auto const end = out.find_last_not_of(spaces) + 1;
+	auto const sign = out[begin] == '-' ? Sign::Negative : Sign::Positive;
+	if (sign == Sign::Negative || out[begin] == '+') {
+		++begin;
 	}
-	return text;
-}
-
-[[nodiscard]] auto strip_underscores(std::string_view text) -> std::optional<std::string> {
-	auto out = std::string{};
-	out.reserve(text.size());
-	for (auto i = std::size_t{0}; i < text.size(); ++i) {
-		if (text[i] != '_') {
-			out.push_back(text[i]);
-		} else if (i == 0 || i + 1 == text.size() || !core::ascii_digit(text[i - 1]) || !core::ascii_digit(text[i + 1])) {
+	auto write = std::size_t{0};
+	for (auto i = begin; i < end; ++i) {
+		if (out[i] != '_') {
+			out[write++] = out[i];
+		} else if (i == begin || i + 1 == end || !core::ascii_digit(out[i - 1]) || !core::ascii_digit(out[i + 1])) {
 			return std::nullopt;
 		}
 	}
-	return out;
+	if (write == 0) {
+		return std::nullopt;
+	}
+	out.resize(write);
+	return NumberText{.sign = sign, .magnitude = std::move(out)};
 }
 
 inline constexpr std::size_t max_int_digits = 4300;
 
-[[nodiscard]] auto python_int(std::string_view text) -> std::optional<std::string> {
-	text = trim_py_ascii(text);
-	auto const negative = text.starts_with('-');
-	if (text.starts_with('-') || text.starts_with('+')) {
-		text.remove_prefix(1);
-	}
-	auto const digits = strip_underscores(text);
-	if (!digits || digits->empty() || digits->size() > max_int_digits || !std::ranges::all_of(*digits, core::ascii_digit)) {
-		return std::nullopt;
-	}
-	auto const magnitude = std::string_view{*digits}.substr(std::min(digits->find_first_not_of('0'), digits->size() - 1));
-	return negative && magnitude != "0" ? "-" + std::string{magnitude} : std::string{magnitude};
-}
-
-[[nodiscard]] auto python_float_of(std::string_view text) -> std::optional<double> {
-	text = trim_py_ascii(text);
-	auto plain = std::string{};
-	if (text.contains('_')) {
-		auto stripped = strip_underscores(text);
-		if (!stripped) {
-			return std::nullopt;
-		}
-		plain = std::move(*stripped);
-		text = plain;
-	}
-	auto const negative = text.starts_with('-');
-	if (text.starts_with('-') || text.starts_with('+')) {
-		text.remove_prefix(1);
-	}
-	auto constexpr infinity = std::numeric_limits<double>::infinity();
-	if (core::equal_ascii_fold(text, "inf") || core::equal_ascii_fold(text, "infinity")) {
-		return negative ? -infinity : infinity;
-	}
-	if (core::equal_ascii_fold(text, "nan")) {
-		return std::numeric_limits<double>::quiet_NaN();
-	}
+[[nodiscard]] auto python_float_of(NumberText const& number) -> std::optional<double> {
+	auto const& text = number.magnitude;
 	if (!valid_decimal(text, DecimalStyle::Python)) {
 		return std::nullopt;
 	}
 	auto value = 0.0;
 	auto const read = std::from_chars(text.data(), std::to_address(text.end()), value);
 	if (read.ec == std::errc::result_out_of_range) {
-		value = overflows(text) ? infinity : 0.0;
+		if (overflows(text)) {
+			return std::nullopt;
+		}
+		value = 0.0;
 	} else {
 		core::invariant(!std::make_error_code(read.ec) && read.ptr == std::to_address(text.end()));
 	}
-	return negative ? -value : value;
+	return number.sign == Sign::Negative ? -value : value;
 }
 
 [[nodiscard]] auto integral(double value) -> bool { return std::isfinite(value) && value == std::trunc(value); }
@@ -203,29 +189,46 @@ inline constexpr std::size_t max_int_digits = 4300;
 	return std::string{buffer.data(), written.ptr};
 }
 
+[[nodiscard]] auto numeric_argument(Cast cast, std::string_view raw) -> std::optional<std::string> {
+	auto number = number_text(raw);
+	if (!number) {
+		return std::nullopt;
+	}
+	auto& text = number->magnitude;
+	if (cast == Cast::Integer && text.size() <= max_int_digits && std::ranges::all_of(text, core::ascii_digit)) {
+		text.erase(0, std::min(text.find_first_not_of('0'), text.size() - 1));
+		if (number->sign == Sign::Negative && text != "0") {
+			text.insert(0, 1, '-');
+		}
+		return std::move(text);
+	}
+	auto const real = python_float_of(*number);
+	if (!real) {
+		return std::nullopt;
+	}
+	if (cast == Cast::Integer) {
+		return integral(*real) ? std::optional{exact_integer(*real)} : std::nullopt;
+	}
+	return integral(*real) && !text.contains('.') ? exact_integer(*real) : python_float(*real);
+}
+
+/** Numeric constants in nested JSON use the template's JSON reader. Top-level values try their declared casts in order. */
+export [[nodiscard]] auto readback_number(std::span<Cast const> casts, std::string_view raw) -> std::optional<std::string> {
+	if (casts.empty()) { return python_number(raw); }
+	for (auto const cast : casts) {
+		if (cast == Cast::Integer || cast == Cast::Number) {
+			if (auto value = numeric_argument(cast, raw)) { return value; }
+		}
+	}
+	return std::nullopt;
+}
+
 template<json::Bounds B>
     requires json::Enforceable<B>
 [[nodiscard]] auto apply(Cast cast, std::string_view raw, json::Reader<B>& reader) -> std::optional<std::string> {
 	switch (cast) {
-	case Cast::Integer: {
-		auto const text = number_text(raw);
-		if (!text) {
-			return std::nullopt;
-		}
-		if (auto integer = python_int(*text)) {
-			return integer;
-		}
-		auto const real = python_float_of(*text);
-		return real && integral(*real) ? std::optional{exact_integer(*real)} : std::nullopt;
-	}
-	case Cast::Number: {
-		auto const text = number_text(raw);
-		auto const real = text ? python_float_of(*text) : std::nullopt;
-		if (!real || !std::isfinite(*real)) {
-			return std::nullopt;
-		}
-		return integral(*real) && !raw.contains('.') ? exact_integer(*real) : python_float(*real);
-	}
+	case Cast::Integer:
+	case Cast::Number: return numeric_argument(cast, raw);
 	case Cast::Boolean: {
 		auto const word = strip(raw);
 		if (core::equal_ascii_fold(word, "true") || word == "1") {

@@ -4,6 +4,7 @@ export module engine.grammar:tokens;
 import std;
 import engine.core;
 import engine.regex;
+import engine.tokenizer;
 import :builder;
 
 namespace engine::grammar {
@@ -12,6 +13,17 @@ export using Token = std::uint32_t;
 export struct TokenBytes { Token token; std::string bytes; std::uint32_t row; };
 export struct EndToken { Token token; std::uint32_t row; };
 export struct Layout { std::size_t tokens; std::size_t rows; };
+
+// The parser counts bytes. Reserving a non-UTF-8 lead byte keeps control IDs disjoint without shifting tape offsets.
+inline constexpr char control_prefix = '\xff';
+[[nodiscard]] consteval auto control(tokenizer::Added marker) -> TokenBytes {
+	auto code = std::string{tokenizer::entry(marker).spelling};
+	code.front() = control_prefix;
+	return {.token = tokenizer::id(marker), .bytes = std::move(code), .row = tokenizer::id(marker)};
+}
+inline constexpr auto call_start = control(tokenizer::Added::tool_call);
+inline constexpr auto call_end = control(tokenizer::Added::tool_call_end);
+inline constexpr auto think_end = control(tokenizer::Added::think_end);
 
 struct Leaf { Token token; std::uint32_t row; };
 struct Node { std::uint8_t byte; std::uint32_t subtree; std::uint32_t leaves_begin; std::uint32_t leaves_end; };
@@ -26,13 +38,6 @@ auto or_words(std::span<std::uint64_t> dst, std::span<std::uint64_t const> src) 
 	for (auto i = std::size_t{0}; i < n; ++i) { dst[i] |= src[i]; }
 }
 
-auto copy_words(std::span<std::uint64_t> dst, std::span<std::uint64_t const> src) noexcept -> void {
-	auto const n = dst.size();
-	auto const m = src.size();
-	[[assume(m == n)]];
-	for (auto i = std::size_t{0}; i < n; ++i) { dst[i] = src[i]; }
-}
-
 struct Bits {
 	std::vector<std::uint64_t> tokens;
 	std::vector<std::uint64_t> rows;
@@ -45,7 +50,6 @@ struct Bits {
 	auto clear() noexcept -> void { std::ranges::fill(tokens, 0); std::ranges::fill(rows, 0); }
 	auto add_tokens(Bits const& other) noexcept -> void { or_words(tokens, other.tokens); }
 	auto add(Bits const& other) noexcept -> void { or_words(tokens, other.tokens); or_words(rows, other.rows); }
-	auto copy_from(Bits const& other) noexcept -> void { copy_words(tokens, other.tokens); copy_words(rows, other.rows); }
 
 	[[nodiscard]] static auto sized(Layout layout) -> Bits {
 		return {.tokens = std::vector<std::uint64_t>((layout.tokens + 63) / 64, 0),
@@ -210,8 +214,12 @@ public:
 		return token < bytes_.size() && !bytes_[token].empty() ? std::optional<std::string_view>{bytes_[token]} : std::nullopt;
 	}
 
+	[[nodiscard]] auto is_control(char first) const -> bool { return first == control_; }
+
 private:
+	friend auto engine_vocabulary(tokenizer::Tokenizer const&) -> Vocabulary;
 	Vocabulary() = default;
+	std::optional<char> control_;
 
 	Layout layout_{};
 	RowMap row_map_ = RowMap::Permuted;

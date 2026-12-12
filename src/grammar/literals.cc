@@ -19,10 +19,11 @@ inline constexpr json::Bounds schema_reading{
 static_assert(json::Enforceable<schema_reading>);
 using SchemaReader = json::Reader<schema_reading>;
 
-[[nodiscard]] auto read_document(std::string_view text, std::string_view at) -> Result<json::DomValue> {
+template<json::NumberPolicy N>
+[[nodiscard]] auto read_document(std::string_view text, std::string_view at, N const& numbers) -> Result<json::DomValue> {
 	if (text.size() > request_bounds.schema_bytes) { return refuse(Refusal::SchemaTooLarge, std::string{at}); }
 	return SchemaReader::make()
-	    .and_then([text](SchemaReader reader) { return json::parse_dom(reader, text, json::RawNumber{}); })
+	    .and_then([text, &numbers](SchemaReader reader) { return json::parse_dom(reader, text, numbers); })
 	    .transform_error([at](json::ReadError const& e) { return refuse_json(e, std::string{at}).error(); });
 }
 
@@ -31,11 +32,17 @@ export inline constexpr std::uint32_t max_integer_digits = 20;
 export inline constexpr std::uint32_t max_fraction_digits = 20;
 export inline constexpr std::uint32_t max_exponent_digits = 2;
 
-struct Decimal { bool negative; std::string digits; std::int64_t exponent; };
+struct Decimal {
+	bool negative;
+	std::string digits;
+	std::int64_t exponent;
+	[[nodiscard]] auto operator==(Decimal const&) const -> bool = default;
+};
 struct Split { std::string whole; std::string fraction; };
 struct Integer { bool negative; std::string magnitude; };
 enum class Round : std::uint8_t { Up, Down };
 enum class RealFault : std::uint8_t { Precision, Empty };
+inline constexpr std::uint32_t strict_number_chars = 16;
 
 export struct Bound { std::string literal; bool exclusive; };
 
@@ -140,31 +147,32 @@ export struct Bound { std::string literal; bool exclusive; };
 
 [[nodiscard]] auto widest() -> std::string { auto out = std::string(max_integer_digits, '9'); return out; }
 
+[[nodiscard]] auto integer_endpoint(std::optional<Bound> const& bound, Round side) -> std::optional<Integer> {
+	auto const up = side == Round::Up;
+	if (!bound) { return Integer{.negative = up, .magnitude = widest()}; }
+	auto const decimal = read_decimal(bound->literal).value();
+	auto const parts = split(decimal);
+	if (!parts) { return decimal.negative != up ? std::nullopt : std::optional{Integer{.negative = up, .magnitude = widest()}}; }
+	auto const fractional = !parts->fraction.empty();
+	auto mag = (fractional && (up != decimal.negative)) ? increment(parts->whole) : parts->whole;
+	auto out = Integer{.negative = mag == "0" ? false : decimal.negative, .magnitude = std::move(mag)};
+	if (bound->exclusive && !fractional) {
+		out = up ? (out.negative ? Integer{.negative = out.magnitude != "1", .magnitude = decrement(out.magnitude)}
+		                         : Integer{.negative = false, .magnitude = increment(out.magnitude)})
+		         : (!out.negative && out.magnitude != "0" ? Integer{.negative = false, .magnitude = decrement(out.magnitude)}
+		                                                  : Integer{.negative = true, .magnitude = increment(out.magnitude)});
+	}
+	if (out.magnitude.size() > max_integer_digits) {
+		if (out.negative != up) { return std::nullopt; }
+		out.magnitude = widest();
+	}
+	return out;
+}
+
 [[nodiscard]] auto integer_range(regex::Store& store, std::optional<Bound> const& minimum, std::optional<Bound> const& maximum)
     -> std::optional<regex::Expr> {
-	auto const resolve_bound = [](std::optional<Bound> const& bound, Round side) -> std::optional<Integer> {
-		auto const up = side == Round::Up;
-		if (!bound) { return Integer{.negative = up, .magnitude = widest()}; }
-		auto const decimal = read_decimal(bound->literal).value();
-		auto const parts = split(decimal);
-		if (!parts) { return decimal.negative != up ? std::nullopt : std::optional{Integer{.negative = up, .magnitude = widest()}}; }
-		auto const fractional = !parts->fraction.empty();
-		auto mag = (fractional && (up != decimal.negative)) ? increment(parts->whole) : parts->whole;
-		auto out = Integer{.negative = mag == "0" ? false : decimal.negative, .magnitude = std::move(mag)};
-		if (bound->exclusive && !fractional) {
-			out = up ? (out.negative ? Integer{.negative = out.magnitude != "1", .magnitude = decrement(out.magnitude)}
-			                         : Integer{.negative = false, .magnitude = increment(out.magnitude)})
-			         : (!out.negative && out.magnitude != "0" ? Integer{.negative = false, .magnitude = decrement(out.magnitude)}
-			                                                  : Integer{.negative = true, .magnitude = increment(out.magnitude)});
-		}
-		if (out.magnitude.size() > max_integer_digits) {
-			if (out.negative != up) { return std::nullopt; }
-			out.magnitude = widest();
-		}
-		return out;
-	};
-	auto const low = resolve_bound(minimum, Round::Up);
-	auto const high = resolve_bound(maximum, Round::Down);
+	auto const low = integer_endpoint(minimum, Round::Up);
+	auto const high = integer_endpoint(maximum, Round::Down);
 	if (!low || !high || less(*high, *low)) { return std::nullopt; }
 	auto choices = std::vector<regex::Expr>{};
 	if (!high->negative) { choices.push_back(natural_range(store, low->negative ? std::string{"0"} : low->magnitude, high->magnitude)); }
@@ -251,7 +259,7 @@ export struct Bound { std::string literal; bool exclusive; };
 		numbers = store.both(numbers, within);
 	}
 	if (exclusive) {
-		numbers = store.both(numbers, store.concat(store.optional(byte_of(store, '-')), store.repeat(one_of_bytes(store, "0123456789."), 1, 16)));
+		numbers = store.both(numbers, store.concat(store.optional(byte_of(store, '-')), store.repeat(one_of_bytes(store, "0123456789."), 1, strict_number_chars)));
 	}
 	return numbers;
 }

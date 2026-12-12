@@ -659,7 +659,7 @@ private:
 		    },
 		    [](Negated const& held) -> Result<Symbol> { return refuse(Refusal::LarkOperator, at(held.line, "~")); },
 		    [this](Embedded const& held) -> Result<Symbol> {
-			    return read_document(held.schema, at(held.line, "%json")).and_then([&](json::DomValue doc) -> Result<Symbol> {
+			    return read_document(held.schema, at(held.line, "%json"), json::RawNumber{}).and_then([&](json::DomValue doc) -> Result<Symbol> {
 				    documents_.push_back(std::make_unique<json::DomValue>(std::move(doc)));
 				    auto compiler = SchemaCompiler{builder_, *documents_.back(), "", setting_.json, usage_};
 				    return compiler.value(*documents_.back(), at(held.line, "%json"), Types::all(), 0).transform([this](Symbol s) { return with_ignore(s); });

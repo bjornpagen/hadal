@@ -6,7 +6,6 @@ import engine.core;
 import engine.regex;
 import :error;
 import :builder;
-import :literals;
 
 namespace engine::grammar {
 
@@ -191,13 +190,15 @@ struct Inside { Region region; };
 struct Closing { Region region; Lexeme inner; Lexeme close; std::uint32_t close_bytes; };
 using Placement = std::variant<Free, Inside, Closing>;
 struct CompiledLexeme { regex::Automaton automaton; Mode mode; Placement placement; std::optional<Counting> counting; std::optional<std::uint32_t> terminal_id; };
-struct GuardAutomata { regex::Automaton text; regex::Automaton closed; };
+struct GuardAutomata { regex::Automaton text, closed; std::optional<std::uint32_t> close; };
+export enum class Alphabet : std::uint8_t { Bytes, Reply };
 
 /** Checked, immutable compiled grammar: reachable productive rules, lexeme/guard DFAs, predictions, and nullability. */
 export class Grammar {
 public:
-	[[nodiscard]] static auto compile(Builder builder, Nonterminal start) -> core::Result<Grammar, GrammarError>;
+	[[nodiscard]] static auto compile(Builder builder, Nonterminal start, Alphabet alphabet) -> core::Result<Grammar, GrammarError>;
 
+	[[nodiscard]] auto alphabet() const -> Alphabet { return alphabet_; }
 	[[nodiscard]] auto lexeme_count() const -> std::size_t { return lexemes_.size(); }
 	[[nodiscard]] auto rule_count() const -> std::size_t { return rules_.size(); }
 	[[nodiscard]] auto lexeme(Lexeme lex) const -> CompiledLexeme const& { return lexemes_[lex.index]; }
@@ -225,7 +226,7 @@ public:
 	}
 
 private:
-	Grammar() = default;
+	explicit Grammar(Alphabet alphabet) : alphabet_{alphabet} {}
 
 	std::vector<CompiledLexeme> lexemes_;
 	std::vector<GuardAutomata> guards_;
@@ -241,6 +242,7 @@ private:
 	std::optional<Nonterminal> ignore_nonterminal_;
 	std::optional<LarkMeta> lark_meta_;
 	Nonterminal start_{};
+	Alphabet alphabet_;
 };
 
 struct Derivations {
@@ -291,12 +293,12 @@ struct Derivations {
 
 struct U64Hash { [[nodiscard]] constexpr auto operator()(std::uint64_t k) const -> std::size_t { return static_cast<std::size_t>(core::splitmix64(k)); } };
 
-auto Grammar::compile(Builder builder, Nonterminal start) -> core::Result<Grammar, GrammarError> {
+auto Grammar::compile(Builder builder, Nonterminal start, Alphabet alphabet) -> core::Result<Grammar, GrammarError> {
 	if (auto const refused = builder.refused()) { return refuse(*refused, ""); }
 	auto const bounds = builder.bounds();
 	auto const all_rules = builder.rule_specs();
 	auto& store = builder.store();
-	auto out = Grammar{};
+	auto out = Grammar{alphabet};
 	auto states = std::size_t{0};
 	auto const budget = [&] { return std::min(bounds.lexeme_states, bounds.states - std::min(states, bounds.states)); };
 	auto const build_dfa = [&](regex::Expr expr) -> Result<regex::Automaton> {
@@ -389,11 +391,10 @@ auto Grammar::compile(Builder builder, Nonterminal start) -> core::Result<Gramma
 	out.closings_.resize(out.lexemes_.size(), std::nullopt);
 
 	for (auto const& region : regions) {
-		auto const text = avoiding(store, region.forbidden);
-		auto guard = build_dfa(text);
-		auto closed = guard ? build_dfa(store.concat(text, region.closing)) : std::unexpected(guard.error());
+		auto guard = build_dfa(region.text);
+		auto closed = guard ? build_dfa(store.concat(region.text, region.closing)) : std::unexpected(guard.error());
 		if (!closed) { return std::unexpected(closed.error()); }
-		out.guards_.push_back({.text = std::move(*guard), .closed = std::move(*closed)});
+		out.guards_.push_back({.text = std::move(*guard), .closed = std::move(*closed), .close = lex_map[region.close.index]});
 	}
 	if (store.full()) { return refuse(Refusal::GrammarTooLarge, ""); }
 

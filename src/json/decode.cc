@@ -41,59 +41,40 @@ inline constexpr auto unsupported_item_types = std::to_array<std::string_view>({
 });
 
 [[nodiscard]] auto custom_format(Body& value) -> Decoded<std::optional<Grammar>> {
-	return nullable<std::optional<Grammar>>(value, [](Body& inner) -> Decoded<std::optional<Grammar>> {
-		auto syntax = std::optional<std::string>{};
-		auto definition = std::optional<std::string>{};
-		auto seen = std::vector<std::string>{};
-		return read_typed(inner, seen, defer_unknown, field("syntax", syntax, read_text), field("definition", definition, read_text))
-		    .and_then([&](std::string const& checked_type) -> Decoded<std::optional<Grammar>> {
-			auto const is_grammar = checked_type == "grammar";
-			if (!is_grammar && checked_type != "text") {
-				return refuse_at("type", Violation::UnknownValue);
-			}
-			auto constexpr text_fields = std::to_array<std::string_view>({"type"});
-			auto constexpr grammar_fields = std::to_array<std::string_view>({"type", "syntax", "definition"});
-			if (auto const ok = check_allowed(seen, is_grammar ? std::span<std::string_view const>{grammar_fields}
-			                                                   : std::span<std::string_view const>{text_fields});
-			    !ok) {
-				return std::unexpected(ok.error());
-			}
-			if (!is_grammar) {
-				return std::optional<Grammar>{};
-			}
-			return require(syntax, "syntax").and_then([&](std::string const& req_syntax) {
-				return require(definition, "definition").and_then([&](std::string req_def) -> Decoded<std::optional<Grammar>> {
-					auto const parsed = grammar_syntax_names.parse(req_syntax);
-					return parsed ? Decoded<std::optional<Grammar>>{Grammar{.syntax = *parsed, .definition = std::move(req_def)}}
-					              : refuse_at("syntax", Violation::UnknownValue);
-				});
-			});
-		});
-	}).transform([](std::optional<std::optional<Grammar>> outer) { return std::move(outer).value_or(std::nullopt); });
-}
-
-[[nodiscard]] auto text_config(Body& value) -> Decoded<TextFormat> {
-	auto format = std::optional<TextFormat>{};
-	auto const read_fmt = [](Body& inner) { return decode_text_format(inner, ApiDialect::Responses); };
-	return read_object(value, reject_unknown, opt_field("format", format, read_fmt),
-	                   on_field("verbosity", [](Body& m) { return neutral(m, Neutral::Medium); }))
-	    .transform([&format] { return std::move(format).value_or(TextFormat{TextFormatMode::Text}); });
+	auto syntax = std::optional<std::string_view>{};
+	auto definition = std::optional<std::string>{};
+	auto seen = std::vector<std::string_view>{};
+	return read_typed(value, seen, defer_unknown, field("syntax", syntax, read_view), field("definition", definition, read_text))
+	    .and_then([&](std::string_view type) -> Decoded<std::optional<Grammar>> {
+		    auto const is_grammar = type == "grammar";
+		    if (!is_grammar && type != "text") {
+			    return refuse_at("type", Violation::UnknownValue);
+		    }
+		    auto constexpr text_fields = std::to_array<std::string_view>({"type"});
+		    auto constexpr grammar_fields = std::to_array<std::string_view>({"type", "syntax", "definition"});
+		    if (auto const ok = check_allowed(seen, is_grammar ? Keys{grammar_fields} : Keys{text_fields}); !ok) {
+			    return std::unexpected(ok.error());
+		    }
+		    if (!is_grammar) {
+			    return std::nullopt;
+		    }
+		    return require(syntax, "syntax").and_then([&](std::string_view req_syntax) {
+			    return require(definition, "definition").and_then([&](std::string req_def) -> Decoded<std::optional<Grammar>> {
+				    auto const parsed = grammar_syntax_names.parse(req_syntax);
+				    return parsed ? Decoded<std::optional<Grammar>>{Grammar{.syntax = *parsed, .definition = std::move(req_def)}}
+				                  : refuse_at("syntax", Violation::UnknownValue);
+			    });
+		    });
+	    });
 }
 
 [[nodiscard]] auto responses_tool(Body& value) -> Decoded<Tool> {
-	auto name = std::optional<std::string>{};
-	auto description = std::optional<std::string>{};
-	auto parameters = std::optional<std::optional<JsonText>>{};
-	auto format = std::optional<std::optional<Grammar>>{};
-	auto seen = std::vector<std::string>{};
-	return read_typed(
-	           value, seen, tolerated_fallback<UnknownPolicy::Defer>(tool_tolerated), field("name", name, read_text),
-	           opt_field("description", description, read_text),
-	           on_field("parameters", [&](Body& m) { return schema_of(m).transform([&](std::optional<JsonText> s) { parameters = std::move(s); }); }),
-	           on_field("strict", any_boolean),
-	           on_field("format", [&](Body& m) { return custom_format(m).transform([&](std::optional<Grammar> g) { format = std::move(g); }); }),
-	           on_field("output_schema", [](Body& m) { return neutral(m, Neutral::Null); }))
-	    .and_then([&](std::string const& checked_type) -> Decoded<Tool> {
+	auto draft = NamedSchemaDraft{};
+	auto format = std::optional<Grammar>{};
+	auto seen = std::vector<std::string_view>{};
+	return read_typed(value, seen, named_schema_fallback(draft, "parameters", tolerated_fallback<UnknownPolicy::Defer>(tool_tolerated)),
+	                  opt_field("format", format, custom_format), on_field("output_schema", [](Body& m) { return neutral(m, Neutral::Null); }))
+	    .and_then([&](std::string_view checked_type) -> Decoded<Tool> {
 		auto const is_fn = checked_type == "function";
 		if (!is_fn && checked_type != "custom") {
 			return refuse_type(unsupported_tool_types, checked_type);
@@ -101,62 +82,57 @@ inline constexpr auto unsupported_item_types = std::to_array<std::string_view>({
 		auto constexpr fn_members =
 		    std::to_array<std::string_view>({"type", "name", "description", "parameters", "strict", "defer_loading", "allowed_callers", "output_schema"});
 		auto constexpr custom_members = std::to_array<std::string_view>({"type", "name", "description", "format", "defer_loading", "allowed_callers"});
-		if (auto const ok = check_allowed(seen, is_fn ? std::span<std::string_view const>{fn_members} : std::span<std::string_view const>{custom_members});
-		    !ok) {
+		if (auto const ok = check_allowed(seen, is_fn ? Keys{fn_members} : Keys{custom_members}); !ok) {
 			return std::unexpected(ok.error());
 		}
-		return require(name, "name").and_then([&](std::string req_name) -> Decoded<Tool> {
-			if (is_fn) {
-				if (!parameters) {
-					return refuse_at("parameters", Violation::MissingField);
-				}
-				if (!std::ranges::contains(seen, "strict")) {
-					return refuse_at("strict", Violation::MissingField);
-				}
-				return Tool{.name = std::move(req_name), .description = std::move(description), .input = FunctionTool{.parameters = std::move(*parameters)}};
+		return require(draft.name, "name").and_then([&](std::string req_name) -> Decoded<Tool> {
+			if (is_fn && !std::ranges::contains(seen, "parameters")) {
+				return refuse_at("parameters", Violation::MissingField);
 			}
-			return Tool{.name = std::move(req_name),
-			            .description = std::move(description),
-			            .input = CustomTool{.grammar = format ? std::move(*format) : std::nullopt}};
+			if (is_fn && !std::ranges::contains(seen, "strict")) {
+				return refuse_at("strict", Violation::MissingField);
+			}
+			return Tool{.name = std::move(req_name), .description = std::move(draft.description),
+			            .input = is_fn ? ToolInput{FunctionTool{.parameters = std::move(draft.schema)}} : ToolInput{CustomTool{.grammar = std::move(format)}}};
 		});
 	});
 }
 
 enum class Parts : std::uint8_t { Input, Assistant, Reasoning };
-struct PartDraft { std::optional<std::string> type; std::optional<std::string> text; std::vector<std::string> seen; };
-using ContentDraft = std::variant<std::string, std::vector<PartDraft>>;
+struct PartDraftView { std::optional<std::string_view> type; std::optional<std::string_view> text; std::vector<std::string_view> seen; };
+using ContentDraftView = std::variant<std::string_view, std::vector<PartDraftView>>;
 
-[[nodiscard]] auto content_draft(Body& value) -> Decoded<ContentDraft> {
-	return kind_of(value).and_then([&value](Kind kind) -> Decoded<ContentDraft> {
+[[nodiscard]] auto content_draft(Body& value) -> Decoded<ContentDraftView> {
+	return kind_of(value).and_then([&value](Kind kind) -> Decoded<ContentDraftView> {
 		if (kind == Kind::String) {
-			return text(value).transform([](std::string read) { return ContentDraft{std::move(read)}; });
+			return read_view(value).transform([](std::string_view read) { return ContentDraftView{read}; });
 		}
 		if (kind != Kind::Array) {
 			return refuse(WrongShape{.expected = Expected::Content, .found = kind});
 		}
-		auto parts = std::vector<PartDraft>{};
+		auto parts = std::vector<PartDraftView>{};
 		return each_element(value, [&parts](std::size_t, Body& part) {
-			auto read = PartDraft{};
+			auto read = PartDraftView{};
 			return read_deferred(
-			           part, read.seen, defer_unknown, field("type", read.type, read_text), field("text", read.text, read_text),
+			           part, read.seen, defer_unknown, field("type", read.type, read_view), field("text", read.text, read_view),
 			           on_field("prompt_cache_breakpoint", [](Body& m) { return neutral(m, Neutral::Null); }),
 			           on_field("annotations", [](Body& m) { return neutral(m, Neutral::EmptyArray); }),
 			           on_field("logprobs", [](Body& m) { return neutral(m, Neutral::EmptyArray); }))
 			    .transform([&parts, &read] { parts.push_back(std::move(read)); });
-		}).transform([&parts] { return ContentDraft{std::move(parts)}; });
+		}).transform([&parts] { return ContentDraftView{std::move(parts)}; });
 	});
 }
 
-[[nodiscard]] auto join_content(ContentDraft draft, Parts parts, std::string_view member) -> Decoded<std::string> {
+[[nodiscard]] auto join_content(ContentDraftView draft, Parts parts, std::string_view member) -> Decoded<std::string> {
 	auto const refuse_part = [&](std::size_t index, std::string_view field_name, DecodeFault fault) -> std::unexpected<DecodeError> {
 		return std::unexpected(DecodeError{.fault = std::move(fault), .path = {std::string{field_name}, index, std::string{member}}});
 	};
-	if (auto const whole = core::alternative<std::string>(draft)) {
+	if (auto const whole = core::alternative<std::string_view>(draft)) {
 		return parts == Parts::Reasoning ? refuse_at(member, WrongShape{.expected = Expected::Array, .found = Kind::String})
-		                                 : Decoded<std::string>{std::move(*whole)};
+		                                 : Decoded<std::string>{*whole};
 	}
 	auto joined = std::string{};
-	for (auto const [index, part] : std::views::enumerate(std::get<std::vector<PartDraft>>(draft))) {
+	for (auto const [index, part] : std::views::enumerate(std::get<std::vector<PartDraftView>>(draft))) {
 		auto const idx = core::narrow<std::size_t>(index);
 		if (!part.type) {
 			return refuse_part(idx, "type", Violation::MissingField);
@@ -183,29 +159,30 @@ using ContentDraft = std::variant<std::string, std::vector<PartDraft>>;
 }
 
 [[nodiscard]] auto input_item(Body& value, Fragments& fragments) -> Decoded<InputItem> {
-	auto type = std::optional<std::string>{};
-	auto role = std::optional<std::string>{};
-	auto content = std::optional<ContentDraft>{};
+	auto type = std::optional<std::string_view>{};
+	auto role = std::optional<std::string_view>{};
+	auto content = std::optional<ContentDraftView>{};
 	auto call_id = std::optional<std::string>{};
 	auto name = std::optional<std::string>{};
 	auto args = std::optional<JsonText>{};
 	auto input_text = std::optional<std::string>{};
-	auto output = std::optional<ContentDraft>{};
-	auto seen = std::vector<std::string>{};
+	auto output = std::optional<ContentDraftView>{};
+	auto seen = std::vector<std::string_view>{};
 	if (auto const ok = read_deferred(
-	        value, seen, tolerated_fallback<UnknownPolicy::Defer>(item_tolerated), field("type", type, read_text),
-	        field("role", role, read_text), field("call_id", call_id, read_text), opt_field("name", name, read_text),
-	        on_field("arguments", [&](Body& m) { return assign(args, m, [&](Body& inner) { return parse_arguments(inner, fragments); }); }),
+	        value, seen, tolerated_fallback<UnknownPolicy::Defer>(item_tolerated), field("type", type, read_view),
+	        field("role", role, read_view), field("call_id", call_id, read_text), opt_field("name", name, read_text),
+	        field("arguments", args, [&](Body& m) { return parse_arguments(m, fragments); }),
 	        field("input", input_text, read_text), field("output", output, content_draft), field("content", content, content_draft),
 	        on_field("summary", [](Body& m) { return neutral(m, Neutral::EmptyArray); }),
 	        on_field("encrypted_content", [](Body& m) { return neutral(m, Neutral::Null); }));
 	    !ok) {
 		return std::unexpected(ok.error());
 	}
-	auto const kind = type.value_or(role ? "message" : "");
-	if (kind.empty()) {
+	// Omitting the discriminator is legal only for the shorthand message with a role.
+	if (!type && !role) {
 		return refuse_at("type", Violation::MissingField);
 	}
+	auto const kind = type.value_or("message");
 	auto constexpr msg_members = std::to_array<std::string_view>({"type", "role", "content", "id", "status", "phase"});
 	auto constexpr fc_members = std::to_array<std::string_view>({"type", "call_id", "name", "arguments", "id", "status", "caller", "namespace"});
 	auto constexpr cc_members = std::to_array<std::string_view>({"type", "call_id", "name", "input", "id", "caller", "namespace"});
@@ -215,12 +192,12 @@ using ContentDraft = std::variant<std::string, std::vector<PartDraft>>;
 	if (kind == "message") {
 		return check_allowed(seen, msg_members)
 		    .and_then([&] { return require(role, "role"); })
-		    .and_then([](std::string const& r) -> Decoded<Role> {
+		    .and_then([](std::string_view r) -> Decoded<Role> {
 			    auto const parsed = role_names.parse(r);
 			    return parsed ? Decoded<Role>{*parsed} : refuse_at("role", Violation::UnknownValue);
 		    })
 		    .and_then([&](Role parsed_role) {
-			    return require(content, "content").and_then([parsed_role](ContentDraft draft) {
+			    return require(content, "content").and_then([parsed_role](ContentDraftView draft) {
 				    return join_content(std::move(draft), parsed_role == Role::Assistant ? Parts::Assistant : Parts::Input, "content")
 				        .transform([parsed_role](std::string body) { return InputItem{MessageItem{.role = parsed_role, .text = std::move(body)}}; });
 			    });
@@ -236,7 +213,7 @@ using ContentDraft = std::variant<std::string, std::vector<PartDraft>>;
 	}
 	if (kind == "function_call" || kind == "custom_tool_call") {
 		auto const custom = kind == "custom_tool_call";
-		return check_allowed(seen, custom ? std::span<std::string_view const>{cc_members} : std::span<std::string_view const>{fc_members})
+		return check_allowed(seen, custom ? Keys{cc_members} : Keys{fc_members})
 		    .and_then([&] { return require(call_id, "call_id"); })
 		    .and_then([&](std::string req_id) {
 			    return require(name, "name").and_then([&, cid = std::move(req_id)](std::string req_name) mutable -> Decoded<InputItem> {
@@ -253,10 +230,10 @@ using ContentDraft = std::variant<std::string, std::vector<PartDraft>>;
 	}
 	if (kind == "function_call_output" || kind == "custom_tool_call_output") {
 		auto const custom = kind == "custom_tool_call_output";
-		return check_allowed(seen, custom ? std::span<std::string_view const>{cco_members} : std::span<std::string_view const>{fco_members})
+		return check_allowed(seen, custom ? Keys{cco_members} : Keys{fco_members})
 		    .and_then([&] -> Decoded<std::string> { return name ? refuse_at("name", Violation::Unsupported) : require(call_id, "call_id"); })
 		    .and_then([&, custom](std::string req_id) {
-			    return require(output, "output").and_then([custom, cid = std::move(req_id)](ContentDraft req_out) mutable {
+			    return require(output, "output").and_then([custom, cid = std::move(req_id)](ContentDraftView req_out) mutable {
 				    return join_content(std::move(req_out), Parts::Input, "output").transform([&, custom](std::string body) -> InputItem {
 					    return custom ? InputItem{CustomOutputItem{.call_id = std::move(cid), .output = std::move(body)}}
 					                  : InputItem{FunctionOutputItem{.call_id = std::move(cid), .output = std::move(body)}};
@@ -268,17 +245,18 @@ using ContentDraft = std::variant<std::string, std::vector<PartDraft>>;
 }
 
 [[nodiscard]] auto input_items_of(Body& value, Fragments& fragments) -> Decoded<std::vector<InputItem>> {
-	return kind_of(value).and_then([&](Kind kind) -> Decoded<std::vector<InputItem>> {
+	auto items = std::vector<InputItem>{};
+	return kind_of(value).and_then([&](Kind kind) -> Decoded<void> {
 		if (kind == Kind::String) {
-			return text(value).transform([](std::string read) { return std::vector<InputItem>{MessageItem{.role = Role::User, .text = std::move(read)}}; });
+			return read_text(value).transform([&items](std::string read) {
+				items.emplace_back(MessageItem{.role = Role::User, .text = std::move(read)});
+			});
 		}
 		if (kind != Kind::Array) {
 			return refuse(WrongShape{.expected = Expected::Input, .found = kind});
 		}
-		auto items = std::vector<InputItem>{};
-		return assign_list(items, value, [&](Body& element) { return input_item(element, fragments); })
-		    .transform([&items] { return std::move(items); });
-	});
+		return assign_list(items, value, [&](Body& element) { return input_item(element, fragments); });
+	}).transform([&items] { return std::move(items); });
 }
 
 [[nodiscard]] auto decode_metadata(Body& value) -> Decoded<std::vector<MetadataPair>> {
@@ -290,80 +268,45 @@ using ContentDraft = std::variant<std::string, std::vector<PartDraft>>;
 		if (key.size() > max_metadata_key_bytes) {
 			return refuse(TooLong{.limit = max_metadata_key_bytes});
 		}
-		return text(member).and_then([&pairs, key](std::string read) -> Decoded<void> {
+		return read_view(member).and_then([&pairs, key](std::string_view read) -> Decoded<void> {
 			if (read.size() > max_metadata_value_bytes) {
 				return refuse(TooLong{.limit = max_metadata_value_bytes});
 			}
-			pairs.push_back(MetadataPair{.key = std::string{key}, .value = std::move(read)});
+			pairs.push_back(MetadataPair{.key = std::string{key}, .value = std::string{read}});
 			return {};
 		});
 	})).transform([&pairs] { return std::move(pairs); });
 }
 
 [[nodiscard]] auto decode_responses_body(Body& root, Fragments& fragments) -> Decoded<CreateRequest> {
-	auto model = std::optional<std::string>{};
-	auto input_items = std::optional<std::vector<InputItem>>{};
-	auto instructions = std::optional<std::string>{};
-	auto tools = std::vector<Tool>{};
-	auto choice = std::optional<ToolChoice>{};
-	auto format = std::optional<TextFormat>{};
-	auto chosen_effort = std::optional<Effort>{};
-	auto max_output_tokens = std::optional<std::int64_t>{};
-	auto temperature = std::optional<double>{};
-	auto top_p = std::optional<double>{};
-	auto stream = std::optional<bool>{};
-	auto stream_opts = std::optional<bool>{};
-	auto store = std::optional<bool>{};
-	auto previous_response_id = std::optional<std::string>{};
-	auto pairs = std::optional<std::vector<MetadataPair>>{};
-	auto const read_choice = [](Body& v) { return decode_tool_choice(v, ApiDialect::Responses); };
-	auto const read_effort = [](Body& v) { return decode_effort(v, ApiDialect::Responses); };
-	auto const read_reasoning = [&read_effort](Body& v) -> Decoded<std::optional<Effort>> {
-		auto effort_val = std::optional<Effort>{};
-		return read_object(v, tolerated_fallback<UnknownPolicy::Reject>(reasoning_tolerated), opt_field("effort", effort_val, read_effort))
-		    .transform([&effort_val] { return effort_val; });
-	};
-	auto const read_stream_opts = [](Body& v) -> Decoded<bool> {
-		return read_object(v, reject_unknown, on_field("include_obfuscation", [](Body& m) { return neutral(m, Neutral::False); }))
-		    .transform([] { return true; });
-	};
-	if (auto const ok = read_object(
-	        root, tolerated_fallback<UnknownPolicy::Reject>(create_tolerated),
-	        on_field("input", [&](Body& m) { return assign(input_items, m, [&](Body& v) { return input_items_of(v, fragments); }); }),
-	        field("model", model, read_text), opt_field("instructions", instructions, read_text), opt_list_field("tools", tools, responses_tool),
-	        opt_field("tool_choice", choice, read_choice), opt_field("text", format, text_config),
-	        on_field("reasoning", [&](Body& m) {
-		        return nullable<std::optional<Effort>>(m, read_reasoning)
-		            .transform([&](std::optional<std::optional<Effort>> r) { chosen_effort = r.value_or(std::nullopt); });
-	        }),
-	        opt_field("max_output_tokens", max_output_tokens, read_int), opt_field("temperature", temperature, read_real),
-	        opt_field("top_p", top_p, read_real), opt_field("stream", stream, read_bool), opt_field("stream_options", stream_opts, read_stream_opts),
-	        opt_field("store", store, read_bool), opt_field("previous_response_id", previous_response_id, read_text),
-	        opt_field("metadata", pairs, decode_metadata));
-	    !ok) {
-		return std::unexpected(ok.error());
+	auto request = CreateRequest{};
+	request.storage = Storage::Stored;
+	auto input = std::optional<std::vector<InputItem>>{};
+	auto const options = read_request<ApiDialect::Responses>(
+	    root, request, responses_tool, tolerated_fallback<UnknownPolicy::Reject>(create_tolerated),
+	    field("input", input, [&](Body& m) { return input_items_of(m, fragments); }), opt_field("instructions", request.instructions, read_text),
+	    opt_on_field("text", [&](Body& m) {
+		    return read_object(m, reject_unknown, opt_field("format", request.format, [](Body& v) { return decode_text_format(v, ApiDialect::Responses); }),
+		                       on_field("verbosity", [](Body& v) { return neutral(v, Neutral::Medium); }));
+	    }),
+	    opt_on_field("reasoning", [&](Body& m) {
+		    return read_object(m, tolerated_fallback<UnknownPolicy::Reject>(reasoning_tolerated),
+		                       opt_field("effort", request.effort, [](Body& v) { return decode_effort(v, ApiDialect::Responses); }));
+	    }),
+	    opt_field("max_output_tokens", request.max_output_tokens, read_int),
+	    opt_field("store", request.storage, read_flag(Storage::Stored, Storage::Unstored)),
+	    opt_field("previous_response_id", request.previous_response_id, read_text), opt_field("metadata", request.metadata, decode_metadata));
+	if (!options) {
+		return std::unexpected(options.error());
 	}
-	return require(input_items, "input").and_then([&](std::vector<InputItem> req_input) -> Decoded<CreateRequest> {
-		if (!stream.value_or(false) && stream_opts) {
-			return refuse_at("stream_options", Conflict{.other = "stream"});
-		}
-		return CreateRequest{
-		    .model = std::move(model),
-		    .input = std::move(req_input),
-		    .instructions = std::move(instructions),
-		    .tools = std::move(tools),
-		    .tool_choice = std::move(choice).value_or(ToolChoice{ToolChoiceMode::Auto}),
-		    .format = std::move(format).value_or(TextFormat{TextFormatMode::Text}),
-		    .effort = chosen_effort.value_or(Effort::High),
-		    .max_output_tokens = max_output_tokens,
-		    .temperature = temperature,
-		    .top_p = top_p,
-		    .delivery = stream.value_or(false) ? Delivery::Stream : Delivery::Whole,
-		    .storage = store.value_or(true) ? Storage::Stored : Storage::Unstored,
-		    .previous_response_id = std::move(previous_response_id),
-		    .metadata = std::move(pairs).value_or(std::vector<MetadataPair>{}),
-		};
-	});
+	if (!input) {
+		return refuse_at("input", Violation::MissingField);
+	}
+	if (request.delivery == Delivery::Whole && *options) {
+		return refuse_at("stream_options", Conflict{.other = "stream"});
+	}
+	request.input = std::move(*input);
+	return request;
 }
 
 export struct DecodeResponsesBody {

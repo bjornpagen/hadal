@@ -2,9 +2,11 @@
 export module engine.grammar:output;
 
 import std;
+import engine.chat;
 import engine.core;
 import engine.json;
 import engine.regex;
+import :tokens;
 import :error;
 import :builder;
 import :compiled;
@@ -43,10 +45,6 @@ export struct OutputRequest {
 	ContentFormat format;
 	[[nodiscard]] auto operator==(OutputRequest const&) const -> bool = default;
 };
-
-inline constexpr std::string_view think_close = "</think>";
-inline constexpr std::string_view call_open = "<tool_call>";
-inline constexpr auto content_markers = std::to_array<std::string_view>({"<think>", "<|im_end|>", "<|endoftext|>", "<tool_call>"});
 
 [[nodiscard]] auto tool_name(Tool const& tool) -> std::string const& {
 	return std::visit([](auto const& held) -> std::string const& { return held.name; }, tool);
@@ -91,36 +89,32 @@ struct Callable { std::vector<std::size_t> tools; Calls calls; };
 	if (!writable_name(name)) { return refuse(Refusal::ToolName, at); }
 	auto& store = builder.store();
 	auto const open = builder.literal(std::format("\n<function={}>\n", name));
-	auto const close = builder.literal("</function>\n</tool_call>");
+	auto const close = builder.literal("</function>\n" + call_end.bytes);
 	auto const out = builder.nonterminal();
 	return core::match(
 	    tool,
 	    [&](FunctionTool const& fn) -> Result<Symbol> {
 		    if (!fn.parameters) { builder.rule(out, {open, close}); return out; }
 		    auto const params_path = at + "/parameters";
-		    return read_document(*fn.parameters, params_path)
-		        .and_then([&](json::DomValue const& doc) { return parameters(builder, doc, *fn.parameters, params_path, usage); })
+		    return read_document(*fn.parameters, params_path, chat::tool_number)
+		        .and_then([&](json::DomValue const& doc) { return parameters(builder, doc, params_path, usage); })
 		        .transform([&](Symbol body) -> Symbol { builder.rule(out, {open, body, close}); return out; });
 	    },
 	    [&](CustomTool const& custom) -> Result<Symbol> {
 		    auto const parameter = builder.literal(std::format("<parameter={}>\n", custom_parameter));
-		    auto const forbidden = any_literal(store, call_markers);
-		    auto const closed_text = [&](regex::Expr text) {
-			    return builder.lexeme(store.concat(store.both(text, avoiding(store, forbidden)), store.literal(parameter_close)), Mode::Lazy, std::nullopt);
-		    };
 		    return core::match(
 		        custom.input,
-		        [&](TextInput) -> Result<Symbol> { builder.rule(out, {open, parameter, closed_text(regex::any_text(store)), close}); return out; },
+		        [&](TextInput) -> Result<Symbol> { builder.rule(out, {open, parameter, raw_value(builder, AnyString{}, regex::nothing), close}); return out; },
 		        [&](RegexInput const& pat) -> Result<Symbol> {
 			        if (pat.definition.size() > builder.bounds().regex_bytes) { return refuse(Refusal::LarkTooLarge, at); }
 			        auto parsed = regex::parse(store, pat.definition, regex::Matching::Whole);
 			        if (!parsed) { return refuse_regex(parsed.error(), at); }
-			        builder.rule(out, {open, parameter, closed_text(*parsed), close});
+			        builder.rule(out, {open, parameter, raw_value(builder, SomeStrings{.values = *parsed}, regex::nothing), close});
 			        return out;
 		        },
 		        [&](LarkInput const& lark_in) -> Result<Symbol> {
-			        auto const region = builder.region(forbidden, parameter_close);
-			        auto const setting = lark::Setting{.region = region, .json = {.markers = call_markers, .readback = Readback::Client, .top_numbers_excluded = regex::nothing}};
+			        auto const region = builder.region(parameter_text(builder), parameter_close);
+			        auto const setting = lark::Setting{.region = region, .json = {.markers = call_markers, .readback = Readback::Client, .top_numbers_excluded = regex::nothing, .top_casts = {}}};
 			        return lark::compile(builder, lark_in.definition, setting, usage).transform([&](Nonterminal input) -> Symbol {
 				        builder.rule(out, {open, parameter, input, builder.region_close(region), close});
 				        return out;
@@ -155,7 +149,8 @@ export [[nodiscard]] auto compile(OutputRequest const& request) -> core::Result<
 		if (!body) { return std::unexpected(body.error()); }
 		builder.rule(any_call, {*body});
 	}
-	auto const between = builder.lexeme(store.concat(space(0), store.literal(call_open)), Mode::Greedy, std::nullopt);
+	auto const call_open = store.literal(call_start.bytes);
+	auto const between = builder.lexeme(store.concat(space(0), call_open), Mode::Greedy, std::nullopt);
 	auto const trailing = builder.optional(builder.lexeme(space(1), Mode::Greedy, std::nullopt));
 	auto const calls = builder.nonterminal();
 	if (request.parallel == Parallel::Many) {
@@ -170,18 +165,18 @@ export [[nodiscard]] auto compile(OutputRequest const& request) -> core::Result<
 	auto const must_call = may_call && allowed->calls == Calls::Required;
 	auto const body = builder.nonterminal();
 	if (std::holds_alternative<PlainText>(request.format)) {
-		auto const content_text = store.both(regex::any_text(store), avoiding(store, any_literal(store, content_markers)));
-		if (!must_call) { builder.rule(body, {builder.lexeme(content_text, Mode::Greedy, std::nullopt)}); }
-		if (may_call) { builder.rule(body, {builder.lexeme(store.concat(content_text, store.literal(call_open)), Mode::Lazy, std::nullopt), calls}); }
+		auto const text = regex::any_text(store);
+		if (!must_call) { builder.rule(body, {builder.lexeme(text, Mode::Greedy, std::nullopt)}); }
+		if (may_call) { builder.rule(body, {builder.lexeme(store.concat(text, call_open), Mode::Lazy, std::nullopt), calls}); }
 	} else {
 		auto document = std::optional<json::DomValue>{};
 		if (auto const schema = core::alternative<JsonSchema>(request.format)) {
-			auto read = read_document(schema->schema, "format/schema");
+			auto read = read_document(schema->schema, "format/schema", json::RawNumber{});
 			if (!read) { return std::unexpected(read.error()); }
 			document = std::move(*read);
 		}
 		auto const root = document ? *document : json::DomValue{.held = true};
-		auto compiler = SchemaCompiler{builder, root, "", {.markers = content_markers, .readback = Readback::Client, .top_numbers_excluded = regex::nothing}, usage};
+		auto compiler = SchemaCompiler{builder, root, "", {.markers = {}, .readback = Readback::Client, .top_numbers_excluded = regex::nothing, .top_casts = {}}, usage};
 		auto json = document ? compiler.value(*document, "format/schema", Types::all(), 0) : compiler.any(Types::only(Type::Object), "format");
 		if (!json) { return std::unexpected(json.error()); }
 		auto const leading = builder.optional(builder.lexeme(space(1), Mode::Greedy, std::nullopt));
@@ -190,19 +185,19 @@ export [[nodiscard]] auto compile(OutputRequest const& request) -> core::Result<
 	}
 	auto const start = builder.nonterminal();
 	if (request.reasoning == Reasoning::Thinking) {
-		auto const reasoning = store.both(regex::any_text(store), avoiding(store, store.literal(call_open)));
-		builder.rule(start, {builder.lexeme(store.concat(reasoning, store.literal(think_close)), Mode::Lazy, std::nullopt), body});
+		auto const reasoning = store.concat(regex::any_text(store), store.literal(think_end.bytes));
+		builder.rule(start, {builder.lexeme(reasoning, Mode::Lazy, std::nullopt), body});
 	} else {
 		builder.rule(start, {body});
 	}
-	return Grammar::compile(std::move(builder), start).transform([](Grammar compiled) { return std::optional<Grammar>{std::move(compiled)}; });
+	return Grammar::compile(std::move(builder), start, Alphabet::Reply).transform([](Grammar compiled) { return std::optional<Grammar>{std::move(compiled)}; });
 }
 
 export [[nodiscard]] auto compile_lark(std::string_view text) -> core::Result<Grammar, GrammarError> {
 	auto builder = Builder{request_bounds};
 	auto usage = Usage{};
-	auto const setting = lark::Setting{.region = std::nullopt, .json = {.markers = {}, .readback = Readback::Client, .top_numbers_excluded = regex::nothing}};
-	return lark::compile(builder, text, setting, usage).and_then([&](Nonterminal start) { return Grammar::compile(std::move(builder), start); });
+	auto const setting = lark::Setting{.region = std::nullopt, .json = {.markers = {}, .readback = Readback::Client, .top_numbers_excluded = regex::nothing, .top_casts = {}}};
+	return lark::compile(builder, text, setting, usage).and_then([&](Nonterminal start) { return Grammar::compile(std::move(builder), start, Alphabet::Bytes); });
 }
 
 export [[nodiscard]] auto compile_regex(std::string_view text) -> core::Result<Grammar, GrammarError> {
@@ -212,18 +207,18 @@ export [[nodiscard]] auto compile_regex(std::string_view text) -> core::Result<G
 	if (!parsed) { return refuse_regex(parsed.error(), ""); }
 	auto const start = builder.nonterminal();
 	builder.rule(start, {builder.lexeme(*parsed, Mode::Greedy, std::nullopt)});
-	return Grammar::compile(std::move(builder), start);
+	return Grammar::compile(std::move(builder), start, Alphabet::Bytes);
 }
 
 export [[nodiscard]] auto compile_schema(std::string_view text) -> core::Result<Grammar, GrammarError> {
 	auto builder = Builder{request_bounds};
 	auto usage = Usage{};
-	return read_document(text, "").and_then([&](json::DomValue const& doc) {
-		auto compiler = SchemaCompiler{builder, doc, "", {.markers = {}, .readback = Readback::Client, .top_numbers_excluded = regex::nothing}, usage};
+	return read_document(text, "", json::RawNumber{}).and_then([&](json::DomValue const& doc) {
+		auto compiler = SchemaCompiler{builder, doc, "", {.markers = {}, .readback = Readback::Client, .top_numbers_excluded = regex::nothing, .top_casts = {}}, usage};
 		return compiler.value(doc, "", Types::all(), 0).and_then([&](Symbol json) {
 			auto const start = builder.nonterminal();
 			builder.rule(start, {json});
-			return Grammar::compile(std::move(builder), start);
+			return Grammar::compile(std::move(builder), start, Alphabet::Bytes);
 		});
 	});
 }

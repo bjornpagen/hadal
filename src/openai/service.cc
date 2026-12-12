@@ -66,6 +66,9 @@ export [[nodiscard]] auto terminal(Output const& o) -> bool {
 }
 
 [[nodiscard]] auto overrun_error(Overran const& o) -> ApiError {
+	if (o.fault.fault == grammar::MatchFault::NoContinuation) {
+		return ApiError{.code = grammar::Refusal::Empty, .message = "the grammar permits no token after the generated prefix", .param = std::nullopt};
+	}
 	core::invariant(outgrown(o.fault));
 	auto const bound = o.fault.fault == grammar::MatchFault::LexerTooLarge ? "its lexer's" : "a parser row's";
 	return ApiError{.code = Code::GrammarOverrun,

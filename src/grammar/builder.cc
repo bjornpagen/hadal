@@ -95,7 +95,7 @@ struct LexemeSpecHash {
 	}
 };
 
-struct RegionSpec { regex::Expr forbidden; regex::Expr closing; Lexeme close; std::uint32_t close_bytes; };
+struct RegionSpec { regex::Expr text; regex::Expr closing; Lexeme close; std::uint32_t close_bytes; };
 struct RuleSpec { Nonterminal lhs; std::vector<Symbol> rhs; std::optional<LarkRuleOrigin> lark; };
 struct StringHash { [[nodiscard]] auto operator()(std::string const& s) const -> std::size_t { return std::hash<std::string_view>{}(s); } };
 
@@ -144,11 +144,11 @@ public:
 		return raw_lexeme({.expr = expr, .mode = mode, .region = std::nullopt, .count = count, .terminal_id = std::nullopt});
 	}
 
-	[[nodiscard]] auto region(regex::Expr forbidden, std::string_view closing) -> Region {
+	[[nodiscard]] auto region(regex::Expr text, std::string_view closing) -> Region {
 		auto const out = Region{.index = core::narrow<std::uint32_t>(regions_.size())};
 		auto const closing_expr = store_.literal(closing);
 		auto const close = raw_lexeme({.expr = closing_expr, .mode = Mode::Greedy, .region = std::nullopt, .count = std::nullopt, .terminal_id = std::nullopt});
-		regions_.push_back({.forbidden = forbidden, .closing = closing_expr, .close = std::get<Lexeme>(close), .close_bytes = core::narrow<std::uint32_t>(closing.size())});
+		regions_.push_back({.text = text, .closing = closing_expr, .close = std::get<Lexeme>(close), .close_bytes = core::narrow<std::uint32_t>(closing.size())});
 		return out;
 	}
 
