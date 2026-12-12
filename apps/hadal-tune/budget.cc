@@ -46,7 +46,7 @@ export struct BudgetReport {
 	std::size_t min_1gib_hugepages_fp8;
 	std::size_t exact_1gib_pages_ple_bf16;
 	std::size_t exact_1gib_pages_ple_fp8;
-	std::array<TierBudgetProfile, 5> profiles;
+	std::array<TierBudgetProfile, 4> profiles;
 };
 
 [[nodiscard]] consteval auto make_profile(std::string_view id, std::string_view label, model::VramBudget const& vram,
@@ -68,11 +68,10 @@ export [[nodiscard]] consteval auto build_budget_report() -> BudgetReport {
 	    .exact_1gib_pages_ple_bf16 = model::divide_up(model::ple_host_bytes_bf16, hugepage::page_bytes_1gib),
 	    .exact_1gib_pages_ple_fp8 = model::divide_up(model::ple_host_bytes_fp8, hugepage::page_bytes_1gib),
 	    .profiles = {{
-	        make_profile("tier_a_bf16_kv", "Tier A (NVFP4 + INT8 dense + BF16 KV + MTP)", model::tier_a_budget, model::ple_host_bytes_bf16, min_hugepages_1g_bf16),
-	        make_profile("tier_a_bf16_dense", "Tier A (NVFP4 + BF16 dense + BF16 KV + MTP)", model::tier_a_bf16_dense_budget, model::ple_host_bytes_bf16, min_hugepages_1g_bf16),
-	        make_profile("tier_b_fp8_kv", "Tier B (Official FP8 + INT8 dense + FP8 KV + MTP)", model::tier_b_fp8_kv_budget, model::ple_host_bytes_fp8, min_hugepages_1g_fp8),
-	        make_profile("tier_b_fp8_kv_no_mtp", "Tier B (Official FP8 + INT8 dense + FP8 KV, no MTP)", model::tier_b_no_mtp_budget, model::ple_host_bytes_fp8, min_hugepages_1g_fp8),
-	        make_profile("tier_b_bf16_kv", "Tier B (Official FP8 + INT8 dense + BF16 KV + MTP)", model::tier_b_bf16_kv_budget, model::ple_host_bytes_fp8, min_hugepages_1g_fp8),
+	        make_profile("tier_a_bf16_kv", "Tier A (NVFP4 + INT8 dense + BF16 KV)", model::tier_a_budget, model::ple_host_bytes_bf16, min_hugepages_1g_bf16),
+	        make_profile("tier_a_bf16_dense", "Tier A (NVFP4 + BF16 dense + BF16 KV)", model::tier_a_bf16_dense_budget, model::ple_host_bytes_bf16, min_hugepages_1g_bf16),
+	        make_profile("tier_b_fp8_kv", "Tier B (Official FP8 + INT8 dense + FP8 KV)", model::tier_b_fp8_kv_budget, model::ple_host_bytes_fp8, min_hugepages_1g_fp8),
+	        make_profile("tier_b_bf16_kv", "Tier B (Official FP8 + INT8 dense + BF16 KV)", model::tier_b_bf16_kv_budget, model::ple_host_bytes_fp8, min_hugepages_1g_fp8),
 	    }},
 	};
 }

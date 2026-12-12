@@ -210,7 +210,6 @@ constexpr eng::ExpectedProfile tier_a_full_profile{
     .weight_tier = model::WeightTier::TierA_NvFp4,
     .dense_format = model::DenseFormat::Int8PerChan,
     .kv_format = model::KvFormat::Bf16,
-    .mtp = model::MtpMode::Included,
     .dflash2 = eng::Dflash2Mode::Included,
 };
 
@@ -441,18 +440,17 @@ auto baked_bundle_open_inspect_and_refusals(t::Context& ctx) -> void {
 		if (!ctx.expect(opened.has_value(), std::format("bundle opens via '{}'", suffix))) { return; }
 		ctx.expect_eq(opened->ple_format(), ple::PleFormat::Fp8E4m3);
 		ctx.expect_eq(opened->ple_weight_scale(), 0.015625F);
-		ctx.expect_eq(opened->mtp_mode(), model::MtpMode::Included);
+		ctx.expect_eq(opened->summary().mtp, model::MtpMode::Included);
 		ctx.expect_eq(opened->dflash2_mode(), eng::Dflash2Mode::Included);
 		ctx.expect(!opened->card_mappings_released(), "card mappings initially live");
-		ctx.expect(!opened->card_payload_bytes(model::Card::Zero).empty(), "card0 payload mapped");
-		ctx.expect(!opened->card_payload_bytes(model::Card::One).empty(), "card1 payload mapped");
+		ctx.expect(!opened->card_bytes(model::Card::Zero).empty(), "card0 payload mapped");
+		ctx.expect(!opened->card_bytes(model::Card::One).empty(), "card1 payload mapped");
 		ctx.expect_eq(opened->embed_bytes().size(), std::size_t{2048});
 		ctx.expect_eq(opened->ple_bytes().size(), std::size_t{2048});
 		ctx.expect_eq(opened->df2_pred_codebook_bytes().size(), std::size_t{512});
 
 		opened->release_card_mappings();
 		ctx.expect(opened->card_mappings_released(), "card mappings released immediately after DMA");
-		ctx.expect(opened->card_payload_bytes(model::Card::Zero).empty(), "card0 bytes empty after release");
 		ctx.expect_eq(opened->ple_bytes().size(), std::size_t{2048});
 	}
 
@@ -463,11 +461,11 @@ auto baked_bundle_open_inspect_and_refusals(t::Context& ctx) -> void {
 	}
 	auto const inspected = eng::BakedBundle::inspect(stem.string());
 	if (ctx.expect(inspected.has_value(), "BakedBundle::inspect succeeds")) {
-		ctx.expect_eq(inspected->weight_tier, model::WeightTier::TierA_NvFp4);
-		ctx.expect_eq(inspected->ple_format, ple::PleFormat::Fp8E4m3);
+		ctx.expect_eq(inspected->host.header.tier, model::WeightTier::TierA_NvFp4);
+		ctx.expect_eq(eng::to_ple_format(inspected->host.header.ple_format), ple::PleFormat::Fp8E4m3);
 		ctx.expect_eq(inspected->ple_weight_scale, 0.015625F);
-		ctx.expect_gt(inspected->cards[0].tensor_count, std::size_t{1000});
-		ctx.expect_eq(inspected->cards[0].tensor_count, inspected->cards[1].tensor_count);
+		ctx.expect_gt(inspected->cards[0].header.tensor_count, std::size_t{1000});
+		ctx.expect_eq(inspected->cards[0].header.tensor_count, inspected->cards[1].header.tensor_count);
 	}
 	auto const single = eng::BakedBundle::inspect_file(std::format("{}.host.qw4i", stem.string()));
 	ctx.expect(single.has_value() && single->header.card == bake::Card::Host, "inspect_file validates single host file");
@@ -482,9 +480,9 @@ auto baked_bundle_open_inspect_and_refusals(t::Context& ctx) -> void {
 	auto const stem_b = write_synthetic_bundle(dir, "qwen4_b", spec_b);
 	auto const ins_b = eng::BakedBundle::inspect(stem_b.string());
 	if (ctx.expect(ins_b.has_value(), "Tier B BF16-PLE CoreOnly bundle inspects")) {
-		ctx.expect_eq(ins_b->ple_format, ple::PleFormat::Bf16);
+		ctx.expect_eq(eng::to_ple_format(ins_b->host.header.ple_format), ple::PleFormat::Bf16);
 		ctx.expect_eq(ins_b->mtp, model::MtpMode::Omitted);
-		ctx.expect_eq(ins_b->dflash2, eng::Dflash2Mode::Omitted);
+		ctx.expect_eq(ins_b->dflash2_mode(), eng::Dflash2Mode::Omitted);
 	}
 
 	// Refusals: TierMismatch, Tier A + FP8 KV, missing MTP/DFlash2, missing sibling, tampered SHA-256, non-positive PLE scale.
@@ -528,13 +526,16 @@ auto weight_streaming_kernels_and_machine_gates(t::Context& ctx) -> void {
 		{
 			auto bundle = eng::BakedBundle::open(stem.string(), tier_a_full_profile.weight_tier, tier_a_full_profile.kv_format);
 			if (!ctx.expect(bundle.has_value(), "open full bundle")) { return; }
-			auto const lm_hi4_entry = bundle->find_card_tensor(model::Card::Zero, "lm_head.weight.hi4");
-			auto const lm_meta_entry = bundle->find_card_tensor(model::Card::One, "lm_head.weight.meta");
-			auto const c0_payload_copy = std::vector<std::byte>(bundle->card_payload_bytes(model::Card::Zero).begin(),
-			                                                    bundle->card_payload_bytes(model::Card::Zero).end());
-			auto const c1_payload_copy = std::vector<std::byte>(bundle->card_payload_bytes(model::Card::One).begin(),
-			                                                    bundle->card_payload_bytes(model::Card::One).end());
-			if (!ctx.expect(lm_hi4_entry.has_value() && lm_meta_entry.has_value(), "lm_head entries found")) { return; }
+			auto const resident_copy = [&](model::Card card) {
+				auto const& layout = bundle->resident(card);
+				auto bytes = std::vector<std::byte>(layout.bytes);
+				for (auto const& copy : layout.copies) {
+					std::ranges::copy(bundle->card_bytes(card).subspan(copy.source, copy.bytes), std::span{bytes}.subspan(copy.destination).begin());
+				}
+				return bytes;
+			};
+			auto const c0_payload_copy = resident_copy(model::Card::Zero);
+			auto const c1_payload_copy = resident_copy(model::Card::One);
 
 			auto rt = eng::BasicRuntime<DoubleBackend, kv::model_geometry>::open(
 			    DoubleBackend{fake.driver(), DriverPresence::Available, {}}, std::move(*bundle),
@@ -548,14 +549,14 @@ auto weight_streaming_kernels_and_machine_gates(t::Context& ctx) -> void {
 			auto const& hw = rt->hardware();
 			auto const vmm0 = fake.read_vmm(hw.weights_slabs[0].address(), c0_payload_copy.size());
 			auto const vmm1 = fake.read_vmm(hw.weights_slabs[1].address(), c1_payload_copy.size());
-			ctx.expect(vmm0.has_value() && *vmm0 == c0_payload_copy, "Card 0 VMM weights match card0.qw4i payload byte-for-byte");
-			ctx.expect(vmm1.has_value() && *vmm1 == c1_payload_copy, "Card 1 VMM weights match card1.qw4i payload byte-for-byte");
+			ctx.expect(vmm0.has_value() && *vmm0 == c0_payload_copy, "Card 0 VMM weights match card0.qw4i resident bytes");
+			ctx.expect(vmm1.has_value() && *vmm1 == c1_payload_copy, "Card 1 VMM weights match card1.qw4i resident bytes");
 
 			// Verify `lm_head.weight.meta` row_meta + exceptions ABI offset (`rows * 24 B`) on BOTH cards & in device VMM!
 			auto const& lm1 = hw.weight_tables[1].mega.lm_head;
 			auto const meta_addr = eng::device_address_of(lm1.row_meta);
 			auto const exc_addr = eng::device_address_of(lm1.exceptions);
-			ctx.expect_eq(exc_addr - meta_addr, std::uint64_t{lm_meta_entry.value().rows} * sizeof(qmega::LmHeadRowMeta));
+			ctx.expect_eq(exc_addr - meta_addr, model::vocab_per_card * sizeof(qmega::LmHeadRowMeta));
 			ctx.expect(hw.weight_tables[0].dflash2.has_value(), "DFlash2 tables resolved");
 
 			auto const dev_mega = fake.read_vmm(hw.state_slabs[0].address() + eng::device_state_layout.mega_weights,
@@ -590,7 +591,7 @@ auto weight_streaming_kernels_and_machine_gates(t::Context& ctx) -> void {
 		};
 		auto const prof_b = eng::ExpectedProfile{
 		    .weight_tier = model::WeightTier::TierB_OfficialFp8, .dense_format = model::DenseFormat::Bf16,
-		    .kv_format = model::KvFormat::Fp8E4m3, .mtp = model::MtpMode::Included, .dflash2 = eng::Dflash2Mode::Omitted,
+		    .kv_format = model::KvFormat::Fp8E4m3, .dflash2 = eng::Dflash2Mode::Omitted,
 		};
 		auto const stem_b = write_synthetic_bundle(dir, "tier_b_bf16_fp8", spec_b);
 		auto const fake = fake_driver::Fake{fake_driver::Machine{}};

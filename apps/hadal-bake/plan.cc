@@ -78,9 +78,9 @@ constexpr auto kv_labels = core::EnumMap<model::KvFormat, 2>{{{
     {"Lossless BF16 (10 KiB/tok/card)", model::KvFormat::Bf16}, {"5-op Software FP8 E4M3 (5 KiB/tok/card)", model::KvFormat::Fp8E4m3},
 }}};
 constexpr auto draft_labels = core::EnumMap<bake::DraftInclusion, 3>{{{
-    {"core-only (mtp=omitted, dflash2=omitted)", bake::DraftInclusion::CoreOnly},
-    {"with-mtp (mtp=included, dflash2=omitted)", bake::DraftInclusion::WithMtp},
-    {"with-mtp+dflash2 (mtp=included, dflash2=included)", bake::DraftInclusion::WithMtpAndDflash2},
+    {"core-only", bake::DraftInclusion::CoreOnly},
+    {"with-mtp (MTP on disk only)", bake::DraftInclusion::WithMtp},
+    {"with-mtp+dflash2 (MTP on disk only)", bake::DraftInclusion::WithMtpAndDflash2},
 }}};
 static_assert(tier_labels.valid_unique() && dense_labels.valid_unique() && kv_labels.valid_unique() && draft_labels.valid_unique());
 
@@ -94,14 +94,14 @@ export [[nodiscard]] auto format_plan_report(PlanReport const& r) -> std::string
 	    "  Weight Tier:        {}\n"
 	    "  Dense Projections:  {}\n"
 	    "  QSA KV Cache:       {}\n"
-	    "  Draft Inclusion:    {}\n\n"
+	    "  Image Inventory:    {}\n\n"
 	    "TP2 Checkpoint Inventory (from engine.bake::expected_inventory):\n"
 	    "  Total Checkpoint:   {} tensors\n"
 	    "  Host-Pinned RAM:    {} tensors (embed_tokens + Layer-2 PLE table)\n"
 	    "  Per-Card Source:    {} tensors (replicated={}, split_rows={}, split_cols={}, split_gdn_qkv={})\n"
 	    "  Per-Card QW4I:      {} baked entries (128 B aligned, SHA-256 verified)\n\n"
 	    "Per-Card VRAM Breakdown (24.00 GiB physical / 2 MiB VMM pages, {} live slots):\n"
-	    "  Weights Total:      {:>10}  ({} bytes, experts={}, dense={}, lm_head={}, dflash2={}{})\n"
+	    "  Resident Weights:   {:>10}  ({} bytes, experts={}, dense={}, lm_head={}, dflash2 reserve={})\n"
 	    "  Slot State:         {:>10}  (live histories, tables, masks and DFlash2 scratch)\n"
 	    "  Workspace:          {:>10}  (derived max of qwen4_mega & qwen4_prefill M_max={})\n"
 	    "  Driver Reserve:     {:>10}  (cudaLimitStackSize=0)\n"
@@ -119,7 +119,6 @@ export [[nodiscard]] auto format_plan_report(PlanReport const& r) -> std::string
 	    r.checkpoint_tensors, r.host_pinned_tensors, r.card_source_tensors, r.replicated_tensors, r.split_rows_tensors, r.split_cols_tensors,
 	    r.split_gdn_qkv_tensors, r.card_baked_entries, model::slots, cli::format_gib(weights), weights, cli::format_gib(r.vram.routed_experts),
 	    cli::format_gib(r.vram.dense_body), cli::format_mib(r.vram.lm_head), cli::format_mib(r.vram.dflash2),
-	    r.options.drafts != bake::DraftInclusion::WithMtpAndDflash2 ? " [omitted from image; VRAM slot reserved by model::vram_budget]" : "",
 	    cli::format_mib(r.vram.slot_state), cli::format_mib(r.vram.workspace), model::prefill_max_chunk_tokens,
 	    cli::format_mib(r.vram.driver_reserve), cli::format_gib(r.vram.fixed_total), cli::format_gib(kv_pool), r.vram.pool_blocks,
 	    model::kv_block_tokens, r.vram.max_kv_tokens, r.vram.kv_bytes_per_token, r.vram.indexer_bytes_per_token,

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //
 // Compile-time verification of Qwen4-35B-A3B geometry, PLE prime table, layer schedule, TP2 splits,
-// precision enums, and exhaustive 32-combo Tier A / Tier B per-card VRAM budget laws.
+// precision enums, and exhaustive 16-combo Tier A / Tier B per-card VRAM budget laws.
 import std;
 import engine.model;
 import engine.testing;
@@ -124,28 +124,26 @@ static_assert(prefill_ws > 428 * mib && prefill_ws <= model::decode_flags.nvlink
 	       taken % model::allocation_granularity == 0 && taken >= pool_bytes && taken < pool_bytes + model::allocation_granularity;
 }
 
-// Unified 32-combo proof: per-card invariants on every combination, monotonicity across all 5 axes, and saturation.
-[[nodiscard]] consteval auto all_32_vram_combos_hold() -> bool {
+// Unified 16-combo proof: per-card invariants on every combination, monotonicity across all 4 axes, and saturation.
+[[nodiscard]] consteval auto all_vram_combos_hold() -> bool {
 	auto constexpr tiers = std::array{model::WeightTier::TierA_NvFp4, model::WeightTier::TierB_OfficialFp8};
 	auto constexpr denses = std::array{model::DenseFormat::Int8PerChan, model::DenseFormat::Bf16};
 	auto constexpr kvs = std::array{model::KvFormat::Bf16, model::KvFormat::Fp8E4m3};
 	auto constexpr gdns = std::array{model::GdnStateFormat::Fp32, model::GdnStateFormat::Fp16};
-	auto constexpr mtps = std::array{model::MtpMode::Included, model::MtpMode::Omitted};
-	auto budgets = std::array<model::VramBudget, 32>{};
-	for (auto m = std::size_t{0}; m < 32; ++m) {
+	auto budgets = std::array<model::VramBudget, 16>{};
+	for (auto m = std::size_t{0}; m < budgets.size(); ++m) {
 		budgets[m] = model::vram_budget(model::VramConfig{
 		    .weight_tier = tiers[m & 1U], .dense_format = denses[(m >> 1U) & 1U], .kv_format = kvs[(m >> 2U) & 1U],
-		    .gdn_state_format = gdns[(m >> 3U) & 1U], .mtp = mtps[(m >> 4U) & 1U], .slot_count = model::slots});
+		    .gdn_state_format = gdns[(m >> 3U) & 1U], .slot_count = model::slots});
 		if (!budget_invariants_hold(budgets[m])) { return false; }
 	}
-	for (auto m = std::size_t{0}; m < 32; ++m) {
+	for (auto m = std::size_t{0}; m < budgets.size(); ++m) {
 		auto const& b = budgets[m];
 		auto const bad =
 		    ((m & 1U) == 0 && (b.routed_experts >= budgets[m | 1U].routed_experts || b.max_kv_tokens <= budgets[m | 1U].max_kv_tokens)) ||
 		    ((m & 2U) == 0 && (b.dense_body >= budgets[m | 2U].dense_body || b.max_kv_tokens <= budgets[m | 2U].max_kv_tokens)) ||
 		    ((m & 4U) == 0 && (b.kv_bytes_per_token != 2 * budgets[m | 4U].kv_bytes_per_token || budgets[m | 4U].max_kv_tokens <= b.max_kv_tokens)) ||
-		    ((m & 8U) == 0 && (budgets[m | 8U].slot_state >= b.slot_state || budgets[m | 8U].max_kv_tokens <= b.max_kv_tokens)) ||
-		    ((m & 16U) == 0 && (budgets[m | 16U].fixed_total >= b.fixed_total || budgets[m | 16U].max_kv_tokens <= b.max_kv_tokens));
+		    ((m & 8U) == 0 && (budgets[m | 8U].slot_state >= b.slot_state || budgets[m | 8U].max_kv_tokens <= b.max_kv_tokens));
 		if (bad) { return false; }
 	}
 	auto const sat = model::vram_budget(model::WeightTier::TierB_OfficialFp8, model::DenseFormat::Bf16, model::KvFormat::Bf16, 1000);
@@ -153,17 +151,16 @@ static_assert(prefill_ws > 428 * mib && prefill_ws <= model::decode_flags.nvlink
 	       sat.headroom_at_1m == 0;
 }
 
-static_assert(layer_schedule_exact() && ple_table_and_primes_exact() && all_32_vram_combos_hold());
+static_assert(layer_schedule_exact() && ple_table_and_primes_exact() && all_vram_combos_hold());
 static_assert(budget_invariants_hold(model::tier_a_budget) && budget_invariants_hold(model::tier_a_bf16_dense_budget) &&
-              budget_invariants_hold(model::tier_b_fp8_kv_budget) && budget_invariants_hold(model::tier_b_no_mtp_budget) &&
+              budget_invariants_hold(model::tier_b_fp8_kv_budget) &&
               budget_invariants_hold(model::tier_b_bf16_kv_budget) && model::tier_a_budget.kv_bytes_per_token == Count{10} * 1024 &&
               model::tier_a_budget.indexer_bytes_per_token == 640 && model::tier_a_budget.max_kv_tokens >= model::max_positions &&
               model::tier_a_budget.headroom_at_1m >= gib && model::tier_a_bf16_dense_budget.max_kv_tokens >= model::max_positions &&
               model::tier_a_bf16_dense_budget.headroom_at_1m > 0 && model::tier_b_fp8_kv_budget.kv_bytes_per_token == Count{5} * 1024 &&
-              model::tier_b_fp8_kv_budget.indexer_bytes_per_token == 640 && model::tier_b_fp8_kv_budget.max_kv_tokens >= 960'000 &&
-              model::tier_b_no_mtp_budget.max_kv_tokens >= model::max_positions && model::tier_b_no_mtp_budget.headroom_at_1m > 0 &&
+              model::tier_b_fp8_kv_budget.indexer_bytes_per_token == 640 &&
+              model::tier_b_fp8_kv_budget.max_kv_tokens >= model::max_positions && model::tier_b_fp8_kv_budget.headroom_at_1m > 0 &&
               model::tier_b_bf16_kv_budget.max_kv_tokens >= 480'000 &&
-              model::tier_b_no_mtp_budget.fixed_total < model::tier_b_fp8_kv_budget.fixed_total &&
               model::tier_a_budget.routed_experts < model::tier_b_fp8_kv_budget.routed_experts &&
               model::snapshot_blocks * model::kv_block_bytes >= model::snapshot_state_bytes_per_slot(model::GdnStateFormat::Fp32) &&
               (model::snapshot_blocks - 1) * model::kv_block_bytes < model::snapshot_state_bytes_per_slot(model::GdnStateFormat::Fp32) &&

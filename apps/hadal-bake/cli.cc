@@ -102,8 +102,7 @@ export struct PlanOptions {
 	bake::PleFormat ple;
 	bake::DraftInclusion drafts;
 	[[nodiscard]] constexpr auto budget() const -> model::VramBudget const& {
-		auto const mtp = drafts == bake::DraftInclusion::CoreOnly ? model::MtpMode::Omitted : model::MtpMode::Included;
-		auto const& entry = bake::budget_table.at(bake::budget_index(tier, dense, kv, mtp));
+		auto const& entry = bake::budget_table.at(bake::budget_index(tier, dense, kv));
 		core::invariant(entry.has_value());
 		return entry.value();
 	}
@@ -192,7 +191,7 @@ struct CommonPrecisionArgs {
 	auto const dense = args.dense.value_or(model::DenseFormat::Int8PerChan);
 	auto const kv = args.kv.value_or(model::KvFormat::Bf16);
 	// The server cannot start an image without a compiled target kernel for its default KV format.
-	if (!bake::budget_table.at(bake::budget_index(tier, dense, kv, mtp))) {
+	if (!bake::budget_table.at(bake::budget_index(tier, dense, kv))) {
 		return fail(Failure::InvalidArguments, "Tier A requires --kv bf16");
 	}
 	return PlanOptions{.tier = tier, .dense = dense, .kv = kv, .ple = args.ple.value_or(default_ple),
@@ -310,7 +309,7 @@ export [[nodiscard]] auto format_help() -> std::string {
 	    "  --dense <int8|bf16>           Dense projections: int8 per-channel (default) or bf16.\n"
 	    "  --kv <bf16|fp8>               QSA KV cache: bf16 lossless (default) or fp8 e4m3.\n"
 	    "  --ple <fp8|bf16>              Host PLE table: fp8 (default, or bf16 with --ple-from) or bf16.\n"
-	    "  --mtp <included|omitted>      Native MTP blk.40 layer inclusion (default: included).\n"
+	    "  --mtp <included|omitted>      Store MTP blk.40 on disk only (default: included).\n"
 	    "  --dflash2 <included|omitted>  DFlash2 BF16 drafter inclusion (default: included with MTP).\n\n"
 	    "Bake / Verify Options:\n"
 	    "  --input <dir>                 HF Qwen4-35B-A3B safetensors checkpoint directory.\n"

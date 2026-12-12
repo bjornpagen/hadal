@@ -344,7 +344,7 @@ inline constexpr Count idx_budget_blocks = idx_budget_tokens / idx_compress_rati
 static_assert(idx_budget_blocks == 512 && idx_budget_blocks * idx_compress_ratio == idx_budget_tokens);
 static_assert(max_positions % idx_compress_ratio == 0);
 
-/** Mixture of Experts (40 trunk blocks + MTP, TP2 width-split). */
+/** Mixture of Experts, TP2 width-split. */
 inline constexpr Count num_experts = 256;
 inline constexpr Count top_k_experts = 8;
 inline constexpr Count moe_inter = 512;
@@ -356,7 +356,7 @@ static_assert(moe_inter % cards == 0 && shared_inter % cards == 0);
 static_assert(moe_inter_per_card == 256 && shared_inter_per_card == 256);
 static_assert(top_k_experts > 0 && top_k_experts <= num_experts);
 
-/** Native Multi-Token Prediction layer (blk.40: one QSA + MoE layer sharing embed_tokens and lm_head). */
+/** The optional checkpoint layer shares embed_tokens and lm_head and stays on disk. */
 inline constexpr Count mtp_layers = 1;
 
 /** RadixArk DFlash2 speculative drafter (BF16 5-layer body tapping attn_hyper_connection mix). */
@@ -457,7 +457,7 @@ enum class GdnStateFormat : unsigned char {
 	Fp16,
 };
 
-/** Whether the native MTP layer (blk.40) is loaded on-device alongside DFlash2. */
+/** QW4I inventory choice only. */
 enum class MtpMode : unsigned char {
 	Included,
 	Omitted,
@@ -469,7 +469,6 @@ struct VramConfig {
 	DenseFormat dense_format;
 	KvFormat kv_format;
 	GdnStateFormat gdn_state_format;
-	MtpMode mtp;
 	Count slot_count;
 };
 
@@ -523,9 +522,8 @@ static_assert(kv_table_blocks == 16'384);
 static_assert(max_verify_rows == 64 && max_verify_rows >= slots && max_verify_rows % df2_block_size == 0);
 static_assert(max_draft_tokens == 63);
 
-[[nodiscard]] consteval auto routed_expert_bytes_per_card(WeightTier tier, MtpMode mtp) -> Count {
-	Count const moe_layers = layers + (mtp == MtpMode::Included ? mtp_layers : Count{0});
-	Count const matrices = moe_layers * num_experts * 3;
+[[nodiscard]] consteval auto routed_expert_bytes_per_card(WeightTier tier) -> Count {
+	Count const matrices = layers * num_experts * 3;
 	Count const elems = matrices * moe_inter_per_card * hidden;
 	switch (tier) {
 	case WeightTier::TierA_NvFp4: {
@@ -543,40 +541,31 @@ static_assert(max_draft_tokens == 63);
 	__builtin_unreachable();
 }
 
-[[nodiscard]] consteval auto dense_body_bytes_per_card(DenseFormat dense, MtpMode mtp) -> Count {
-	Count const extra_mtp = mtp == MtpMode::Included ? mtp_layers : Count{0};
-	Count const moe_layers = layers + extra_mtp;
-	Count const qsa_total = qsa_layers + extra_mtp;
-
+[[nodiscard]] consteval auto dense_body_bytes_per_card(DenseFormat dense) -> Count {
 	// Large linear projections eligible for per-channel INT8 or BF16.
-	Count const gdn_proj_elems = gdn_layers * (gdn_conv_channels_per_card + 2 * gdn_v_heads_per_card * gdn_head_dim) * hidden;
-	Count const gdn_proj_rows = gdn_layers * (gdn_conv_channels_per_card + gdn_v_heads_per_card * gdn_head_dim + hidden);
-	Count const qsa_proj_elems =
-	    qsa_total * ((2 * qsa_q_heads_per_card + 2 * qsa_kv_heads_per_card + qsa_q_heads_per_card) * qsa_head_dim) * hidden;
-	Count const qsa_proj_rows = qsa_total * ((2 * qsa_q_heads_per_card + 2 * qsa_kv_heads_per_card) * qsa_head_dim + hidden);
-	Count const shared_elems = moe_layers * 3 * shared_inter_per_card * hidden;
-	Count const shared_rows = moe_layers * (2 * shared_inter_per_card + hidden);
-	Count const hc_mixers = 2 * layers + 1 + extra_mtp * 3;
-	Count const hc_injects = 2 * layers + extra_mtp * 2;
+	static_assert(hidden == gdn_v_heads_per_card * gdn_head_dim && hidden == qsa_q_heads_per_card * qsa_head_dim);
+	Count const proj_rows = gdn_layers * (gdn_conv_channels_per_card + 2 * hidden) +
+	                        qsa_layers * (3 * hidden + 2 * qsa_kv_heads_per_card * qsa_head_dim);
+	Count const shared_elems = layers * 3 * shared_inter_per_card * hidden;
+	Count const shared_rows = layers * (2 * shared_inter_per_card + hidden);
+	Count const hc_injects = 2 * layers;
+	Count const hc_mixers = hc_injects + 1;
 	Count const hc_elems = hc_mixers * (2 * hc_lowrank * hc_hidden);
 	Count const hc_rows = hc_mixers * (hc_lowrank + hc_hidden);
-	Count const mtp_fc_elems = extra_mtp * 2 * hidden * hidden;
-	Count const mtp_fc_rows = extra_mtp * 2 * hidden;
 
-	Count const dense_elems = gdn_proj_elems + qsa_proj_elems + shared_elems + hc_elems + mtp_fc_elems;
-	Count const dense_rows = gdn_proj_rows + qsa_proj_rows + shared_rows + hc_rows + mtp_fc_rows;
+	Count const dense_elems = proj_rows * hidden + shared_elems + hc_elems;
+	Count const dense_rows = proj_rows + shared_rows + hc_rows;
 	Count const quant_bytes = dense == DenseFormat::Int8PerChan ? dense_elems + dense_rows * 4 : dense_elems * 2;
 
 	// Sensitive weights kept in lossless BF16/FP32 across every tier.
-	Count const router_bytes = moe_layers * num_experts * hidden * 2;
+	Count const router_bytes = layers * num_experts * hidden * 2;
 	Count const indexer_bytes =
-	    qsa_total * ((idx_q_heads + idx_kv_heads) * idx_head_dim * hidden + 2 * idx_head_dim) * 2;
+	    qsa_layers * ((idx_q_heads + idx_kv_heads) * idx_head_dim * hidden + 2 * idx_head_dim) * 2;
 	Count const ple_proj_bytes = (hc_hidden * hidden + hidden * hidden + hc_hidden * ple_conv_k + 3 * hc_hidden) * 2;
 	Count const gdn_sens_bytes =
 	    gdn_layers *
 	    ((2 * gdn_v_heads_per_card * hidden + gdn_conv_channels_per_card * gdn_conv_k + gdn_head_dim) * 2 + 2 * gdn_v_heads_per_card * 4);
-	Count const norm_bytes = ((hc_mixers + hc_injects * hc_count) * hc_hidden + qsa_total * 2 * qsa_head_dim +
-	                          moe_layers * hidden + extra_mtp * (hidden + hc_hidden)) * 2;
+	Count const norm_bytes = ((hc_mixers + hc_injects * hc_count) * hc_hidden + qsa_layers * 2 * qsa_head_dim + layers * hidden) * 2;
 
 	return allocated(quant_bytes + router_bytes + indexer_bytes + ple_proj_bytes + gdn_sens_bytes + norm_bytes);
 }
@@ -703,7 +692,6 @@ struct PrefillWorkspaceLayout {
 	l.peer_rx = reserve(rows);
 	l.lm_head_peer_top64 = reserve(top);
 	// HC overwrites the final lane in place. WY and FA2 may reuse its input only after all projections have consumed it.
-	static_assert(hidden == gdn_v_heads_per_card * gdn_head_dim && hidden == qsa_q_heads_per_card * qsa_head_dim);
 	l.hidden_rows = reserve(rows);
 	Count const phase = cursor;
 
@@ -777,12 +765,13 @@ inline constexpr Count workspace_bytes = allocated(decode_flags.end);
 static_assert(workspace_bytes == Count{430} * 1024 * 1024, "shared scratch and persistent generations fit 215 VMM pages");
 
 [[nodiscard]] consteval auto vram_budget(VramConfig config) -> VramBudget {
-	Count const routed = routed_expert_bytes_per_card(config.weight_tier, config.mtp);
-	Count const dense = dense_body_bytes_per_card(config.dense_format, config.mtp);
+	Count const routed = routed_expert_bytes_per_card(config.weight_tier);
+	Count const dense = dense_body_bytes_per_card(config.dense_format);
 	Count const head = lm_head_bytes_per_card();
 	Count const df2 = dflash2_bytes_per_card();
 	// Replay lives once in decode scratch. The typed state layout proves that descriptors and control rows fit the last page.
-	Count const per_slot = snapshot_state_bytes_per_slot(config.gdn_state_format) + kv_table_blocks * sizeof(unsigned);
+	Count const snapshot = snapshot_state_bytes_per_slot(config.gdn_state_format);
+	Count const per_slot = snapshot + kv_table_blocks * sizeof(unsigned);
 	Count const state = allocated(config.slot_count * per_slot + df2_window * hidden * 2 + max_verify_rows * card_mask_words * 8);
 	Count const fixed = routed + dense + head + df2 + state + workspace_bytes + driver_reserve_bytes;
 	Count const free_kv = fixed < card_memory_bytes ? card_memory_bytes - fixed : Count{0};
@@ -791,16 +780,14 @@ static_assert(workspace_bytes == Count{430} * 1024 * 1024, "shared scratch and p
 	Count const idx_per_tok = indexer_k_bytes_per_token_per_card();
 	Count const block_bytes = kv_block_tokens * (kv_per_tok + idx_per_tok);
 
-	Count blocks = free_kv / block_bytes;
-	while (blocks > 0 && allocated(blocks * block_bytes) > free_kv) {
-		--blocks;
-	}
+	// Each fixed allocation consumes whole VMM pages, so the remaining bytes already end at a page boundary.
+	static_assert(card_memory_bytes % allocation_granularity == 0);
+	Count const blocks = free_kv / block_bytes;
 
 	Count const full_1m = allocated(max_positions * (kv_per_tok + idx_per_tok));
 	Count const headroom = free_kv >= full_1m ? free_kv - full_1m : Count{0};
-	Count const snap_blocks = divide_up(snapshot_state_bytes_per_slot(config.gdn_state_format), block_bytes);
-	Count const snap_cap_blocks = blocks * snapshot_share.numerator / snapshot_share.denominator / snap_blocks * snap_blocks;
-	Count const snap_cap = snap_cap_blocks / snap_blocks;
+	Count const snap_blocks = divide_up(snapshot, block_bytes);
+	Count const snap_cap = blocks * snapshot_share.numerator / snapshot_share.denominator / snap_blocks;
 
 	return {
 	    .routed_experts = routed,
@@ -820,19 +807,18 @@ static_assert(workspace_bytes == Count{430} * 1024 * 1024, "shared scratch and p
 	    .full_context_bytes = full_1m,
 	    .headroom_at_1m = headroom,
 	    .snapshot_blocks = snap_blocks,
-	    .snapshot_cap_blocks = snap_cap_blocks,
+	    .snapshot_cap_blocks = snap_cap * snap_blocks,
 	    .snapshot_capacity = snap_cap,
 	};
 }
 
-/** Per-card VRAM budget using default FP32 GDN recurrent state and the MTP weight inventory. */
+/** The serving kernels keep GDN recurrent state in FP32. */
 [[nodiscard]] consteval auto vram_budget(WeightTier tier, DenseFormat dense, KvFormat kv, Count slot_count) -> VramBudget {
 	return vram_budget(VramConfig{
 	    .weight_tier = tier,
 	    .dense_format = dense,
 	    .kv_format = kv,
 	    .gdn_state_format = GdnStateFormat::Fp32,
-	    .mtp = MtpMode::Included,
 	    .slot_count = slot_count,
 	});
 }
@@ -843,14 +829,6 @@ inline constexpr VramBudget tier_b_fp8_kv_budget =
     vram_budget(WeightTier::TierB_OfficialFp8, DenseFormat::Int8PerChan, KvFormat::Fp8E4m3, slots);
 inline constexpr VramBudget tier_b_bf16_kv_budget =
     vram_budget(WeightTier::TierB_OfficialFp8, DenseFormat::Int8PerChan, KvFormat::Bf16, slots);
-inline constexpr VramBudget tier_b_no_mtp_budget = vram_budget(VramConfig{
-    .weight_tier = WeightTier::TierB_OfficialFp8,
-    .dense_format = DenseFormat::Int8PerChan,
-    .kv_format = KvFormat::Fp8E4m3,
-    .gdn_state_format = GdnStateFormat::Fp32,
-    .mtp = MtpMode::Omitted,
-    .slot_count = slots,
-});
 
 // Compile-time proofs that both precision tiers meet their 2x 24 GiB capacity contracts.
 static_assert(tier_a_budget.fixed_total + tier_a_budget.full_context_bytes <= card_memory_bytes,
@@ -859,11 +837,9 @@ static_assert(tier_a_budget.max_kv_tokens >= max_positions && tier_a_budget.head
               "Tier A keeps over 1 GiB/card headroom beyond full 1M lossless BF16 KV + indexer K");
 static_assert(tier_a_bf16_dense_budget.max_kv_tokens >= max_positions && tier_a_bf16_dense_budget.headroom_at_1m > 0,
               "Tier A with BF16 dense projections still fits full 1M lossless BF16 KV + indexer K");
-static_assert(tier_b_fp8_kv_budget.max_kv_tokens >= 960'000,
-              "Tier B (Official FP8 + INT8 dense + FP8 KV + MTP) fits at least 960K tokens inside 2x 24 GiB");
-static_assert(tier_b_no_mtp_budget.fixed_total + tier_b_no_mtp_budget.full_context_bytes <= card_memory_bytes &&
-                  tier_b_no_mtp_budget.max_kv_tokens >= max_positions,
-              "Tier B without MTP fits full 1,048,576 tokens in FP8 KV + indexer K inside 2x 24 GiB");
+static_assert(tier_b_fp8_kv_budget.fixed_total + tier_b_fp8_kv_budget.full_context_bytes <= card_memory_bytes &&
+                  tier_b_fp8_kv_budget.max_kv_tokens >= max_positions,
+              "Tier B (Official FP8 + INT8 dense) fits full 1,048,576 tokens in FP8 KV + indexer K inside 2x 24 GiB");
 static_assert(tier_b_bf16_kv_budget.max_kv_tokens >= 480'000, "Tier B with lossless BF16 KV fits at least 480K tokens inside 2x 24 GiB");
 
 /** Default Tier A block-pool geometry consumed by `engine.kv`, `engine.prefix`, and `engine.sched`. */

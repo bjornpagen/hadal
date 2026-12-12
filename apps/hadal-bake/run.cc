@@ -58,14 +58,33 @@ template<class WriteFn>
 	                       .total_bytes = hdr->total_bytes, .content_digest = hdr->content_digest};
 }
 
+[[nodiscard]] auto check_inventory(std::filesystem::path const& path, bake::ImageManifest const& image, bake::DraftInclusion drafts)
+    -> core::Result<void, Error> {
+	auto const& h = image.header;
+	auto const expected = h.card == bake::Card::Host ? bake::expected_baked_host_entries(h.ple_format, drafts)
+	                                                : bake::expected_baked_card_entries(h.tier, h.dense_format, drafts);
+	auto const plan = bake::plan_resident(image.entries, expected);
+	if (!plan) {
+		return fail(Failure::InventoryMismatch, std::format("'{}': directory ({} entries) does not match the Qwen4 inventory",
+		                                                    path.string(), image.entries.size()));
+	}
+	if (h.card == bake::Card::Host) { return {}; }
+	auto const& budget = bake::budget_table.at(bake::budget_index(h.tier, h.dense_format, h.kv_format));
+	if (!budget) { return fail(Failure::BakeFailed, std::format("'{}' has no compiled target for its KV format", path.string())); }
+	// Checkpoint-dependent row escapes count toward the slab, while file-only tensors and holes do not.
+	if (plan->bytes > bake::weights_vmm_bytes(*budget)) {
+		return fail(Failure::BakeFailed, std::format("'{}' exceeds the card weight allocation", path.string()));
+	}
+	return {};
+}
+
 /** Streams materialized `payloads` atomically to `path` via the single `engine.bake` streaming encoder. */
 export [[nodiscard]] auto write_qw4i_file(std::filesystem::path const& path, PlanOptions const& profile, bake::Card card,
                                     std::span<bake::NamedPayload const> payloads) -> core::Result<CardBakeOutcome, Error> {
 	auto const layout = bake::plan_image_layout(profile.tier, profile.dense, profile.kv, profile.ple, card, payloads);
 	if (!layout) { return fail(Failure::BakeFailed, std::format("'{}': {}", path.string(), describe_bake_failure(layout.error().failure))); }
-	// Row escapes and tensor alignment depend on the actual checkpoint.
-	if (card != bake::Card::Host && layout->header.total_bytes - layout->header.payload_offset > bake::weights_vmm_bytes(profile.budget())) {
-		return fail(Failure::BakeFailed, std::format("'{}' exceeds the card weight allocation", path.string()));
+	if (card != bake::Card::Host) {
+		if (auto const ok = check_inventory(path, *layout, profile.drafts); !ok) { return std::unexpected(ok.error()); }
 	}
 	return commit_qw4i(path, layout->header.total_bytes, [&](file_write::Output& sink) { return bake::encode_image_to(sink, *layout, payloads); });
 }
@@ -531,42 +550,29 @@ export [[nodiscard]] auto run_bake(BakeOptions const& options) -> core::Result<B
 	                  .host_image = std::move(*host_outcome), .cards = std::move(outcomes)};
 }
 
-[[nodiscard]] auto manifest_matches_inventory(bake::ImageManifest const& m, bake::DraftInclusion drafts) -> bool {
-	auto const expected = m.header.card == bake::Card::Host ? bake::expected_baked_host_entries(m.header.ple_format, drafts)
-	                                                        : bake::expected_baked_card_entries(m.header.tier, m.header.dense_format, drafts);
-	return bake::matches_inventory(m.entries, expected);
-}
-
 /** Opens and verifies a `"QW4I"` image's framing, alignment, SHA-256 digest, payload bounds, and Qwen4 inventory. */
 export [[nodiscard]] auto verify_image(VerifyOptions const& options) -> core::Result<VerifyReport, Error> {
 	auto const mapped = file::Mapping::open(options.image_path);
 	if (!mapped) { return std::unexpected(from_file_error(options.image_path, mapped.error())); }
 	auto const manifest = bake::decode_image_manifest(mapped->bytes());
 	if (!manifest) { return fail(Failure::BakeFailed, std::format("'{}': {}", options.image_path.string(), describe_bake_failure(manifest.error().failure))); }
-	for (auto const& e : manifest->entries) {
-		if (auto const sl = bake::tensor_bytes(mapped->bytes(), e); !sl) {
-			return fail(Failure::BakeFailed, std::format("'{}': {}", options.image_path.string(), describe_bake_failure(sl.error().failure)));
-		}
-	}
 	auto matched = std::optional<bake::DraftInclusion>{};
-	if (options.inventory == InventoryCheck::Auto) {
-		for (auto const c : {bake::DraftInclusion::WithMtpAndDflash2, bake::DraftInclusion::WithMtp, bake::DraftInclusion::CoreOnly}) {
-			if (manifest_matches_inventory(*manifest, c)) { matched = c; break; }
-		}
-		if (!matched) {
-			return fail(Failure::InventoryMismatch,
-			            std::format("'{}': directory ({} entries) does not match any complete Qwen4-35B-A3B inventory (pass --inventory manifest-only for partial images)",
-			                        options.image_path.string(), manifest->entries.size()));
-		}
-	} else if (options.inventory != InventoryCheck::ManifestOnly) {
-		auto const want = options.inventory == InventoryCheck::CoreOnly ? bake::DraftInclusion::CoreOnly
-		                  : options.inventory == InventoryCheck::WithMtp ? bake::DraftInclusion::WithMtp
-		                                                                 : bake::DraftInclusion::WithMtpAndDflash2;
-		if (!manifest_matches_inventory(*manifest, want)) {
-			return fail(Failure::InventoryMismatch, std::format("'{}': directory ({} entries) does not match requested Qwen4 inventory",
-			                                                    options.image_path.string(), manifest->entries.size()));
-		}
-		matched = want;
+	switch (options.inventory) {
+	case InventoryCheck::ManifestOnly: break;
+	case InventoryCheck::CoreOnly: matched = bake::DraftInclusion::CoreOnly; break;
+	case InventoryCheck::WithMtp: matched = bake::DraftInclusion::WithMtp; break;
+	case InventoryCheck::WithMtpAndDflash2: matched = bake::DraftInclusion::WithMtpAndDflash2; break;
+	case InventoryCheck::Auto: {
+		// Host inventories distinguish DFlash2 only. Core and MTP have identical host assets.
+		constexpr auto codebook = bake::hash_tensor_name(bake::host_df2_pred_codebook_name);
+		matched = manifest->header.card != bake::Card::Host ? bake::card_drafts(manifest->entries)
+		          : std::ranges::contains(manifest->entries, codebook, &bake::TensorEntry::name_hash)
+		              ? bake::DraftInclusion::WithMtpAndDflash2 : bake::DraftInclusion::WithMtp;
+		break;
+	}
+	}
+	if (matched) {
+		if (auto const ok = check_inventory(options.image_path, *manifest, *matched); !ok) { return std::unexpected(ok.error()); }
 	}
 	return VerifyReport{.image_path = options.image_path, .header = manifest->header, .requested_check = options.inventory,
 	                    .matched_inventory = matched, .verified_entries = manifest->entries.size()};

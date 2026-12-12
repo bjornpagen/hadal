@@ -52,7 +52,6 @@ export struct RuntimeStatus {
 	model::WeightTier weight_tier;
 	model::DenseFormat dense_format;
 	model::KvFormat kv_format;
-	model::MtpMode mtp_mode;
 	Dflash2Mode dflash2_mode;
 	std::size_t loaded_kernels_per_card;
 	std::size_t active_streams;
@@ -674,7 +673,6 @@ public:
 		    .weight_tier = bundle_.weight_tier(),
 		    .dense_format = bundle_.dense_format(),
 		    .kv_format = bundle_.kv_format(),
-		    .mtp_mode = bundle_.mtp_mode(),
 		    .dflash2_mode = bundle_.dflash2_mode(),
 		    .loaded_kernels_per_card = verified_kernels_per_card,
 		    .active_streams = active,

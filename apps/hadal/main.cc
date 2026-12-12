@@ -373,32 +373,33 @@ template<class Handle>
 		std::print("  Domain:        {}\n  PLE Format:    {}\n  Tensor Count:  {}\n  File Bytes:    {} ({})\n"
 		           "  Payload Bytes: {}\n  SHA-256:       {} (VERIFIED)\n",
 		           card ? std::format("card{}", std::to_underlying(*card)) : std::string{"host"},
-		           eng::ple_format_name(eng::to_ple_format(f->header.ple_format)), f->tensor_count, f->file_bytes,
-		           fmt_size(f->file_bytes), f->payload_bytes, f->content_digest);
+		           eng::ple_format_name(eng::to_ple_format(f->header.ple_format)), f->header.tensor_count, f->header.total_bytes,
+		           fmt_size(f->header.total_bytes), f->header.total_bytes - f->header.payload_offset, f->header.content_digest);
 		return 0;
 	}
 
 	auto const b = eng::BakedBundle::inspect(opts.image_path);
 	if (!b) { std::println("FAIL: {}", eng::describe(b.error())); return 1; }
 	auto const show_file = [&](std::string_view label, eng::FileSummary const& f) {
-		std::println("  {:<14} {} ({}, {} B, {} tensors, SHA-256 {})", label, f.path.string(), fmt_size(f.file_bytes),
-		             f.file_bytes, f.tensor_count, f.content_digest);
+		std::println("  {:<14} {} ({}, {} B, {} tensors, SHA-256 {})", label, f.path.string(), fmt_size(f.header.total_bytes),
+		             f.header.total_bytes, f.header.tensor_count, f.header.content_digest);
 	};
 	auto const show_range = [&](std::string_view label, eng::ByteRange r) {
 		std::println("  {:<14} offset={} bytes={} ({})", label, r.offset, r.bytes, fmt_size(r.bytes));
 	};
 	std::println("QW4I Bundle Inspection (complete 3-file bundle): {}", b->stem.string());
 	print_meta(b->host.header);
-	std::print("  PLE Format:    {} (weight_scale={:.6g})\n  MTP weights:   {}\n  DFlash2:       {}\n",
-	           eng::ple_format_name(b->ple_format), b->ple_weight_scale, eng::mtp_mode_name(b->mtp), eng::dflash2_mode_name(b->dflash2));
-	show_file("Card 0:", b->cards[0]);
-	show_file("Card 1:", b->cards[1]);
+	std::print("  PLE Format:    {} (weight_scale={:.6g})\n  MTP on disk:   {}\n  DFlash2:       {}\n",
+	           eng::ple_format_name(eng::to_ple_format(b->host.header.ple_format)), b->ple_weight_scale, eng::mtp_mode_name(b->mtp), eng::dflash2_mode_name(b->dflash2_mode()));
+	for (auto const [i, file] : std::views::enumerate(b->cards)) {
+		show_file(std::format("Card {}:", i), file);
+		std::println("  GPU weights:   {} B resident", b->resident_bytes.at(core::narrow<std::size_t>(i)));
+	}
 	show_file("Host:", b->host);
 	show_range("PLE Table:", b->ple_table);
 	show_range("Embed Tokens:", b->embed_tokens);
 	if (b->df2_pred_codebook) { show_range("DF2 Codebook:", *b->df2_pred_codebook); }
-	if (auto const budget = eng::budget_for({.weight_tier = b->weight_tier, .dense_format = b->dense_format,
-	                                         .kv_format = b->default_kv_format, .mtp = b->mtp, .dflash2 = b->dflash2})) {
+	if (auto const budget = eng::budget_for(b->profile(b->host.header.kv_format))) {
 		std::println("  TP2 Footprint: {}/card fixed ({}/card VMM total, {} max KV tokens)", cli::format_mib(budget->fixed_total),
 		             cli::format_mib(eng::vmm_slab_bytes(*budget)), budget->max_kv_tokens);
 	}

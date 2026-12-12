@@ -58,12 +58,15 @@ export struct CardSlice {
 	[[nodiscard]] auto operator==(CardSlice const&) const -> bool = default;
 };
 
+export enum class Residency : std::uint8_t { FileOnly, Device };
+
 export struct ExpectedBakedEntry {
 	std::uint64_t name_hash;
 	TensorKind kind;
 	std::size_t rows;
 	std::size_t cols;
 	std::size_t bytes;
+	Residency residency = Residency::FileOnly;
 	[[nodiscard]] constexpr auto operator==(ExpectedBakedEntry const&) const -> bool = default;
 
 	[[nodiscard]] constexpr auto matches(TensorEntry const& entry) const -> bool {
@@ -188,6 +191,14 @@ inline constexpr auto df2_top_templates = std::array<TensorTemplate, 6>{{
     s2(host_df2_pred_codebook_name, model::vocab, model::df2_sel_rank, Placement::HostPinned, KindRule::Bf16Raw),
     s2("candidate_selector.successor_codebook", model::vocab, model::df2_sel_rank, Placement::SplitRows, KindRule::Bf16Raw),
 }};
+
+/** Selects the candidate inventory only. A complete match must follow before using either card. */
+export [[nodiscard]] auto card_drafts(std::span<TensorEntry const> entries) -> DraftInclusion {
+	constexpr auto df2 = hash_tensor_name(df2_top_templates.front().suffix);
+	constexpr auto mtp = hash_tensor_name(mtp_top_templates.front().suffix);
+	if (std::ranges::contains(entries, df2, &TensorEntry::name_hash)) { return DraftInclusion::WithMtpAndDflash2; }
+	return std::ranges::contains(entries, mtp, &TensorEntry::name_hash) ? DraftInclusion::WithMtp : DraftInclusion::CoreOnly;
+}
 
 inline constexpr auto df2_layer_templates = std::array<TensorTemplate, 15>{{
     s1("input_layernorm.weight", model::hidden, Placement::Replicated, KindRule::Bf16Raw),
@@ -353,7 +364,8 @@ export [[nodiscard]] auto expected_baked_card_entries(WeightTier tier, DenseForm
 	auto out = std::vector<ExpectedBakedEntry>{};
 	out.reserve(inventory.size());
 	auto const emit = [&](std::string_view name, TensorKind kind, std::size_t rows, std::size_t cols, std::size_t bytes) {
-		out.push_back({.name_hash = hash_tensor_name(name), .kind = kind, .rows = rows, .cols = cols, .bytes = bytes});
+		out.push_back({.name_hash = hash_tensor_name(name), .kind = kind, .rows = rows, .cols = cols, .bytes = bytes,
+		               .residency = name.starts_with("mtp.") ? Residency::FileOnly : Residency::Device});
 	};
 	for (auto const& s : inventory) {
 		if (s.placement == Placement::HostPinned || s.placement == Placement::ValidateMetadata || s.placement == Placement::Excluded) { continue; }
@@ -416,16 +428,49 @@ export [[nodiscard]] auto expected_baked_host_entries(PleFormat ple_format, Draf
 	return out;
 }
 
-export [[nodiscard]] auto matches_inventory(std::span<TensorEntry const> entries, std::span<ExpectedBakedEntry const> expected) -> bool {
-	if (entries.size() != expected.size()) { return false; }
+export struct ResidentTensor { std::size_t offset; TensorKind kind; };
+export struct WeightCopy { std::size_t source, destination, bytes; };
+export struct ResidentLayout {
+	std::unordered_map<std::uint64_t, ResidentTensor> tensors;
+	std::vector<WeightCopy> copies;
+	std::size_t bytes;
+};
+
+/** File offsets are absolute. Device offsets start at zero and need no space for file-only tensors. */
+export [[nodiscard]] auto plan_resident(std::span<TensorEntry const> entries, std::span<ExpectedBakedEntry const> expected)
+    -> std::optional<ResidentLayout> {
+	if (entries.size() != expected.size()) { return std::nullopt; }
 	auto lookup = std::unordered_map<std::uint64_t, ExpectedBakedEntry>{};
 	lookup.reserve(expected.size());
 	for (auto const& item : expected) { lookup.emplace(item.name_hash, item); }
-	// The image decoder has already established uniqueness of every directory hash.
-	return std::ranges::all_of(entries, [&](TensorEntry const& e) {
-		auto const found = lookup.find(e.name_hash);
-		return found != lookup.end() && found->second.matches(e);
-	});
+	auto retained = std::vector<TensorEntry>{};
+	retained.reserve(entries.size());
+	for (auto const& e : entries) {
+		auto const item = lookup.extract(e.name_hash);
+		if (item.empty() || !item.mapped().matches(e)) { return std::nullopt; }
+		if (item.mapped().residency == Residency::Device) { retained.push_back(e); }
+	}
+	// QW4I permits any directory order, interleaved tensors and holes in the payload.
+	std::ranges::sort(retained, {}, &TensorEntry::offset);
+	auto plan = ResidentLayout{};
+	plan.tensors.reserve(retained.size());
+	auto cursor = model::BumpCursor{};
+	for (auto const& e : retained) {
+		auto const dst = cursor.reserve(e.bytes);
+		plan.tensors.emplace(e.name_hash, ResidentTensor{.offset = dst, .kind = e.kind});
+		// Equal displacements permit copying alignment padding, but never assume padding after the last tensor.
+		if (plan.copies.empty() || e.offset - plan.copies.back().source != dst - plan.copies.back().destination) {
+			plan.copies.push_back({.source = e.offset, .destination = dst, .bytes = e.bytes});
+		} else {
+			plan.copies.back().bytes = cursor.offset - plan.copies.back().destination;
+		}
+	}
+	plan.bytes = cursor.total_bytes();
+	return plan;
+}
+
+export [[nodiscard]] auto matches_inventory(std::span<TensorEntry const> entries, std::span<ExpectedBakedEntry const> expected) -> bool {
+	return plan_resident(entries, expected).has_value();
 }
 
 [[nodiscard]] auto is_excluded(safetensors::Tensor const& t, WeightTier tier, DraftInclusion drafts) -> bool {

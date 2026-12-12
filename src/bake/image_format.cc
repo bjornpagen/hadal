@@ -9,37 +9,23 @@ import :error;
 
 namespace engine::bake {
 
-export [[nodiscard]] constexpr auto budget_index(model::WeightTier t, model::DenseFormat d, model::KvFormat k, model::MtpMode m) -> std::size_t {
-	return (std::size_t{std::to_underlying(t)} << 3U) | (std::size_t{std::to_underlying(d)} << 2U) |
-	       (std::size_t{std::to_underlying(k)} << 1U) | std::size_t{std::to_underlying(m)};
+export [[nodiscard]] constexpr auto budget_index(model::WeightTier t, model::DenseFormat d, model::KvFormat k) -> std::size_t {
+	return (std::size_t{std::to_underlying(t)} << 2U) | (std::size_t{std::to_underlying(d)} << 1U) | std::to_underlying(k);
 }
 
-[[nodiscard]] consteval auto make_budget_table() -> std::array<std::optional<model::VramBudget>, 16> {
-	auto table = std::array<std::optional<model::VramBudget>, 16>{};
+export inline constexpr auto budget_table = [] consteval {
+	auto table = std::array<std::optional<model::VramBudget>, 8>{};
 	for (auto const t : {model::WeightTier::TierA_NvFp4, model::WeightTier::TierB_OfficialFp8}) {
 		for (auto const d : {model::DenseFormat::Int8PerChan, model::DenseFormat::Bf16}) {
 			for (auto const k : {model::KvFormat::Bf16, model::KvFormat::Fp8E4m3}) {
-				for (auto const m : {model::MtpMode::Included, model::MtpMode::Omitted}) {
-					// Tier A has no compiled FP8 KV megakernel; refuse at compile time and boundary.
-					if (t == model::WeightTier::TierA_NvFp4 && k != model::KvFormat::Bf16) {
-						continue;
-					}
-					table.at(budget_index(t, d, k, m)) = model::vram_budget(model::VramConfig{
-					    .weight_tier = t,
-					    .dense_format = d,
-					    .kv_format = k,
-					    .gdn_state_format = model::GdnStateFormat::Fp32,
-					    .mtp = m,
-					    .slot_count = model::slots,
-					});
-				}
+				// Tier A has no compiled FP8 KV megakernel.
+				if (t == model::WeightTier::TierA_NvFp4 && k != model::KvFormat::Bf16) { continue; }
+				table.at(budget_index(t, d, k)) = model::vram_budget(t, d, k, model::slots);
 			}
 		}
 	}
 	return table;
-}
-
-export inline constexpr auto budget_table = make_budget_table();
+}();
 
 /** Per-card weights VMM slab size (routed experts + dense body + lm_head + DFlash2, excluding slot state). */
 export [[nodiscard]] constexpr auto weights_vmm_bytes(model::VramBudget const& budget) -> model::Count {
@@ -350,7 +336,7 @@ export [[nodiscard]] auto decode_image_manifest(std::span<std::byte const> image
 		}
 		if (!seen.insert(hash).second) { return refuse(Failure::DuplicateTensor); }
 		if (off < payload_off || off % tensor_alignment != 0) { return refuse(Failure::MisalignedEntry); }
-		if (bytes > total - off) { return refuse(Failure::OutOfBoundsEntry); }
+		if (off > total || bytes > total - off) { return refuse(Failure::OutOfBoundsEntry); }
 		entries.push_back({.name_hash = hash, .offset = off, .bytes = bytes, .kind = *kind,
 		                   .rows = core::read_le<std::uint32_t>(image, b + 24), .cols = core::read_le<std::uint32_t>(image, b + 28)});
 		ranges.emplace_back(off, off + bytes);

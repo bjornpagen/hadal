@@ -425,11 +425,10 @@ auto hadal_tune_budget_matches_engine_model_and_json_parses(t::Context& ctx) -> 
 	               b.ple_host_bytes_bf16 == model::ple_host_bytes_bf16 && b.ple_host_bytes_fp8 == model::ple_host_bytes_fp8 &&
 	               b.embed_host_bytes == model::embed_host_bytes && b.min_1gib_hugepages_bf16 == 43 && b.min_1gib_hugepages_fp8 == 23,
 	           "hardware & host hugepage constants match model");
-	auto const expected = std::array<std::pair<std::size_t, tune_app::ContextVerdict>, 5>{{
+	auto const expected = std::array<std::pair<std::size_t, tune_app::ContextVerdict>, 4>{{
 	    {model::tier_a_budget.fixed_total, tune_app::ContextVerdict::Fits1M},
 	    {model::tier_a_bf16_dense_budget.fixed_total, tune_app::ContextVerdict::Fits1M},
-	    {model::tier_b_fp8_kv_budget.fixed_total, tune_app::ContextVerdict::Below1M},
-	    {model::tier_b_no_mtp_budget.fixed_total, tune_app::ContextVerdict::Fits1M},
+	    {model::tier_b_fp8_kv_budget.fixed_total, tune_app::ContextVerdict::Fits1M},
 	    {model::tier_b_bf16_kv_budget.fixed_total, tune_app::ContextVerdict::Below1M},
 	}};
 	for (auto i = std::size_t{0}; i < expected.size(); ++i) {

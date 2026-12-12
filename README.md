@@ -21,7 +21,7 @@ Darwin arm64 builds the host programs, emits PTX, and supports offline planning,
 
 ## Weight images and capacity
 
-The baker produces `<stem>.card0.qw4i`, `<stem>.card1.qw4i` and `<stem>.host.qw4i`. Each QW4I v2 directory describes aligned tensors. The engine verifies all three files, their digests, matching profiles, the exact tensor inventory and the card payload sizes. Startup passes those mappings directly to the runtime. After DMA completes the card mappings are released. The host file supplies the PLE table.
+The baker produces `<stem>.card0.qw4i`, `<stem>.card1.qw4i` and `<stem>.host.qw4i`. Each QW4I v2 directory describes aligned tensors. The engine checks all three digests, matching profiles and exact tensor inventories. It validates MTP tensors on disk and excludes them from GPU memory. Each card uses one aligned layout for DMA and kernel addresses. The layout and card mappings are released together after upload. The host file supplies the PLE table.
 
 | Profile | Routed experts | Dense projections | KV |
 |---|---|---|---|
@@ -30,7 +30,7 @@ The baker produces `<stem>.card0.qw4i`, `<stem>.card1.qw4i` and `<stem>.host.qw4
 
 The routing, indexer and HC injection weights retain their baked BF16 or FP32 formats. The LM head stores a four-bit screening plane, two residual planes, row metadata and variable escape records. The baker and device use the same row layout. The residuals reconstruct the original BF16 weights for exact scoring.
 
-Use `hadal-bake plan` for the compiled allocation of a specific profile and `hadal inspect` for the actual files. KV capacity is shared among live sequences and cached prefixes. The model limit of 1,048,576 tokens is also a per-sequence ceiling. Tier B with the MTP and DFlash2 inventory falls short of that limit even with FP8 KV. The plan reports this explicitly.
+Use `hadal-bake plan` for the compiled allocation of a specific profile and `hadal inspect` for the actual files. KV capacity is shared among live sequences and cached prefixes. The model limit of 1,048,576 tokens is also a per-sequence ceiling. Tier B with INT8 dense projections and FP8 KV has room for the full context in the compiled budget. BF16 KV reduces that capacity.
 
 On Linux place the PLE table and DMA storage on NUMA node 0. Provision huge pages for the selected PLE format and consult `hadal-tune budget` for page counts. The host also needs the BF16 token embeddings and, for DFlash2, the predecessor codebook. See [Linux setup](linux/tune/) for the machine-specific tooling.
 
@@ -41,7 +41,7 @@ The trunk has 30 gated delta network layers and 10 sparse attention layers. A sp
 - **Prefill** processes chunks of up to 8,192 tokens. The host enqueues both ends of each peer reduction before the next phase. The per-card arena reserves separate storage for incoming peer writes and persistent flags. Non-overlapping phases share scratch.
 - **Decode** runs a persistent grid. The router builds an ordered expert list and row map, then the expert kernels stream weight tiles with Ampere asynchronous copies. Committed GDN replay completes before a mixed cycle gives the workspace to prefill.
 - **Selection** screens eligible rows with FP64 error bounds and upward rounding. Rank 1 sends its top 64 candidates to rank 0, where the two lists merge and sampling runs once. Deterministic routing, reduction order and tie breaks apply in every build.
-- **Speculation** can use a forced grammar chain, a matching suffix or DFlash2. Each slot owns its proposals and verification scores. The scheduler commits only the accepted prefix and the selected target output. MTP weights can be present in an existing image and are included in its memory budget. There is no live MTP proposer.
+- **Speculation** can use a forced grammar chain, a matching suffix or DFlash2. Each slot owns its proposals and verification scores. The scheduler commits only the accepted prefix and the selected target output.
 - **Prefix reuse** preserves exact token IDs. Paged keys and values accompany the FP32 delta state, convolution histories, unfinished indexer group and DFlash2 ring. Live tables own their page references independently of cache eviction.
 
 The device programs are [prefill](device/qwen4_prefill/), [decode and replay](device/qwen4_mega/) and [DFlash2](device/qwen4_draft/). [Shared primitives](device/prims/) define the inline PTX, tile layouts and synchronization operations. The kernel lists in the foreign launch modules determine the entry counts.
