@@ -658,18 +658,18 @@ struct PrefillWorkspaceLayout {
 	struct Slice {
 		Count offset, bytes;
 	};
-	Slice hc_streams, df2_prompt_taps, hc_inj, phase_sync_counter, peer_rx, hidden_rows;
+	Slice hc_streams, df2_prompt_taps, hc_inj, phase_sync_counter, hidden_rows;
 	Slice hc_norm_scratch, hc_z_scratch, hc_sub_in_f32, ple_v, ple_sig_g;
-	Slice proj_scratch, gdn_z, gdn_a_buf, gdn_b_buf, qsa_k_buf, qsa_v_buf, qsa_idx_qk_buf, qsa_idx_scores_ws;
+	Slice proj_scratch, gdn_z, gdn_a_buf, gdn_b_buf, qsa_idx_qk_buf, qsa_k_buf, qsa_v_buf, qsa_idx_scores_ws;
 	Slice local_out, moe_router_logits, moe_top8_ids, moe_top8_weights, moe_csr_offsets, moe_csr_tile_prefix;
 	Slice moe_csr_rows, moe_gate_buf, moe_up_buf;
-	Slice moe_shared_gate, moe_shared_up, moe_shared_out, moe_slot_out;
+	Slice moe_shared_gate, moe_shared_up, moe_shared_out, moe_slot_out, moe_peer_rx;
 	Slice lm_head_approx, lm_head_upper, lm_head_cta_top64, lm_head_peer_top64;
 	Slice reduction_flags, lm_head_peer_flag;
 	Count total_bytes;
 };
 
-[[nodiscard]] consteval auto make_prefill_workspace() -> PrefillWorkspaceLayout {
+inline constexpr auto prefill_workspace = [] consteval {
 	constexpr Count m = prefill_max_chunk_tokens, bf16 = 2, f32 = 4, u32 = 4;
 	constexpr Count rows = m * hidden * bf16, top = prefill_top_k * prefill_candidate_bytes;
 	PrefillWorkspaceLayout l{};
@@ -685,53 +685,52 @@ struct PrefillWorkspaceLayout {
 	l.df2_prompt_taps = reserve(df2_layers * df2_window * hidden * bf16);
 	l.hc_inj = reserve(m * hc_count * f32);
 	l.phase_sync_counter = reserve(l2_line_bytes);
-	// A peer may write before this card finishes any of its earlier, stream-ordered phases.
-	l.peer_rx = reserve(2 * rows);
 	l.lm_head_peer_top64 = reserve(top);
 	// HC overwrites the final lane in place. WY and FA2 may reuse its input only after all projections have consumed it.
 	l.hidden_rows = reserve(rows);
-	Count const phase = cursor;
+	// The peer cannot send the next attention until it acquires our MoE publication after routed Down.
+	constexpr Count pairs = m * top_k_experts;
+	l.moe_gate_buf = reserve(pairs * moe_inter_per_card * bf16);
 
 	l.hc_norm_scratch = reserve(m * hc_hidden * bf16);
 	// PLE uses the normalized-row region for its key, with the value and gate live only until HC begins.
-	Count const after_norm = cursor;
 	l.ple_v = reserve(rows);
 	l.ple_sig_g = reserve(m * hc_count * f32);
-	cursor = after_norm;
+	cursor = l.ple_v.offset;
 	l.hc_sub_in_f32 = reserve(m * hidden * f32);
 	l.hc_z_scratch = reserve(m * hc_lowrank * bf16);
 
-	cursor = phase;
+	cursor = l.hc_norm_scratch.offset;
 	static_assert(gdn_conv_channels_per_card == 2 * qsa_q_heads_per_card * qsa_head_dim);
 	l.proj_scratch = reserve(m * gdn_conv_channels_per_card * bf16);
-	Count const after_proj = cursor;
 	l.gdn_z = reserve(rows);
 	l.gdn_a_buf = reserve(m * gdn_v_heads_per_card * bf16);
 	l.gdn_b_buf = reserve(m * gdn_v_heads_per_card * bf16);
-	cursor = after_proj;
-	l.qsa_k_buf = reserve(m * qsa_kv_heads_per_card * qsa_head_dim * bf16);
-	l.qsa_v_buf = reserve(m * qsa_kv_heads_per_card * qsa_head_dim * bf16);
+	cursor = l.gdn_z.offset;
 	l.qsa_idx_qk_buf = reserve(m * (idx_q_heads + idx_kv_heads) * idx_head_dim * bf16);
+	l.qsa_k_buf = reserve(m * qsa_kv_heads_per_card * qsa_head_dim * bf16);
+	l.qsa_v_buf = reserve(l.qsa_k_buf.bytes);
+	// The FA2 grid publishes paged K and V before scoring. Only the indexer and query projections stay live.
+	cursor = l.qsa_k_buf.offset;
 	l.qsa_idx_scores_ws = reserve(sm86_sms * (max_positions / idx_compress_ratio) * u32);
 
 	// The output projection starts after WY or FA2. MoE combines its own partial into this same TP2 outbox.
-	cursor = phase;
+	cursor = l.hc_norm_scratch.offset;
 	l.local_out = reserve(rows);
-	constexpr Count pairs = m * top_k_experts;
 	l.moe_router_logits = reserve(m * num_experts * bf16);
 	l.moe_top8_ids = reserve(pairs * u32);
 	l.moe_top8_weights = reserve(pairs * f32);
 	l.moe_csr_offsets = reserve((num_experts + 1) * u32);
 	l.moe_csr_tile_prefix = reserve((num_experts + 1) * u32);
 	l.moe_csr_rows = reserve(pairs * u32);
-	l.moe_gate_buf = reserve(pairs * moe_inter_per_card * bf16);
 	l.moe_up_buf = reserve(pairs * moe_inter_per_card * bf16);
 	l.moe_shared_gate = reserve(m * shared_inter_per_card * bf16);
 	l.moe_shared_up = reserve(m * shared_inter_per_card * bf16);
 	l.moe_shared_out = reserve(m * hidden * bf16);
 	l.moe_slot_out = reserve(pairs * hidden * bf16);
+	l.moe_peer_rx = reserve(rows);
 
-	cursor = phase;
+	cursor = l.hc_norm_scratch.offset;
 	l.lm_head_approx = reserve(vocab_per_card * f32);
 	l.lm_head_upper = reserve(vocab_per_card * f32);
 	l.lm_head_cta_top64 = reserve(sm86_sms * top);
@@ -741,9 +740,7 @@ struct PrefillWorkspaceLayout {
 	l.reduction_flags = reserve(sm86_sms * u32);
 	l.lm_head_peer_flag = reserve(l2_line_bytes);
 	return l;
-}
-
-inline constexpr PrefillWorkspaceLayout prefill_workspace = make_prefill_workspace();
+}();
 inline constexpr Count nvlink_slots = 2, nvlink_tiles = 8;
 struct DecodeFlags {
 	Count nvlink_tile_flags, local_tile_ready_flags, cta_phase_epochs, cta_broadcast_epoch, lm_head_peer_flag, end;
@@ -759,7 +756,7 @@ inline constexpr auto decode_flags = [] consteval {
 	                   .end = flags.total_bytes()};
 }();
 inline constexpr Count workspace_bytes = allocated(decode_flags.end);
-static_assert(workspace_bytes == Count{200} * 1024 * 1024, "shared scratch and persistent generations fit 100 VMM pages");
+static_assert(workspace_bytes == 95 * allocation_granularity, "shared scratch and persistent generations fit 95 VMM pages");
 
 [[nodiscard]] consteval auto vram_budget(VramConfig config) -> VramBudget {
 	Count const routed = routed_expert_bytes_per_card(config.weight_tier);

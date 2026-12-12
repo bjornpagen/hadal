@@ -23,7 +23,9 @@ inline constexpr model::Count lm_head_top_k = model::prefill_top_k;
 static_assert(sizeof(sampling::Candidate) == model::prefill_candidate_bytes && lm_head_top_k == sampling::top_k_bound);
 static_assert(sizeof(prims::Bf16) == 2 && sizeof(float) == 4);
 static_assert(prefill_workspace.local_out.bytes == model::prefill_max_chunk_tokens * model::hidden * sizeof(prims::Bf16) &&
-              prefill_workspace.peer_rx.bytes == 2 * prefill_workspace.local_out.bytes);
+              prefill_workspace.moe_gate_buf.bytes == prefill_workspace.local_out.bytes &&
+              prefill_workspace.moe_peer_rx.bytes == prefill_workspace.local_out.bytes &&
+              prefill_workspace.hc_z_scratch.offset + prefill_workspace.hc_z_scratch.bytes <= prefill_workspace.moe_peer_rx.offset);
 
 inline constexpr int gemm_m_tile = 128, gemm_n_tile = 128, gemm_k_tile = 64, gemm_stages = 3, moe_grouped_m_tile = 64;
 inline constexpr int wy_chunk_size = 32, fa2_q_rows = 64, fa2_kv_tile = 32;
@@ -148,8 +150,8 @@ struct PrefillHcLaneParams {
 };
 
 struct PrefillHcInjectParams {
-	// Reuse follows the intervening peer publication, which follows its previous read.
-	enum class Inbox : uint32_t { Attention = prefill_workspace.peer_rx.offset, Moe = Attention + prefill_workspace.local_out.bytes };
+	// The peer cannot send MoE until it acquires our attention publication after the last attention scratch read.
+	enum class Inbox : uint32_t { Attention = prefill_workspace.moe_gate_buf.offset, Moe = prefill_workspace.moe_peer_rx.offset };
 
 	uint32_t chunk_tokens, nvlink_generation;
 	prims::Bf16 *local_out, *peer_out_dst;
