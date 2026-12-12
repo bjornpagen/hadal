@@ -128,21 +128,18 @@ struct SlotExecution {
 
 export [[nodiscard]] auto build_token_logprob(tokenizer::Tokenizer const& tokenizer, RowScores const& scored, std::uint8_t top_k)
     -> json::TokenLogprob {
-	auto const piece_of = [&tokenizer](tokenizer::Id id) -> std::pair<std::string, std::vector<std::uint8_t>> {
-		auto const raw = tokenizer.token(id).value_or(std::string_view{});
-		auto bytes = std::vector<std::uint8_t>(raw.size());
-		std::ranges::transform(raw, bytes.begin(), [](char ch) { return std::bit_cast<std::uint8_t>(ch); });
-		return {core::utf8::valid(raw) ? std::string{raw} : tokenizer.decode(std::array{id}).value_or(std::string{core::utf8::replacement}), std::move(bytes)};
+	static_assert(model::sampled_vocabulary == tokenizer::vocabulary);
+	auto const piece = [&tokenizer](TokenScore score) -> json::TopLogprob {
+		auto const raw = tokenizer.token(score.id).value();
+		auto bytes = raw | std::views::transform([](char c) { return std::bit_cast<std::uint8_t>(c); });
+		return {.token = core::utf8::valid(raw) ? std::string{raw} : tokenizer.decode(std::array{score.id}).value(),
+		        .logprob = score.logprob, .bytes = std::ranges::to<std::vector>(bytes), .token_id = score.id};
 	};
-	auto [tok_str, tok_bytes] = piece_of(scored.emitted.id);
-	auto tops = std::vector<json::TopLogprob>{};
-	auto const count = std::min<std::size_t>(top_k, scored.count);
-	tops.reserve(count);
-	for (auto i = std::size_t{0}; i < count; ++i) {
-		auto [c_str, c_bytes] = piece_of(scored.top[i].id);
-		tops.push_back({.token = std::move(c_str), .logprob = scored.top[i].logprob, .bytes = std::move(c_bytes), .token_id = scored.top[i].id});
-	}
-	return {.token = std::move(tok_str), .logprob = scored.emitted.logprob, .bytes = std::move(tok_bytes), .top_logprobs = std::move(tops)};
+	auto emitted = piece(scored.emitted);
+	auto const top = std::span{scored.top}.first(std::min<std::size_t>(top_k, scored.count));
+	auto tops = top | std::views::transform([&](TokenScore c) { return c.id == scored.emitted.id ? emitted : piece(c); }) |
+	            std::ranges::to<std::vector>();
+	return {.token = std::move(emitted.token), .logprob = emitted.logprob, .bytes = std::move(emitted.bytes), .top_logprobs = std::move(tops)};
 }
 
 /** Minimal `kv::Device` collector capturing geometry-independent `kv::Command` ops directly. */

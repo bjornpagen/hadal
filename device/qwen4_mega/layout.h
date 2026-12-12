@@ -300,7 +300,7 @@ struct MegaParams {
 	sampling::Rule const* sampling_rules;
 	float ple_weight_scale;
 	qwen4::StepResults* results;
-	qwen4::ScoreOutput score_output;
+	decltype(slot_mask) score_slots;
 	model::Card card;
 };
 

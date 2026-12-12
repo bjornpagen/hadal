@@ -637,7 +637,7 @@ auto dual_gpu_non_deadlocking_enqueue_and_settled_slot_abi(t::Context& ctx) -> v
 				auto const& l = fake.launches()[i];
 				if (l.entry == "hadal_mega_step_tier_a_bf16kv") {
 					auto const p = read_launch_params<qmega::MegaParams>(l);
-					ctx.expect(p && p->score_output == qmega::ScoreOutput::Omit, "Logprobs::Off skips score output");
+					ctx.expect(p && p->score_slots == 0U, "Logprobs::Off skips score output");
 					if (l.ordinal == 0) { saw_c0_mega = true; } else if (l.ordinal == 1) { saw_c1_mega = true; }
 				}
 				if (l.entry == "hadal_gdn_replay_commit") { saw_premature_commit = true; }
@@ -693,7 +693,7 @@ auto dual_gpu_non_deadlocking_enqueue_and_settled_slot_abi(t::Context& ctx) -> v
 						ctx.expect(p && eng::device_address_of(p->results) == hw.step_results.device_address() && p->score_output == output, "prefill score output");
 					} else if (l.entry == "hadal_mega_step_tier_a_bf16kv") {
 						auto const p = read_launch_params<qmega::MegaParams>(l);
-						ctx.expect(p && eng::device_address_of(p->results) == hw.step_results.device_address() && p->score_output == output, "mega score output");
+						ctx.expect(p && eng::device_address_of(p->results) == hw.step_results.device_address() && p->score_slots == (mode == json::Logprobs::On ? p->slot_mask : 0U), "mega score output");
 					}
 				}
 			};

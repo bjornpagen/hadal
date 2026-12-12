@@ -812,12 +812,13 @@ export [[nodiscard]] auto draft_tokens(DeviceHardware& hw, sched::Row const& row
 	static_assert(model::slots <= std::numeric_limits<decltype(mega.slot_mask)>::digits);
 	for (auto const& r : input.rows) {
 		auto const slot = core::narrow<unsigned>(r.row.slot.index());
+		auto const bit = 1U << slot;
 		// Repeated slots would rewrite a presence image still being read by DMA.
-		core::invariant((mega.slot_mask & (1U << slot)) == 0U);
-		if (r.logprobs == json::Logprobs::On) { mega.score_output = qwen4_mega::ScoreOutput::Copy; }
+		core::invariant((mega.slot_mask & bit) == 0U);
+		if (r.logprobs == json::Logprobs::On) { mega.score_slots |= bit; }
 		control.sampling_rules[slot] = r.row.rule;
 		control.presence_penalties[slot] = static_cast<float>(r.presence.penalty());
-		mega.slot_mask |= 1U << slot;
+		mega.slot_mask |= bit;
 		core::invariant(r.proposals.size() < model::max_verify_rows - mega.active_rows);
 		auto pos = r.row.position;
 		for (auto const token : std::views::concat(std::views::single(r.row.token), r.proposals)) {

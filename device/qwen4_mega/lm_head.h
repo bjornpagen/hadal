@@ -201,12 +201,12 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 
 	// A bad row must still complete every later exchange before the host can refuse this step.
 	if (!can_sample) { return; }
-	auto settle = [&] __attribute__((always_inline)) (unsigned first, unsigned end) -> sampling::Settled {
+	auto settle = [&] __attribute__((always_inline)) (unsigned slot, unsigned first, unsigned end) -> sampling::Settled {
 		for (unsigned row = first; ; ++row) {
 			unsigned const step = row - first, pos = params.row_positions[row];
 			model::Count const offset = static_cast<model::Count>(row) * lm_head_top_k;
 			auto const* const top64 = merged_top64_buf + offset;
-			if (params.score_output == qwen4::ScoreOutput::Copy) {
+			if ((params.score_slots & (1U << slot)) != 0U) {
 				for (unsigned i = 0U; i < top_k; ++i) { params.results->scores[offset + i] = top64[i]; }
 			}
 			auto& target = sh.target_surv;
@@ -238,7 +238,7 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 		unsigned end = first + 1U;
 		while (end < params.active_rows && params.row_slots[end] == slot) { ++end; }
 		sh.rule_smem = params.sampling_rules[slot];
-		params.results->settled[slot] = settle(first, end);
+		params.results->settled[slot] = settle(slot, first, end);
 		first = end;
 	}
 }
