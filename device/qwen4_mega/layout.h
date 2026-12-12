@@ -25,6 +25,7 @@
 #include "prims/shared.h"
 #include "prims/sync.h"
 #include "prims/thread.h"
+#include "qwen4/mma_gemm.h"
 #endif
 
 namespace engine::device::qwen4_mega {
@@ -378,8 +379,7 @@ struct MegaExec {
 						}
 					}
 					if (prims::warp_and(ready ? 1U : 0U) != 0U) { break; }
-					prims::nanosleep(sleep);
-					sleep = sleep * 2U < prims::remote_backoff.ceiling_ns ? sleep * 2U : prims::remote_backoff.ceiling_ns;
+					sleep = prims::remote_backoff.pause(sleep);
 				}
 				// The vote reports readiness. Lane zero must also inherit every other lane's acquires before publishing.
 				prims::sync_warp();
@@ -428,22 +428,11 @@ struct Reduction {
 	}
 };
 
-template<class ActSwizzle, qwen4::StepScaleLayout ScaleLayout = qwen4::StepScaleLayout::Absent>
-struct MegaGemmStage {
-	alignas(128) prims::Chunk weights[4U * 32U];
-	alignas(128) unsigned char act_tile[ActSwizzle::bytes];
-};
-
-template<class ActSwizzle>
-struct MegaGemmStage<ActSwizzle, qwen4::StepScaleLayout::Present> {
-	alignas(128) prims::Chunk weights[4U * 32U];
-	alignas(16) prims::E4m3 scales[4U][4U][16U];
-	alignas(128) unsigned char act_tile[ActSwizzle::bytes];
-};
-
-template<class ActSwizzle, qwen4::StepScaleLayout ScaleLayout = qwen4::StepScaleLayout::Absent>
+template<prims::fragment::SwizzleLayout ActSwizzle, qwen4::StepScaleLayout ScaleLayout = qwen4::StepScaleLayout::Absent>
 struct MegaGemmShared {
-	MegaGemmStage<ActSwizzle, ScaleLayout> stages[mma_ring_stages];
+	static constexpr int columns = ActSwizzle::row_bytes / static_cast<int>(sizeof(prims::Bf16));
+	static_assert(columns == 64 && ProducerRole::count == 4);
+	qwen4::GemmStageStorage<ScaleLayout, ActSwizzle::rows, ProducerRole::count * prims::tile::mma_m, columns, ProducerRole::threads> stages[mma_ring_stages];
 	// Stride-9 padding eliminates 2-way bank conflicts when 16 lanes scatter rows r and r+8 in parallel.
 	float scratch[4][16][9];
 };
@@ -453,15 +442,13 @@ template<prims::WeightTileDecoder Decoder, unsigned OutRows, unsigned InCols, pr
          unsigned MaxSubTiles, class RowSrcFn, class EmitFn>
 __attribute__((device, always_inline)) inline void
 mega_tile_gemm_step(MegaExec& exec,
-                    MegaGemmShared<ActSwizzle, prims::HasGroup16StepScale<Decoder> ? qwen4::StepScaleLayout::Present
-                                                                                   : qwen4::StepScaleLayout::Absent>& sh,
+                    MegaGemmShared<ActSwizzle, qwen4::step_layout<Decoder>>& sh,
                     unsigned rtile, unsigned nt_group, unsigned nt_active, unsigned n_count, prims::Bf16 const* input_bf16,
                     prims::Chunk const* weights, void const* scales, float scale2, RowSrcFn&& map_row, EmitFn&& emit_consumer) {
 	static_assert(OutRows % 64U == 0U && InCols % static_cast<unsigned>(Decoder::tile_k_per_chunk) == 0U && (MaxSubTiles == 1U || MaxSubTiles == 2U));
 	constexpr unsigned k_chunk_stride = static_cast<unsigned>(Decoder::tile_k_per_chunk), act_chunks_per_row = k_chunk_stride / 8U,
 	                   k_iters = InCols / k_chunk_stride;
 	constexpr bool with_step_scales = prims::HasGroup16StepScale<Decoder>;
-	static_assert(!prims::HasBlockScaleEpilogue<Decoder>);
 	static_assert(ActSwizzle::rows == MaxSubTiles * mma_tile_n && act_chunks_per_row <= static_cast<unsigned>(ActSwizzle::chunks_per_row));
 
 	auto const [once, reused] = qwen4::policies();
@@ -490,7 +477,7 @@ mega_tile_gemm_step(MegaExec& exec,
 				unsigned const r_loc = a_idx / act_chunks_per_row, c_chunk = a_idx % act_chunks_per_row, local_n = nt_group * 8U + r_loc;
 				unsigned const src_row = map_row(local_n < n_count ? local_n : 0U);
 				prims::copy_async<prims::Prefetch::None>(
-				    prims::shared_address(stage.act_tile + ActSwizzle::offset(static_cast<int>(r_loc), static_cast<int>(c_chunk))),
+				    prims::shared_address(stage.activations + ActSwizzle::offset(static_cast<int>(r_loc), static_cast<int>(c_chunk))),
 				    aligned_ptr<prims::Chunk>(input_bf16 + static_cast<model::Count>(src_row) * InCols + k_base + model::Count{8} * c_chunk), reused);
 			}
 			exec.prod_cursor = ring.commit_filled(prims::move(wt));
@@ -503,7 +490,7 @@ mega_tile_gemm_step(MegaExec& exec,
 			auto rt = ring.acquire_read(prims::move(exec.cons_cursor), prims::block_backoff);
 			auto const& stage = sh.stages[rt.stage()];
 			typename Decoder::Decoded const decoded = Decoder::decode(prims::load_shared(prims::shared_address(stage.weights + cw * 32U + exec.lane)));
-			prims::SharedAddress const act_addr = prims::shared_address(stage.act_tile);
+			prims::SharedAddress const act_addr = prims::shared_address(stage.activations);
 #pragma unroll
 			for (int step = 0; step < Decoder::k_steps_per_chunk; ++step) {
 				typename Decoder::StepScale step_scale{};
@@ -525,15 +512,7 @@ mega_tile_gemm_step(MegaExec& exec,
 			exec.cons_cursor = ring.release_drained_warp(prims::move(rt), exec.lane);
 		}
 
-		typename Decoder::EpilogueScale ep{};
-		if constexpr (prims::HasPerChannelEpilogue<Decoder>) {
-			auto const* const sc = static_cast<float const*>(scales);
-			unsigned const row_top = out_row_base + cw * 16U + g;
-			ep = {.row_top = prims::load_constant_f32(sc + row_top, once),
-			      .row_bottom = prims::load_constant_f32(sc + row_top + 8U, once)};
-		} else if constexpr (prims::HasTensorScale2Epilogue<Decoder>) {
-			ep = {.scale_2 = scale2};
-		}
+		auto const ep = qwen4::epilogue_scale<Decoder>(static_cast<float const*>(scales), scale2, out_row_base + cw * 16U + g, once);
 		acc0 = Decoder::apply_epilogue(acc0, ep);
 		if constexpr (MaxSubTiles == 2U) {
 			if (nt_active == 2U) { acc1 = Decoder::apply_epilogue(acc1, ep); }

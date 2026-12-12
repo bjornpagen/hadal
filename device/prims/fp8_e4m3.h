@@ -130,66 +130,12 @@ template<unsigned selector>
 }
 #endif
 
-/**
- * Tier B Official FP8 E4M3FN tile decoder: 16 bytes per lane hold 4 words of standard E4M3FN bytes in fragment
- * order (word 2s holds k 0..7 top/bot, word 2s+1 holds k 8..15 top/bot), decoding to 2 k16 mma AFragments (K = 32)
- * with a 128x128 FP32 block scale applied at the epilogue.
- */
-struct Fp8E4m3Tile {
-	static constexpr int bits_per_element = 8;
-	static constexpr int k_steps_per_chunk = 2;
-	static constexpr int tile_rows = 128;
-	static constexpr int tile_k_per_chunk = 16 * k_steps_per_chunk;
+struct E4m3Blocks {
 	static constexpr int scale_block = 128;
-
-	struct Decoded {
-		AFragment step[k_steps_per_chunk];
-	};
-
-	struct StepScale {};
-
-	struct EpilogueScale {
-		float block_scale;
-	};
-
-	[[nodiscard]] static constexpr auto decode_model(Chunk chunk) -> Decoded {
-		Decoded decoded{};
-		for (decltype(sizeof(0)) s = 0; s < static_cast<decltype(sizeof(0))>(k_steps_per_chunk); ++s) {
-			E4m3DecodedPairs const low_k = decode_e4m3_x4_model(chunk.word[2 * s]);
-			E4m3DecodedPairs const high_k = decode_e4m3_x4_model(chunk.word[2 * s + 1]);
-			decoded.step[s] = {.reg = {low_k.lo.bits, low_k.hi.bits, high_k.lo.bits, high_k.hi.bits}};
-		}
-		return decoded;
-	}
-
-	[[nodiscard]] static constexpr auto apply_step_scale_model(AFragment fragment, StepScale const&) -> AFragment {
-		return fragment;
-	}
-
-	[[nodiscard]] static constexpr auto apply_epilogue(Accumulator accumulator, EpilogueScale const& scale) -> Accumulator {
-		return {.reg = {
-		            accumulator.reg[0] * scale.block_scale,
-		            accumulator.reg[1] * scale.block_scale,
-		            accumulator.reg[2] * scale.block_scale,
-		            accumulator.reg[3] * scale.block_scale,
-		        }};
-	}
-
+	struct EpilogueScale { float block_scale; };
+	static constexpr auto model_word = decode_e4m3_x4_model;
 #if defined(__CUDA_ARCH__)
-	[[nodiscard]] __attribute__((device)) static auto decode(Chunk chunk) -> Decoded {
-		Decoded decoded{};
-#pragma unroll
-		for (decltype(sizeof(0)) s = 0; s < static_cast<decltype(sizeof(0))>(k_steps_per_chunk); ++s) {
-			E4m3DecodedPairs const low_k = decode_e4m3_x4(chunk.word[2 * s]);
-			E4m3DecodedPairs const high_k = decode_e4m3_x4(chunk.word[2 * s + 1]);
-			decoded.step[s] = {.reg = {low_k.lo.bits, low_k.hi.bits, high_k.lo.bits, high_k.hi.bits}};
-		}
-		return decoded;
-	}
-
-	[[nodiscard]] __attribute__((device)) static auto apply_step_scale(AFragment fragment, StepScale const&) -> AFragment {
-		return fragment;
-	}
+	static constexpr auto device_word = decode_e4m3_x4;
 #endif
 };
 

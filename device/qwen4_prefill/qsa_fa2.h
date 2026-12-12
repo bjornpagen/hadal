@@ -17,16 +17,12 @@ namespace engine::device::qwen4_prefill {
 namespace qsa_detail {
 
 inline constexpr int q_rows = fa2_q_rows, kv_tile = fa2_kv_tile, head_dim = static_cast<int>(model::qsa_head_dim);
-inline constexpr int q_heads = static_cast<int>(model::qsa_q_heads_per_card), idx_q_heads = static_cast<int>(model::idx_q_heads);
-inline constexpr int idx_dim = static_cast<int>(model::idx_head_dim), idx_compress = static_cast<int>(model::idx_compress_ratio);
-inline constexpr int idx_budget_blocks = static_cast<int>(model::idx_budget_blocks), total_warps = 8, p_stride = kv_tile + 8;
+inline constexpr int q_heads = static_cast<int>(model::qsa_q_heads_per_card), total_warps = 8, p_stride = kv_tile + 8;
 inline constexpr uint32_t u_qr = static_cast<uint32_t>(q_rows), u_kvt = static_cast<uint32_t>(kv_tile), u_qh = static_cast<uint32_t>(q_heads),
-                          u_tw = static_cast<uint32_t>(total_warps), u_ic = static_cast<uint32_t>(idx_compress),
-                          u_ib = static_cast<uint32_t>(idx_budget_blocks);
+                          u_tw = static_cast<uint32_t>(total_warps), u_ic = static_cast<uint32_t>(model::idx_compress_ratio);
 inline constexpr float qsa_scale_log2 = 0.0625F * prims::sfu::log2_e, neg_inf_score = -1.0e30F;
 
-static_assert(q_rows == 64 && kv_tile == 32 && head_dim == 256 && q_heads == 8 && idx_q_heads == 4 && idx_dim == 128 &&
-              idx_compress == 4 && idx_budget_blocks == 512);
+static_assert(q_rows == 64 && kv_tile == 32 && head_dim == 256 && q_heads == 8 && u_ic == 4);
 
 using QSwizzle = prims::fragment::XorSwizzle<head_dim * 2, q_rows>;
 using KvSwizzle = prims::fragment::XorSwizzle<head_dim * 2, kv_tile>;
@@ -53,7 +49,7 @@ struct SparseShared {
 	};
 	alignas(128) QTileBuf q_rows_buf;
 	alignas(128) KvTileBuf k_tile;
-	alignas(128) uint32_t selected_blocks[idx_budget_blocks];
+	alignas(128) uint32_t selected_blocks[qwen4::radix_top_k];
 	union {
 		RadixBranch radix;
 		AttnBranch attn;
@@ -379,8 +375,8 @@ __attribute__((device, always_inline)) inline void run_sparse_fa2(QsaFa2Params c
 	for (uint32_t tok = cta; tok < params.chunk_tokens; tok += n_ctas) {
 		uint32_t const q_pos = params.pos0 + tok, num_complete = q_pos / u_ic;
 		// Short prefixes of a sparse chunk keep every completed group, so they need no indexer scores.
-		if (num_complete > u_ib) {
-			if (warp < static_cast<uint32_t>(idx_q_heads)) {
+		if (num_complete > qwen4::radix_top_k) {
+			if (warp < static_cast<uint32_t>(model::idx_q_heads)) {
 				TrunkPool::normalize_indexer_query(smem.sparse.radix.q_idx, params.idx_qk_in, params.idx_q_norm_weight, tok, q_pos, warp, lane_id);
 			}
 			all_sync.sync();
@@ -408,9 +404,7 @@ __attribute__((device, always_inline)) inline void run_sparse_fa2(QsaFa2Params c
 		for (uint32_t t_idx = 0U; t_idx < num_tiles; ++t_idx) {
 			uint32_t const tile_tok_base = t_idx * u_kvt;
 			auto sparse_pos = [&] __attribute__((always_inline)) (uint32_t r) -> uint32_t {
-				uint32_t const si = tile_tok_base + r;
-				return si < blk_tokens ? (smem.sparse.selected_blocks[si >> 2U] * 4U + (si & 3U))
-				                       : (si < total_sel ? (tail_start + (si - blk_tokens)) : tail_start);
+				return TrunkPool::selected_token(smem.sparse.selected_blocks, blk_tokens, tail_start, tile_tok_base + r, total_sel, 0U);
 			};
 			load_kv_tile_32(params, 0U, smem.sparse.k_tile, nullptr, once, sparse_pos);
 			all_sync.sync();

@@ -60,7 +60,7 @@ __attribute__((device, always_inline)) inline void nvlink_sync_and_hc_inject(Pre
 		float y_val[8];
 		qwen4::hc_load_reduced_y(params.local_out + row_off, params.local_peer_rx + row_off, tid, y_val, arrived);
 		qwen4::hc_inject_4lane(y_val, params.hc_inj + static_cast<model::Count>(tok) * model::hc_count,
-		                       params.hc_streams + static_cast<model::Count>(tok) * model::hc_hidden, tid);
+		                       params.hc_streams + static_cast<model::Count>(tok) * model::hc_hidden, tid, sync);
 	}
 }
 

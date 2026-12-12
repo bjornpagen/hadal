@@ -15,6 +15,14 @@ struct TrunkPool {
 	static constexpr Count num_layers = model::qsa_layers, head_dim = model::qsa_head_dim, idx_head_dim = model::idx_head_dim;
 	static constexpr Count idx_compress = model::idx_compress_ratio, block_tokens = model::kv_block_tokens, sub_blocks_per_page = block_tokens / idx_compress;
 
+	// Full prefill tiles need a valid tail address for padding. Decode excludes padding before expanding a split.
+	[[nodiscard]] static constexpr auto selected_token(auto const& ids, unsigned retained, unsigned tail,
+	                                                   unsigned offset, unsigned extent, unsigned base) -> unsigned {
+		constexpr unsigned width = static_cast<unsigned>(idx_compress);
+		auto const index = base + offset;
+		return index < retained ? ids[index / width] * width + index % width : (offset < extent ? tail + (index - retained) : tail);
+	}
+
 #if defined(__CUDA_ARCH__)
 	[[nodiscard]] __attribute__((device, always_inline)) static auto resolve_address(unsigned const* block_tables, unsigned slot,
 	                                                                                 unsigned pos) -> KvAddress {

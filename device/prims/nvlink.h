@@ -49,11 +49,7 @@ private:
 /** Polls a local-VRAM monotonic 32-bit sentinel with `ld.acquire.sys` and explicit exponential `nanosleep` backoff. */
 [[nodiscard]] __attribute__((device)) inline auto poll_local_sentinel(unsigned const* flag, unsigned expected)
     -> PeerArrived {
-	unsigned sleep = remote_backoff.first_ns;
-	while (static_cast<int>(load_acquire_sys_u32(flag) - expected) < 0) {
-		nanosleep(sleep);
-		sleep = sleep * 2U < remote_backoff.ceiling_ns ? sleep * 2U : remote_backoff.ceiling_ns;
-	}
+	remote_backoff.wait_while([&] { return static_cast<int>(load_acquire_sys_u32(flag) - expected) < 0; });
 	return PeerWitnessGrant::arrived();
 }
 

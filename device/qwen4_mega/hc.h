@@ -129,8 +129,6 @@ __attribute__((device, always_inline)) inline void pre_mix(MegaExec& exec, unsig
 	    exec, workspace, weights, active_rows, tap_slot, ws_ptr<prims::Bf16>(workspace, mega_workspace.hc_sub_in));
 }
 
-enum class PostInjectMode : unsigned char { InjectOnly = 0, InjectAndNorm = 1 };
-
 // Spare CTAs warm only the first ringful for each immediately runnable projection tile.
 // The remaining weights stream through cp.async as consumers return stages.
 template<prims::WeightTileDecoder Decoder, model::Count Rows, model::Count Cols>
@@ -151,10 +149,10 @@ prefetch_projection(prims::Chunk const* weights, unsigned spare_cta, unsigned ti
 	}
 }
 
-template<PostInjectMode Mode, Sublayer Layer, prims::WeightTileDecoder Decoder>
+template<Sublayer Layer, prims::WeightTileDecoder Decoder, class... Norm>
 __attribute__((device, always_inline)) inline void
-nvlink_reduce_inject_and_prefetch(MegaExec& exec, unsigned char* workspace, prims::Bf16 const* next_norm,
-                                  unsigned active_rows, prims::Chunk const* weights) {
+nvlink_reduce_inject_and_prefetch(MegaExec& exec, unsigned char* workspace, unsigned active_rows,
+                                  prims::Chunk const* weights, Norm... next_norm) {
 	struct NormShared { float warp_scratch[32]; };
 	using Tiles = Reduction<Layer>;
 	auto const* const local_part = ws_ptr<prims::Bf16>(workspace, mega_workspace.sublayer_local_partial);
@@ -167,14 +165,10 @@ nvlink_reduce_inject_and_prefetch(MegaExec& exec, unsigned char* workspace, prim
 		model::Count const y_off = static_cast<model::Count>(exec.cta) * model::hidden, h_off = static_cast<model::Count>(exec.cta) * model::hc_hidden;
 		float y_val[8];
 		qwen4::hc_load_reduced_y(local_part + y_off, peer_in + y_off, exec.tid, y_val, arrived);
-		if constexpr (Mode == PostInjectMode::InjectOnly) {
-			qwen4::hc_inject_4lane(y_val, inj_buf + static_cast<model::Count>(exec.cta) * model::hc_count, h_stream + h_off, exec.tid);
-		} else {
-			qwen4::hc_inject_and_rmsnorm_4lane(y_val, inj_buf + static_cast<model::Count>(exec.cta) * model::hc_count, next_norm,
-			                                   h_stream + h_off, ws_ptr<prims::Bf16>(workspace, mega_workspace.hc_norm_scratch) + h_off,
-			                                   arena_as<NormShared>(*exec.smem).warp_scratch, exec.tid, exec);
-		}
-	} else if constexpr (Mode == PostInjectMode::InjectOnly) {
+		qwen4::hc_inject_4lane(y_val, inj_buf + static_cast<model::Count>(exec.cta) * model::hc_count, h_stream + h_off, exec.tid, exec,
+		    qwen4::NextNorm{.weights = next_norm, .row = ws_ptr<prims::Bf16>(workspace, mega_workspace.hc_norm_scratch) + h_off,
+		                    .scratch = arena_as<NormShared>(*exec.smem).warp_scratch}...);
+	} else if constexpr (sizeof...(Norm) == 0) {
 		prefetch_projection<Decoder, model::hc_hidden, model::hidden>(weights, exec.cta - active_rows, exec.tid);
 	} else {
 		prefetch_projection<Decoder, model::hc_lowrank, model::hc_hidden>(weights, exec.cta - active_rows, exec.tid);
@@ -183,16 +177,17 @@ nvlink_reduce_inject_and_prefetch(MegaExec& exec, unsigned char* workspace, prim
 }
 
 __attribute__((device, always_inline)) inline void post_inject_ple(MegaExec& exec, MegaParams const& params) {
-	nvlink_reduce_inject_and_prefetch<PostInjectMode::InjectOnly, Sublayer::Moe, prims::Bf16Tile>(
-	    exec, params.workspace, nullptr, params.active_rows, params.weights->ple.w_key);
+	nvlink_reduce_inject_and_prefetch<Sublayer::Moe, prims::Bf16Tile>(
+	    exec, params.workspace, params.active_rows, params.weights->ple.w_key);
 }
 
 template<prims::WeightTileDecoder DenseDecoder, DFlash2Tap TapMode, HcInjectMode InjectMode, Sublayer Layer>
 __attribute__((device, always_inline)) inline void fused_inject_and_pre_mix(MegaExec& exec, unsigned char* workspace,
                                                                             HcWeights const& next_hc,
                                                                             unsigned active_rows, int tap_slot, prims::Bf16* sub_in_out) {
-	nvlink_reduce_inject_and_prefetch<PostInjectMode::InjectAndNorm, Layer, DenseDecoder>(
-	    exec, workspace, next_hc.norm, active_rows, next_hc.w_down);
+	auto const* norm = next_hc.norm;
+	nvlink_reduce_inject_and_prefetch<Layer, DenseDecoder>(
+	    exec, workspace, active_rows, next_hc.w_down, norm);
 	mix_from_normalized<DenseDecoder, TapMode, InjectMode>(exec, workspace, next_hc, active_rows, tap_slot, sub_in_out);
 }
 

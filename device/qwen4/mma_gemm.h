@@ -17,6 +17,8 @@
 namespace engine::device::qwen4 {
 
 enum class StepScaleLayout : unsigned char { Absent, Present };
+template<prims::WeightTileDecoder Decoder>
+inline constexpr auto step_layout = prims::HasGroup16StepScale<Decoder> ? StepScaleLayout::Present : StepScaleLayout::Absent;
 
 template<StepScaleLayout Layout, int MTile, int NTile, int KTile, int WeightChunksPerStage>
 struct GemmStageStorage {
@@ -46,6 +48,17 @@ template<unsigned OutRows, unsigned InCols>
 }
 
 #if defined(__CUDA_ARCH__)
+
+template<prims::WeightTileDecoder Decoder>
+[[nodiscard]] __attribute__((device, always_inline)) inline auto
+epilogue_scale(float const* scales, float scale2, unsigned row, prims::Policy<prims::Eviction::First> once) -> typename Decoder::EpilogueScale {
+	static_assert(!prims::HasBlockScaleEpilogue<Decoder>);
+	if constexpr (prims::HasPerChannelEpilogue<Decoder>) {
+		return {.row_top = prims::load_constant_f32(scales + row, once), .row_bottom = prims::load_constant_f32(scales + row + 8U, once)};
+	}
+	if constexpr (prims::HasTensorScale2Epilogue<Decoder>) { return {.scale_2 = scale2}; }
+	return {};
+}
 
 // All lanes execute each MMA. The activation source alone knows how to pad the final token tile.
 template<unsigned SplitWarps, unsigned KDim, class LoadB>
@@ -116,8 +129,7 @@ struct PrefillGemmTileCore {
 	using Consumers = prims::Warps<producer_warps, consumer_warps>;
 	using Ring = prims::StageRing<stages, static_cast<unsigned>(Producers::threads), static_cast<unsigned>(Consumers::count)>;
 	using ActSwizzle = prims::fragment::XorSwizzle<KTile * 2, MTile>;
-	using StageData =
-	    GemmStageStorage<with_step_scales ? StepScaleLayout::Present : StepScaleLayout::Absent, MTile, NTile, KTile, weight_chunks_per_stage>;
+	using StageData = GemmStageStorage<step_layout<Decoder>, MTile, NTile, KTile, weight_chunks_per_stage>;
 	using ConsumerBarrier = prims::NamedBarrier<1, Consumers::count>;
 	using AllWarpsBarrier = prims::NamedBarrier<3, producer_warps + consumer_warps>;
 	static_assert(warp_n_blocks == 2 && (warp_m_blocks == 4 || warp_m_blocks == 8) && prims::fragment::conflict_free<ActSwizzle>());
@@ -234,13 +246,8 @@ struct PrefillGemmTileCore {
 		unsigned const row_g = lane_id / 4U, col_t = (lane_id % 4U) * 2U, n_base = n_tile_idx * static_cast<unsigned>(NTile);
 #pragma unroll
 		for (int nb = 0; nb < warp_n_blocks; ++nb) {
-			typename Decoder::EpilogueScale ep{};
-			if constexpr (prims::HasTensorScale2Epilogue<Decoder>) { ep = {.scale_2 = tensor_scale2}; }
-			else if constexpr (prims::HasPerChannelEpilogue<Decoder>) {
-				unsigned const n_top = n_base + (n_warp * static_cast<unsigned>(warp_n_blocks) + static_cast<unsigned>(nb)) * 16U + row_g;
-				ep = {.row_top = prims::load_constant_f32(epilogue_scales + n_top, once),
-				      .row_bottom = prims::load_constant_f32(epilogue_scales + n_top + 8U, once)};
-			}
+			unsigned const n_top = n_base + (n_warp * static_cast<unsigned>(warp_n_blocks) + static_cast<unsigned>(nb)) * 16U + row_g;
+			auto const ep = epilogue_scale<Decoder>(epilogue_scales, tensor_scale2, n_top, once);
 #pragma unroll
 			for (int mb = 0; mb < warp_m_blocks; ++mb) { acc[nb][mb] = Decoder::apply_epilogue(acc[nb][mb], ep); }
 		}

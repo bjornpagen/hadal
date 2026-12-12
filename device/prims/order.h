@@ -152,11 +152,7 @@ inline constexpr Backoff remote_backoff = {.first_ns = 64, .ceiling_ns = 1024};
 
 /** Waits until a counter on this card reaches `target`. */
 __attribute__((device)) inline void await_count(unsigned const* counter, unsigned target, Backoff backoff) {
-	unsigned sleep = backoff.first_ns;
-	while (load_acquire(counter) < target) {
-		nanosleep(sleep);
-		sleep = sleep * 2U < backoff.ceiling_ns ? sleep * 2U : backoff.ceiling_ns;
-	}
+	backoff.wait_while([&] { return load_acquire(counter) < target; });
 }
 
 /**
@@ -179,11 +175,7 @@ struct EpochReader {
 
 	/** Waits until the writer has published `epoch` or later. */
 	__attribute__((device)) void await(unsigned long long epoch, Backoff backoff) const {
-		unsigned sleep = backoff.first_ns;
-		while (load_acquire<scope>(flag) < epoch) {
-			nanosleep(sleep);
-			sleep = sleep * 2U < backoff.ceiling_ns ? sleep * 2U : backoff.ceiling_ns;
-		}
+		backoff.wait_while([&] { return load_acquire<scope>(flag) < epoch; });
 	}
 };
 

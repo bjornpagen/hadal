@@ -10,8 +10,6 @@
 
 namespace engine::device::qwen4 {
 
-enum class HcPostNorm : unsigned char { InjectOnly, FuseNextNorm };
-
 #if defined(__CUDA_ARCH__)
 
 /** Gathers one 2048-BF16 embedding row (`Eviction::First`) and broadcasts it to all 4 HC lanes (`Eviction::Last`). */
@@ -25,13 +23,24 @@ __attribute__((device, always_inline)) inline void embed_hc_broadcast_row(prims:
 	}
 }
 
+// HC and PLE consume eight warp partials in ascending order, including the initial zero.
+[[nodiscard]] __attribute__((device, always_inline)) inline auto warp_total(float const* sums) -> float {
+	float total = 0.0F;
+#pragma unroll
+	for (Count w = 0; w < 8; ++w) { total += sums[w]; }
+	return total;
+}
+
+[[nodiscard]] __attribute__((device, always_inline)) inline auto hidden_inv_rms(float sum) -> float {
+	return prims::sfu::rsqrt_approx(__builtin_fmaf(sum, 1.0F / static_cast<float>(model::hidden), model::rms_eps));
+}
+
 /** Deterministic 4-lane `(1+w)` HC group RMSNorm on one token (`256` threads) + optional batched `W_inj` dot (`warp_scratch[32]`). */
 template<SyncPolicy Sync>
 __attribute__((device, always_inline)) inline void
 hc_group_rmsnorm_4lane(prims::Bf16 const* h_row, prims::Bf16 const* norm_weights, prims::Bf16* hn_row, prims::Bf16 const* w_inj,
                        float* inj_row, float* warp_scratch, unsigned tid, Sync& sync) {
 	auto const [once, reused] = policies();
-	constexpr float inv_hidden = 1.0F / static_cast<float>(model::hidden);
 	unsigned const warp = tid >> 5U, lane = tid & 31U;
 	prims::Chunk h_chunks[model::hc_count];
 #pragma unroll
@@ -45,10 +54,7 @@ hc_group_rmsnorm_4lane(prims::Bf16 const* h_row, prims::Bf16 const* norm_weights
 	float inv_rms[model::hc_count];
 #pragma unroll
 	for (Count lane_c = 0; lane_c < model::hc_count; ++lane_c) {
-		float tot = 0.0F;
-#pragma unroll
-		for (Count w = 0; w < 8; ++w) { tot += warp_scratch[lane_c * 8 + w]; }
-		inv_rms[lane_c] = prims::sfu::rsqrt_approx(__builtin_fmaf(tot, inv_hidden, model::rms_eps));
+		inv_rms[lane_c] = hidden_inv_rms(warp_total(warp_scratch + lane_c * 8));
 	}
 	sync.sync();
 
@@ -81,9 +87,7 @@ hc_group_rmsnorm_4lane(prims::Bf16 const* h_row, prims::Bf16 const* norm_weights
 		if (tid == 0U) {
 #pragma unroll
 			for (Count dst_c = 0; dst_c < model::hc_count; ++dst_c) {
-				float dot = 0.0F;
-#pragma unroll
-				for (Count w = 0; w < 8; ++w) { dot += warp_scratch[dst_c * 8 + w]; }
+				float const dot = warp_total(warp_scratch + dst_c * 8);
 				inj_row[dst_c] = 2.0F * prims::sfu::fast_sigmoid(dot * 0.25F);
 			}
 		}
@@ -114,13 +118,18 @@ __attribute__((device, always_inline)) inline void hc_load_reduced_y(prims::Bf16
 	for (int i = 0; i < 8; ++i) { y_val[i] += p_val[i]; }
 }
 
-/** Single-pass 4-lane HC post-inject, optionally fused with next-HC `(1+w)` RMSNorm (`warp_scratch[32]`). */
-template<HcPostNorm Mode, SyncPolicy Sync>
+struct NextNorm {
+	prims::Bf16 const* weights;
+	prims::Bf16* row;
+	float* scratch;
+};
+
+// Prefill and the injection before PLE have no normalized destination or scratch.
+template<SyncPolicy Sync, class... Norm>
+requires (sizeof...(Norm) <= 1)
 __attribute__((device, always_inline)) inline void
-hc_inject_4lane_impl(float const (&y_val)[8], float const* inj_row, prims::Bf16 const* next_norm_weights, prims::Bf16* h_row,
-                     prims::Bf16* hn_row, float* warp_scratch, unsigned tid, Sync& sync) {
+hc_inject_4lane(float const (&y_val)[8], float const* inj_row, prims::Bf16* h_row, unsigned tid, Sync& sync, Norm... next) {
 	auto const [once, reused] = policies();
-	constexpr float inv_hidden = 1.0F / static_cast<float>(model::hidden);
 	unsigned const warp = tid >> 5U, lane = tid & 31U;
 #pragma unroll
 	for (Count c = 0; c < model::hc_count; ++c) {
@@ -132,38 +141,24 @@ hc_inject_4lane_impl(float const (&y_val)[8], float const* inj_row, prims::Bf16 
 #pragma unroll
 		for (int i = 0; i < 8; ++i) {
 			hv[i] = __builtin_fmaf(g, y_val[i], hv[i]);
-			if constexpr (Mode == HcPostNorm::FuseNextNorm) { sq = __builtin_fmaf(hv[i], hv[i], sq); }
+			if constexpr (sizeof...(Norm) != 0) { sq = __builtin_fmaf(hv[i], hv[i], sq); }
 		}
 		prims::store(chunk, pack_chunk_bf16(hv), reused);
-		if constexpr (Mode == HcPostNorm::FuseNextNorm) {
+		if constexpr (sizeof...(Norm) != 0) {
+			auto const norm = next...[0];
 			float const wsum = prims::warp_sum(sq);
-			if (lane == 0U) { warp_scratch[c * 8 + warp] = wsum; }
+			if (lane == 0U) { norm.scratch[c * 8 + warp] = wsum; }
 			sync.sync();
-			float tot = 0.0F;
-#pragma unroll
-			for (Count w = 0; w < 8; ++w) { tot += warp_scratch[c * 8 + w]; }
+			float const tot = warp_total(norm.scratch + c * 8);
 			float wv[8];
-			unpack_chunk_only(prims::load_constant(vector_at<prims::Chunk>(next_norm_weights + c * model::hidden, tid), once), wv);
-			float const inv_rms = prims::sfu::rsqrt_approx(__builtin_fmaf(tot, inv_hidden, model::rms_eps));
+			unpack_chunk_only(prims::load_constant(vector_at<prims::Chunk>(norm.weights + c * model::hidden, tid), once), wv);
+			float const inv_rms = hidden_inv_rms(tot);
 #pragma unroll
 			for (int i = 0; i < 8; ++i) { hv[i] = hv[i] * inv_rms * (1.0F + wv[i]); }
-			prims::store(vector_at<prims::Chunk>(hn_row + c * model::hidden, tid), pack_chunk_bf16(hv), reused);
+			prims::store(vector_at<prims::Chunk>(norm.row + c * model::hidden, tid), pack_chunk_bf16(hv), reused);
 		}
 	}
-	if constexpr (Mode == HcPostNorm::FuseNextNorm) { sync.sync(); }
-}
-
-__attribute__((device, always_inline)) inline void hc_inject_4lane(float const (&y_val)[8], float const* inj_row, prims::Bf16* h_row,
-                                                                   unsigned tid) {
-	BlockSync unused_sync{};
-	hc_inject_4lane_impl<HcPostNorm::InjectOnly>(y_val, inj_row, nullptr, h_row, nullptr, nullptr, tid, unused_sync);
-}
-
-template<SyncPolicy Sync>
-__attribute__((device, always_inline)) inline void
-hc_inject_and_rmsnorm_4lane(float const (&y_val)[8], float const* inj_row, prims::Bf16 const* next_norm_weights, prims::Bf16* h_row,
-                            prims::Bf16* hn_row, float* warp_scratch, unsigned tid, Sync& sync) {
-	hc_inject_4lane_impl<HcPostNorm::FuseNextNorm>(y_val, inj_row, next_norm_weights, h_row, hn_row, warp_scratch, tid, sync);
+	if constexpr (sizeof...(Norm) != 0) { sync.sync(); }
 }
 
 __attribute__((device, always_inline)) inline void
@@ -187,22 +182,16 @@ __attribute__((device, always_inline)) inline void
 ple_gate_and_conv_norm_lane(prims::Bf16 const* k_lane, prims::Bf16 const* h_lane, prims::Bf16 const* v_row, prims::Bf16 const* wk_lane,
                             prims::Bf16 const* wq_lane, prims::Bf16 const* wc_lane, prims::Bf16* gv_lane_out, float* sig_g_out,
                             prims::Bf16* conv_in_lane_out, float* warp_scratch, unsigned tid, Sync& sync) {
-	constexpr float inv_hidden = 1.0F / static_cast<float>(model::hidden), inv_sqrt_hidden = 0.02209708691207961F, gate_eps = 1e-6F;
+	constexpr float inv_sqrt_hidden = 0.02209708691207961F, gate_eps = 1e-6F;
 	auto const [once, reused] = policies();
 	unsigned const warp = tid >> 5U, lane = tid & 31U;
-	auto sum8 = [&] __attribute__((always_inline)) (unsigned base) -> float {
-		float tot = 0.0F;
-#pragma unroll
-		for (unsigned w = 0U; w < 8U; ++w) { tot += warp_scratch[base + w]; }
-		return tot;
-	};
 	float k_val[8], q_val[8], v_val[8], wk[8], wq[8], wc[8];
 	float const kw = prims::warp_sum(unpack_chunk_f32(prims::load(vector_at<prims::Chunk>(k_lane, tid), reused), k_val));
 	float const qw = prims::warp_sum(unpack_chunk_f32(prims::load(vector_at<prims::Chunk>(h_lane, tid), reused), q_val));
 	if (lane == 0U) { warp_scratch[warp] = kw; warp_scratch[8U + warp] = qw; }
 	sync.sync();
-	float const k_inv_rms = prims::sfu::rsqrt_approx(__builtin_fmaf(sum8(0U), inv_hidden, model::rms_eps));
-	float const q_inv_rms = prims::sfu::rsqrt_approx(__builtin_fmaf(sum8(8U), inv_hidden, model::rms_eps));
+	float const k_inv_rms = hidden_inv_rms(warp_total(warp_scratch));
+	float const q_inv_rms = hidden_inv_rms(warp_total(warp_scratch + 8));
 
 	unpack_chunk_only(prims::load(vector_at<prims::Chunk>(v_row, tid), reused), v_val);
 	unpack_chunk_only(prims::load_constant(vector_at<prims::Chunk>(wk_lane, tid), once), wk);
@@ -215,7 +204,7 @@ ple_gate_and_conv_norm_lane(prims::Bf16 const* k_lane, prims::Bf16 const* h_lane
 	float const wdot = prims::warp_sum(dot_part);
 	if (lane == 0U) { warp_scratch[16U + warp] = wdot; }
 	sync.sync();
-	float const dot_scaled = sum8(16U) * inv_sqrt_hidden;
+	float const dot_scaled = warp_total(warp_scratch + 16) * inv_sqrt_hidden;
 	float const abs_dot = dot_scaled < 0.0F ? -dot_scaled : dot_scaled, clamped = abs_dot > gate_eps ? abs_dot : gate_eps;
 	float const sign_dot = dot_scaled > 0.0F ? 1.0F : (dot_scaled < 0.0F ? -1.0F : 0.0F);
 	float const sig_g = prims::sfu::fast_sigmoid(sign_dot * (clamped * prims::sfu::rsqrt_approx(clamped)));
@@ -229,7 +218,7 @@ ple_gate_and_conv_norm_lane(prims::Bf16 const* k_lane, prims::Bf16 const* h_lane
 	float const wgv = prims::warp_sum(gv_sq);
 	if (lane == 0U) { warp_scratch[24U + warp] = wgv; }
 	sync.sync();
-	float const gv_inv_rms = prims::sfu::rsqrt_approx(__builtin_fmaf(sum8(24U), inv_hidden, model::rms_eps));
+	float const gv_inv_rms = hidden_inv_rms(warp_total(warp_scratch + 24));
 #pragma unroll
 	for (int i = 0; i < 8; ++i) { v_val[i] = v_val[i] * gv_inv_rms * (1.0F + wc[i]); }
 	prims::store(vector_at<prims::Chunk>(conv_in_lane_out, tid), pack_chunk_bf16(v_val), reused);

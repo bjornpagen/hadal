@@ -91,66 +91,12 @@ static_assert(available(isa::mma_bf16) && available(isa::fma_bf16x2) && availabl
 }
 #endif
 
-/**
- * Per-channel INT8 W8A16 tile decoder for dense projections and Hyper-Connections: 16 bytes per lane decode to 2 k16
- * mma AFragments (K = 32), with per-output-channel FP32 scales applied to accumulator rows g (`reg[0..1]`) and g+8
- * (`reg[2..3]`) in the epilogue.
- */
-struct Int8PerChanTile {
-	static constexpr int bits_per_element = 8;
-	static constexpr int k_steps_per_chunk = 2;
-	static constexpr int tile_rows = 128;
-	static constexpr int tile_k_per_chunk = 16 * k_steps_per_chunk;
-
-	struct Decoded {
-		AFragment step[k_steps_per_chunk];
-	};
-
-	struct StepScale {};
-
-	struct EpilogueScale {
-		float row_top;
-		float row_bottom;
-	};
-
-	[[nodiscard]] static constexpr auto decode_model(Chunk chunk) -> Decoded {
-		Decoded decoded{};
-		for (decltype(sizeof(0)) s = 0; s < static_cast<decltype(sizeof(0))>(k_steps_per_chunk); ++s) {
-			Int8DecodedPairs const low_k = decode_int8_x4_model(chunk.word[2 * s]);
-			Int8DecodedPairs const high_k = decode_int8_x4_model(chunk.word[2 * s + 1]);
-			decoded.step[s] = {.reg = {low_k.lo.bits, low_k.hi.bits, high_k.lo.bits, high_k.hi.bits}};
-		}
-		return decoded;
-	}
-
-	[[nodiscard]] static constexpr auto apply_step_scale_model(AFragment fragment, StepScale const&) -> AFragment {
-		return fragment;
-	}
-
-	[[nodiscard]] static constexpr auto apply_epilogue(Accumulator accumulator, EpilogueScale const& scale) -> Accumulator {
-		return {.reg = {
-		            accumulator.reg[0] * scale.row_top,
-		            accumulator.reg[1] * scale.row_top,
-		            accumulator.reg[2] * scale.row_bottom,
-		            accumulator.reg[3] * scale.row_bottom,
-		        }};
-	}
-
+struct Int8Channels {
+	static constexpr int scale_block = 1;
+	struct EpilogueScale { float row_top, row_bottom; };
+	static constexpr auto model_word = decode_int8_x4_model;
 #if defined(__CUDA_ARCH__)
-	[[nodiscard]] __attribute__((device)) static auto decode(Chunk chunk) -> Decoded {
-		Decoded decoded{};
-#pragma unroll
-		for (decltype(sizeof(0)) s = 0; s < static_cast<decltype(sizeof(0))>(k_steps_per_chunk); ++s) {
-			Int8DecodedPairs const low_k = decode_int8_x4(chunk.word[2 * s]);
-			Int8DecodedPairs const high_k = decode_int8_x4(chunk.word[2 * s + 1]);
-			decoded.step[s] = {.reg = {low_k.lo.bits, low_k.hi.bits, high_k.lo.bits, high_k.hi.bits}};
-		}
-		return decoded;
-	}
-
-	[[nodiscard]] __attribute__((device)) static auto apply_step_scale(AFragment fragment, StepScale const&) -> AFragment {
-		return fragment;
-	}
+	static constexpr auto device_word = decode_int8_x4;
 #endif
 };
 

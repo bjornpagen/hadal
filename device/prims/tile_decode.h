@@ -24,6 +24,46 @@ concept SameAs = same_type<A, B>;
 
 }
 
+// A byte tile packs each m16n8k16 A fragment into two consecutive words. Only the byte decoding and scale granularity differ.
+template<class Format>
+struct ByteTile {
+	static constexpr int bits_per_element = 8, k_steps_per_chunk = 2, tile_rows = 128;
+	static constexpr int tile_k_per_chunk = 16 * k_steps_per_chunk, scale_block = Format::scale_block;
+	struct Decoded { AFragment step[k_steps_per_chunk]; };
+	struct StepScale {};
+	using EpilogueScale = typename Format::EpilogueScale;
+
+	template<auto Word>
+	[[nodiscard]] static constexpr auto expand(Chunk chunk) -> Decoded {
+		Decoded decoded{};
+#pragma unroll
+		for (auto step = 0UZ; step < k_steps_per_chunk; ++step) {
+			auto const lo = Word(chunk.word[2 * step]), hi = Word(chunk.word[2 * step + 1]);
+			decoded.step[step] = {.reg = {lo.lo.bits, lo.hi.bits, hi.lo.bits, hi.hi.bits}};
+		}
+		return decoded;
+	}
+
+	[[nodiscard]] static constexpr auto decode_model(Chunk chunk) -> Decoded { return expand<Format::model_word>(chunk); }
+	[[nodiscard]] static constexpr auto apply_step_scale_model(AFragment value, StepScale const&) -> AFragment { return value; }
+	[[nodiscard]] static constexpr auto apply_epilogue(Accumulator acc, EpilogueScale const& scale) -> Accumulator {
+#pragma unroll
+		for (int i = 0; i < 4; ++i) {
+			if constexpr (requires { scale.block_scale; }) { acc.reg[i] *= scale.block_scale; }
+			else { acc.reg[i] *= i < 2 ? scale.row_top : scale.row_bottom; }
+		}
+		return acc;
+	}
+
+#if defined(__CUDA_ARCH__)
+	[[nodiscard]] __attribute__((device)) static auto decode(Chunk chunk) -> Decoded { return expand<Format::device_word>(chunk); }
+	[[nodiscard]] __attribute__((device)) static auto apply_step_scale(AFragment value, StepScale const&) -> AFragment { return value; }
+#endif
+};
+
+using Int8PerChanTile = ByteTile<Int8Channels>;
+using Fp8E4m3Tile = ByteTile<E4m3Blocks>;
+
 /** Lossless BF16 tile decoder: 16 bytes per lane already hold one complete m16n8k16 AFragment (K = 16). */
 struct Bf16Tile {
 	static constexpr int bits_per_element = 16;

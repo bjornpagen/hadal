@@ -119,7 +119,7 @@ __attribute__((device, always_inline)) inline void run_qsa_layer(MegaExec& exec,
 		AscendingBlockWriter writer{selected_blocks[row]};
 		unsigned const emitted = qwen4::select_top512_radix(
 		    arena_as<qwen4::RadixTop512Shared>(*exec.smem), idx_scores + static_cast<model::Count>(row) * qsa_max_compressed_blocks,
-		    params.row_positions[row] / static_cast<unsigned>(model::idx_compress_ratio), exec.tid, exec.warp, exec.lane, exec,
+		    params.row_positions[row] / u_ic, exec.tid, exec.warp, exec.lane, exec,
 		    [&] __attribute__((always_inline)) (unsigned out_idx, unsigned blk_id) { writer.write_verified_ascending(out_idx, blk_id); });
 		if (exec.tid == 0U) { writer.finish(emitted); }
 	}
@@ -141,8 +141,8 @@ __attribute__((device, always_inline)) inline void run_qsa_layer(MegaExec& exec,
 			unsigned const row = work / static_cast<unsigned>(qsa_kv_splits), split = work % static_cast<unsigned>(qsa_kv_splits);
 			unsigned const slot = params.row_slots[row], pos = params.row_positions[row];
 			SelectedBlocks const& sel = selected_blocks[row];
-			unsigned const completed_tokens = sel.size() * static_cast<unsigned>(model::idx_compress_ratio);
-			unsigned const tail_base = (pos / static_cast<unsigned>(model::idx_compress_ratio)) * static_cast<unsigned>(model::idx_compress_ratio);
+			unsigned const completed_tokens = sel.size() * u_ic;
+			unsigned const tail_base = (pos / u_ic) * u_ic;
 			unsigned const total_sel_tokens = completed_tokens + (pos - tail_base + 1U);
 			unsigned const split_chunk = (total_sel_tokens + static_cast<unsigned>(qsa_kv_splits) - 1U) / static_cast<unsigned>(qsa_kv_splits);
 			unsigned const tok_begin = split * split_chunk, tok_end = tok_begin + split_chunk < total_sel_tokens ? tok_begin + split_chunk : total_sel_tokens;
@@ -165,11 +165,8 @@ __attribute__((device, always_inline)) inline void run_qsa_layer(MegaExec& exec,
 			for (unsigned t0 = tok_begin; t0 < tok_end; t0 += 16U) {
 				unsigned const tile_len = t0 + 16U <= tok_end ? 16U : (tok_end - t0);
 				if (exec.tid < 16U) {
-					unsigned const sel_idx = t0 + exec.tid;
-					sh.token_pos[exec.tid] = exec.tid >= tile_len ? 0U
-					                                              : (sel_idx < completed_tokens
-					                                                     ? sel[sel_idx / static_cast<unsigned>(model::idx_compress_ratio)] * static_cast<unsigned>(model::idx_compress_ratio) + (sel_idx % static_cast<unsigned>(model::idx_compress_ratio))
-					                                                     : tail_base + (sel_idx - completed_tokens));
+					sh.token_pos[exec.tid] = exec.tid >= tile_len ? 0U :
+					    TrunkPool::selected_token(sel, completed_tokens, tail_base, exec.tid, tile_len, t0);
 				}
 				exec.sync_cta();
 				for (unsigned idx = exec.tid; idx < 4U * 16U * 8U; idx += static_cast<unsigned>(mega_threads)) {

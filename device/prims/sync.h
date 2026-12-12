@@ -25,6 +25,17 @@ __attribute__((device)) inline void nanosleep(unsigned nanoseconds) {
 struct Backoff {
 	unsigned first_ns;
 	unsigned ceiling_ns;
+
+	[[nodiscard]] __attribute__((device, always_inline)) auto pause(unsigned sleep) const -> unsigned {
+		nanosleep(sleep);
+		return sleep * 2U < ceiling_ns ? sleep * 2U : ceiling_ns;
+	}
+
+	template<class Pending>
+	__attribute__((device, always_inline)) void wait_while(Pending pending) const {
+		unsigned sleep = first_ns;
+		while (pending()) { sleep = pause(sleep); }
+	}
 };
 
 /**
@@ -113,11 +124,7 @@ struct Mbarrier {
 
 	/** Spins until the phase with parity `parity` has completed. */
 	__attribute__((device)) void wait(unsigned parity, Backoff backoff) const {
-		unsigned sleep = backoff.first_ns;
-		while (!test(parity)) {
-			nanosleep(sleep);
-			sleep = sleep * 2U < backoff.ceiling_ns ? sleep * 2U : backoff.ceiling_ns;
-		}
+		backoff.wait_while([&] { return !test(parity); });
 	}
 };
 
