@@ -284,19 +284,15 @@ template<kv::Geometry G>
 
 	auto host_embed = contexts[0].allocate_mapped_slab(bundle.embed_bytes().size(), config.host_slab_policy);
 	if (!host_embed) { return std::unexpected(from_device_error(host_embed.error())); }
-	auto host_df2_pred = std::optional<driver::MappedSlab>{};
-	if (bundle.dflash2_mode() == Dflash2Mode::Included) {
-		auto pred = contexts[0].allocate_mapped_slab(bundle.df2_pred_codebook_bytes().size(), config.host_slab_policy);
-		if (!pred) { return std::unexpected(from_device_error(pred.error())); }
-		host_df2_pred.emplace(std::move(*pred));
-	}
+	auto host_df2_pred = contexts[0].allocate_mapped_slab(bundle.df2_pred_codebook_bytes().size(), config.host_slab_policy);
+	if (!host_df2_pred) { return std::unexpected(from_device_error(host_df2_pred.error())); }
 
 	auto const ple_fmt = bundle.ple_format();
 	auto const ple_stage_bytes = qwen4_prefill::default_max_chunk_tokens * ple::token_bytes(ple_fmt);
 	auto ple_slab = contexts[0].allocate_mapped_slab(ple_stage_bytes, config.ple_policy);
 	if (!ple_slab) { return std::unexpected(from_device_error(ple_slab.error())); }
 
-	auto const kv_layout = make_kv_pool_layout<G>(bundle.kv_format(), budget.pool_blocks);
+	constexpr auto kv_layout = make_kv_pool_layout<G>();
 	auto host_dma = contexts[0].allocate_mapped_slab(kv_layout.host_dma_total_bytes, config.host_slab_policy);
 	if (!host_dma) { return std::unexpected(from_device_error(host_dma.error())); }
 	auto host_ctrl = contexts[0].allocate_mapped_slab(model::cards * control_staging_layout.bytes_per_card, config.host_slab_policy);
@@ -321,7 +317,7 @@ template<kv::Geometry G>
 		}
 	}
 	auto weight_tables = upload_bundle_weights(bundle, contexts, *transfer_streams, *weights_slabs, *state_slabs, *host_embed,
-	                                           host_df2_pred, config.host_slab_policy, std::max(config.step_deadline, std::chrono::milliseconds{30000}));
+	                                           *host_df2_pred, config.host_slab_policy, std::max(config.step_deadline, std::chrono::milliseconds{30000}));
 	if (!weight_tables) {
 		return std::unexpected(weight_tables.error());
 	}
@@ -339,7 +335,7 @@ template<kv::Geometry G>
 	    .kv_pool_slabs = std::move(*kv_slabs),
 	    .workspace_slabs = std::move(*workspace_slabs),
 	    .host_embed_slab = std::move(*host_embed),
-	    .host_df2_pred_slab = std::move(host_df2_pred),
+	    .host_df2_pred_slab = std::move(*host_df2_pred),
 	    .ple_staging_slab = std::move(*ple_slab),
 	    .host_dma_slab = std::move(*host_dma),
 	    .host_control_slab = std::move(*host_ctrl),
@@ -350,8 +346,6 @@ template<kv::Geometry G>
 	    .prefill_top64_out = std::move(*pref_top64),
 	    .weight_tables = std::move(*weight_tables),
 	    .kv_layout = kv_layout,
-	    .ple_format = ple_fmt == ple::PleFormat::Fp8E4m3 ? qwen4_mega::PleStorageFormat::Fp8E4m3
-	                                                     : qwen4_mega::PleStorageFormat::Bf16,
 	    .ple_weight_scale = bundle.ple_weight_scale(),
 	};
 }
@@ -376,13 +370,9 @@ public:
 
 	[[nodiscard]] static auto open(Backend backend, BakedBundle bundle, RuntimeConfig config)
 	    -> core::Result<BasicRuntime, EngineError> {
-		auto const budget = budget_for(bundle.profile());
-		if (!budget) {
-			return refuse(EngineFault::TierMismatch, "requested precision tier and KV format have no compiled kernel");
-		}
 		// A physical backend must use exactly the pool and snapshot geometry of its weight and KV precision.
-		if constexpr (requires { backend.accepts_geometry(G, *budget); }) {
-			if (!backend.accepts_geometry(G, *budget)) {
+		if constexpr (requires { backend.accepts_geometry(G, model::tier_a_budget); }) {
+			if (!backend.accepts_geometry(G, model::tier_a_budget)) {
 				return refuse(EngineFault::TierMismatch, "KV geometry disagrees with the compiled precision profile");
 			}
 		}
@@ -397,7 +387,7 @@ public:
 		if (!drv) {
 			return std::unexpected(from_device_error(drv.error()));
 		}
-		auto hw = bring_up_hardware<G>(*drv, config, *budget, bundle);
+		auto hw = bring_up_hardware<G>(*drv, config, model::tier_a_budget, bundle);
 		if (!hw) {
 			return std::unexpected(hw.error());
 		}
@@ -796,7 +786,6 @@ private:
 			grammar_masks = card_masks(*matcher);
 		}
 		return PrefillStepInput{
-		    .profile = bundle_.profile(),
 		    .chunk = chunk,
 		    .presence_penalty = slot.presence_penalty,
 		    .constraint = constraint,
@@ -825,8 +814,7 @@ private:
 			auto const step_ctx = spec::StepContext{
 			    .active_streams = active_streams,
 			    .verify_row_budget = std::clamp<std::size_t>(budget_rows, 1, model::max_verify_rows),
-			    .dflash2 = bundle_.dflash2_mode() == Dflash2Mode::Included ? spec::Dflash2Availability::Available
-			                                                                : spec::Dflash2Availability::Unavailable,
+			    .dflash2 = spec::Dflash2Availability::Available,
 			};
 			// The first decode context includes the token sampled by prefill. Queued requests need no drafter.
 			if (!slot.spec_controller) {
@@ -899,7 +887,6 @@ private:
 			});
 		}
 		return DecodeStepInput{
-		    .profile = bundle_.profile(),
 		    .rows = std::move(rows),
 		    .deadline = deadline,
 		};

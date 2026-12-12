@@ -30,16 +30,12 @@ struct ServerCli {
 	net::Address host;
 	std::uint16_t port;
 	hugepage::PageSize ple_page_size;
-	std::optional<model::WeightTier> weight_tier;
-	std::optional<model::KvFormat> kv_format;
 };
 
 using CliAction = std::variant<cli::HelpRequested, cli::VersionRequested, ServerCli>;
 
 constexpr auto hugepage_map = core::EnumMap<hugepage::PageSize, 2>{{{{"1g", hugepage::PageSize::Size1GiB}, {"2m", hugepage::PageSize::Size2MiB}}}};
-constexpr auto tier_map = core::EnumMap<model::WeightTier, 2>{{{{"tier-a", model::WeightTier::TierA_NvFp4}, {"tier-b", model::WeightTier::TierB_OfficialFp8}}}};
-constexpr auto kv_map = core::EnumMap<model::KvFormat, 2>{{{{"bf16", model::KvFormat::Bf16}, {"fp8", model::KvFormat::Fp8E4m3}}}};
-static_assert(hugepage_map.valid_unique() && tier_map.valid_unique() && kv_map.valid_unique());
+static_assert(hugepage_map.valid_unique());
 
 [[nodiscard]] auto format_help() -> std::string {
 	return std::format(
@@ -47,16 +43,15 @@ static_assert(hugepage_map.valid_unique() && tier_map.valid_unique() && kv_map.v
 	    "Usage:\n"
 	    "  {0} --image <stem-or-path.qw4i> [options]\n\n"
 	    "Required:\n"
-	    "  --image <stem-or-path.qw4i>  Baked QW4I v2 bundle stem or sibling .qw4i file.\n\n"
+	    "  --image <stem-or-path.qw4i>  Baked QW4I v2 bundle stem or sibling .qw4i file.\n"
+	    "                               Requires {1}.\n\n"
 	    "Options:\n"
 	    "  --host <ip>                  IPv4 bind address or localhost (default: 127.0.0.1).\n"
 	    "  --port <port>                TCP listen port in 1..65535 (default: 8080).\n"
 	    "  --ple-hugepage <1g|2m>       Host hugepage granularity for PLE staging (default: 1g).\n"
-	    "  --tier <tier-a|tier-b>       Require exact weight precision tier (default: match bundle).\n"
-	    "  --kv <bf16|fp8>              Select QSA KV cache format (default: match bundle).\n"
 	    "  -h, --help                   Show this help text and exit 0.\n"
 	    "  -V, --version                Show version information and exit 0.\n",
-	    app_name);
+	    app_name, eng::server_precision);
 }
 
 [[nodiscard]] auto parse_cli(std::span<std::string_view const> args) -> core::Result<CliAction, cli::CliError> {
@@ -64,8 +59,6 @@ static_assert(hugepage_map.valid_unique() && tier_map.valid_unique() && kv_map.v
 	auto host = std::optional<net::Address>{};
 	auto port = std::optional<std::uint16_t>{};
 	auto ple_page_size = std::optional<hugepage::PageSize>{};
-	auto tier = std::optional<model::WeightTier>{};
-	auto kv_fmt = std::optional<model::KvFormat>{};
 
 	constexpr auto once = cli::RepeatPolicy::Once;
 	auto const parse_port = [](std::string_view raw) -> std::optional<std::uint16_t> {
@@ -83,8 +76,6 @@ static_assert(hugepage_map.valid_unique() && tier_map.valid_unique() && kv_map.v
 		else if (flag == "--host") { step = cli::parse_flag_value(cursor, flag, host, once, cli::parse_ipv4, "IPv4 a.b.c.d or 'localhost'"); }
 		else if (flag == "--port") { step = cli::parse_flag_value(cursor, flag, port, once, parse_port, "integer in 1..65535"); }
 		else if (flag == "--ple-hugepage") { step = cli::parse_enum_flag(cursor, flag, hugepage_map, ple_page_size, once, "'1g' or '2m'"); }
-		else if (flag == "--tier") { step = cli::parse_enum_flag(cursor, flag, tier_map, tier, once, "'tier-a' or 'tier-b'"); }
-		else if (flag == "--kv") { step = cli::parse_enum_flag(cursor, flag, kv_map, kv_fmt, once, "'bf16' or 'fp8'"); }
 		else { return std::unexpected(cli::CliError{.message = std::format("unknown argument '{}'", flag)}); }
 		if (!step) { return std::unexpected(std::move(step.error())); }
 	}
@@ -94,8 +85,6 @@ static_assert(hugepage_map.valid_unique() && tier_map.valid_unique() && kv_map.v
 	    .host = host.value_or(net::loopback),
 	    .port = port.value_or(std::uint16_t{8080}),
 	    .ple_page_size = ple_page_size.value_or(hugepage::PageSize::Size1GiB),
-	    .weight_tier = tier,
-	    .kv_format = kv_fmt,
 	};
 }
 
@@ -104,10 +93,8 @@ static_assert(hugepage_map.valid_unique() && tier_map.valid_unique() && kv_map.v
 		std::println("FATAL: {}", eng::describe(err));
 		return 1;
 	};
-	auto bundle = eng::BakedBundle::open(cfg.image_path, cfg.weight_tier, cfg.kv_format);
+	auto bundle = eng::BakedBundle::open(cfg.image_path);
 	if (!bundle) { return fatal(bundle.error()); }
-	auto const profile = bundle->profile();
-	auto const ple_format = bundle->ple_format();
 	auto server_cfg = eng::ServerConfig{
 	    .endpoint = {.address = cfg.host, .port = cfg.port},
 	    .bundle = std::move(*bundle),
@@ -121,10 +108,8 @@ static_assert(hugepage_map.valid_unique() && tier_map.valid_unique() && kv_map.v
 	    .write_timeout = openai::write_timeout,
 	};
 	auto const served = eng::serve(std::move(server_cfg), eng::SystemSources::system(), [&](std::uint16_t port) {
-		std::println("{} listening on http://{} ({}, {} dense, {} KV, {} PLE, {} kernels/card)", app_name,
-		             cli::format_endpoint(cfg.host, port), eng::tier_name(profile.weight_tier),
-		             eng::dense_name(profile.dense_format), eng::kv_format_name(profile.kv_format),
-		             eng::ple_format_name(ple_format), eng::verified_kernels_per_card);
+		std::println("{} listening on http://{} ({}, {} kernels/card)", app_name,
+		             cli::format_endpoint(cfg.host, port), eng::server_precision, eng::verified_kernels_per_card);
 	});
 	return served ? 0 : fatal(served.error());
 }

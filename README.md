@@ -21,18 +21,15 @@ Darwin arm64 builds the host programs, emits PTX, and supports offline planning,
 
 ## Weight images and capacity
 
-The baker produces `<stem>.card0.qw4i`, `<stem>.card1.qw4i` and `<stem>.host.qw4i`. Each QW4I v2 directory describes aligned tensors. The engine checks all three digests, matching profiles and exact tensor inventories. It validates MTP tensors on disk and excludes them from GPU memory. Each card uses one aligned layout for DMA and kernel addresses. The layout and card mappings are released together after upload. The host file supplies the PLE table.
+**Live serving requires Tier A** with NVFP4 E2M1 routed experts (W4A16, group size 16), per-channel INT8 dense projections, BF16 KV, FP8 E4M3 PLE and DFlash2. The compiled KV pool can hold one full 1,048,576-token sequence. All live sequences and cached prefixes share that pool.
 
-| Profile | Routed experts | Dense projections | KV |
-|---|---|---|---|
-| Tier A | NVFP4 E2M1, group 16 | Per-channel INT8 or BF16 | BF16 |
-| Tier B | Official FP8 E4M3, 128 by 128 block scales | Per-channel INT8 or BF16 | BF16 or software E4M3 |
+The baker produces `<stem>.card0.qw4i`, `<stem>.card1.qw4i` and `<stem>.host.qw4i`. Before upload the engine checks all three QW4I v2 digests, matching profiles and exact tensor inventories. It validates MTP tensors on disk and excludes them from GPU memory. Each card uses one aligned layout for DMA and kernel addresses. The layout and card mappings are released together after upload.
 
 The routing, indexer and HC injection weights retain their baked BF16 or FP32 formats. The LM head stores a four-bit screening plane, two residual planes, row metadata and variable escape records. The baker and device use the same row layout. The residuals reconstruct the original BF16 weights for exact scoring.
 
-Use `hadal-bake plan` for the compiled allocation of a specific profile and `hadal inspect` for the actual files. KV capacity is shared among live sequences and cached prefixes. The model limit of 1,048,576 tokens is also a per-sequence ceiling. Tier B with INT8 dense projections and FP8 KV has room for the full context in the compiled budget. BF16 KV reduces that capacity.
+Use `hadal-bake plan` to compare compiled allocations and `hadal inspect` to validate files. Both tools also support **offline reference profiles** with BF16 dense projections, BF16 PLE or Tier B FP8 experts. The Tier B budget with INT8 dense projections fits the full context with FP8 KV. BF16 KV reduces that capacity.
 
-On Linux place the PLE table and DMA storage on NUMA node 0. Provision huge pages for the selected PLE format and consult `hadal-tune budget` for page counts. The host also needs the BF16 token embeddings and, for DFlash2, the predecessor codebook. See [Linux setup](linux/tune/) for the machine-specific tooling.
+On Linux place the FP8 PLE table and DMA storage on NUMA node 0. Consult `hadal-tune budget` for FP8 PLE huge page counts. The host also needs the BF16 token embeddings and DFlash2 predecessor codebook. See [Linux setup](linux/tune/) for the machine-specific tooling.
 
 ## Execution
 
@@ -51,7 +48,7 @@ The device programs are [prefill](device/qwen4_prefill/), [decode and replay](de
 ```sh
 # 1. Inspect compile-time VRAM/hugepage budgets & TP2 shard plans (no GPU or weights needed)
 ./build/release/apps/hadal-tune/hadal-tune budget
-./build/release/apps/hadal-bake/hadal-bake plan --tier a --kv bf16 --ple fp8
+./build/release/apps/hadal-bake/hadal-bake plan --tier a --dense int8 --kv bf16 --ple fp8
 
 # 2. Bake official HF safetensors into a 3-file "QW4I" v2 bundle (<stem>.{card0,card1,host}.qw4i)
 ./build/release/apps/hadal-bake/hadal-bake bake \
@@ -59,7 +56,6 @@ The device programs are [prefill](device/qwen4_prefill/), [decode and replay](de
   --dflash2-dir /models/Qwen4-35B-A3B-Dflash2 \
   --output /models/hadal-baked/qwen4-tier-a \
   --tier a --dense int8 --kv bf16 --ple fp8 --card both --threads 16
-# (Pass `--ple bf16 --ple-from /models/Qwen4-35B-A3B` to splice lossless 38.15 GiB BF16 PLE.)
 
 # Verify all 3 bundle files, SHA-256 digests, and TP2 VRAM footprint
 ./build/release/apps/hadal/hadal inspect /models/hadal-baked/qwen4-tier-a
@@ -69,7 +65,7 @@ numactl --cpunodebind=0 --membind=0 \
   ./build/release/apps/hadal-server/hadal-server \
     --image /models/hadal-baked/qwen4-tier-a \
     --host 127.0.0.1 --port 8080 \
-    --ple-hugepage 1g --tier tier-a --kv bf16
+    --ple-hugepage 1g
 
 # 4. Interactive multi-turn REPL or single-turn JSON Schema constrained decode
 ./build/release/apps/hadal/hadal chat --server 127.0.0.1:8080 --mode thinking --effort high

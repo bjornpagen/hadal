@@ -167,19 +167,19 @@ hc_inject_and_rmsnorm_4lane(float const (&y_val)[8], float const* inj_row, prims
 }
 
 __attribute__((device, always_inline)) inline void
-ple_unpack_row(void const* staging_host, prims::Bf16* dst_row, unsigned row, PleStorageFormat fmt, float scale, unsigned tid) {
+ple_unpack_row(prims::E4m3 const* staging_host, prims::Bf16* dst_row, unsigned row, float scale, unsigned tid) {
+	static_assert(model::hidden == 256U * sizeof(prims::Word2));
 	auto const [once, reused] = policies();
-	if (fmt == PleStorageFormat::Bf16) {
-		auto const* const src_chunks = aligned_ptr<prims::Chunk>(staging_host) + static_cast<Count>(row) * (model::hidden / 8);
-		prims::store(aligned_ptr<prims::Chunk>(dst_row) + tid, prims::load_constant(src_chunks + tid, once), reused);
-	} else {
-		auto const* const src_words = aligned_ptr<unsigned>(staging_host) + static_cast<Count>(row) * (model::hidden / 4);
-		for (unsigned w_idx = tid; w_idx < static_cast<unsigned>(model::hidden / 4); w_idx += 256U) {
-			prims::E4m3DecodedPairs const dec = prims::decode_e4m3_x4(prims::load_word(src_words + w_idx, once));
-			store_bf16x2_at(dst_row, Count{2} * w_idx, prims::pack_bf16x2(prims::widen_first(dec.lo) * scale, prims::widen_second(dec.lo) * scale), reused);
-			store_bf16x2_at(dst_row, Count{2} * w_idx + 1, prims::pack_bf16x2(prims::widen_first(dec.hi) * scale, prims::widen_second(dec.hi) * scale), reused);
-		}
+	auto const* const src = aligned_ptr<prims::Word2>(staging_host) + static_cast<Count>(row) * (model::hidden / sizeof(prims::Word2));
+	prims::Word2 const packed = prims::load_v2(src + tid, once);
+	prims::Chunk out{};
+#pragma unroll
+	for (Count i = 0U; i < 2U; ++i) {
+		auto const dec = prims::decode_e4m3_x4(packed.word[i]);
+		out.word[2U * i] = prims::pack_bf16x2(prims::widen_first(dec.lo) * scale, prims::widen_second(dec.lo) * scale).bits;
+		out.word[2U * i + 1U] = prims::pack_bf16x2(prims::widen_first(dec.hi) * scale, prims::widen_second(dec.hi) * scale).bits;
 	}
+	prims::store(aligned_ptr<prims::Chunk>(dst_row) + tid, out, reused);
 }
 
 /** Layer-2 PLE per-lane K/Q `(1+w)` RMSNorm (batched in 1 barrier) + signed-sqrt gate + `conv_in` RMSNorm (3 barriers total, `warp_scratch[32]`). */

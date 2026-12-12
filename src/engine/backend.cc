@@ -114,7 +114,6 @@ export inline constexpr ControlStagingLayout control_staging_layout = make_contr
 
 /** The host slab stores one KV/indexer block pair per card for each logical block. */
 export struct KvPoolLayout {
-	model::KvFormat kv_format;
 	std::size_t kv_block_kv_bytes;
 	std::size_t kv_block_idx_bytes;
 	std::size_t kv_block_total_bytes;
@@ -123,15 +122,15 @@ export struct KvPoolLayout {
 };
 
 export template<kv::Geometry G>
-[[nodiscard]] constexpr auto make_kv_pool_layout(model::KvFormat kv_format, std::size_t pool_blocks) -> KvPoolLayout {
-	auto const kv_b = model::kv_block_tokens * model::kv_bytes_per_token_per_card(kv_format);
-	auto const idx_b = model::kv_block_tokens * model::indexer_k_bytes_per_token_per_card();
+[[nodiscard]] consteval auto make_kv_pool_layout() -> KvPoolLayout {
+	constexpr auto kv_b = model::kv_block_tokens * model::kv_bytes_per_token_per_card(model::KvFormat::Bf16);
+	constexpr auto idx_b = model::kv_block_tokens * model::indexer_k_bytes_per_token_per_card();
+	static_assert(kv_b + idx_b == model::tier_a_budget.kv_block_bytes);
 	return KvPoolLayout{
-	    .kv_format = kv_format,
 	    .kv_block_kv_bytes = kv_b,
 	    .kv_block_idx_bytes = idx_b,
 	    .kv_block_total_bytes = kv_b + idx_b,
-	    .idx_pool_offset = pool_blocks * kv_b,
+	    .idx_pool_offset = model::tier_a_budget.pool_blocks * kv_b,
 	    .host_dma_total_bytes = model::cards * kv::host_dma_blocks(G) * (kv_b + idx_b),
 	};
 }
@@ -153,7 +152,7 @@ export struct DeviceHardware {
 	std::array<driver::VmmBuffer, model::cards> kv_pool_slabs;
 	std::array<driver::VmmBuffer, model::cards> workspace_slabs;
 	driver::MappedSlab host_embed_slab;
-	std::optional<driver::MappedSlab> host_df2_pred_slab;
+	driver::MappedSlab host_df2_pred_slab;
 	driver::MappedSlab ple_staging_slab;
 	driver::MappedSlab host_dma_slab;
 	driver::MappedSlab host_control_slab;
@@ -164,7 +163,7 @@ export struct DeviceHardware {
 	driver::MappedArray<sampling::Candidate, model::slots * qwen4_prefill::lm_head_top_k> prefill_top64_out;
 	std::array<CardWeightTables, model::cards> weight_tables;
 	KvPoolLayout kv_layout;
-	qwen4_mega::PleStorageFormat ple_format;
+
 	float ple_weight_scale;
 	// Both ranks receive one generation per exchange. The three inboxes advance at different rates.
 	std::uint32_t reduction = 0, merge = 0, draft = 0;
@@ -210,7 +209,6 @@ export enum class StepConstraint : std::uint8_t {
 
 /** Owning descriptor of one prefill chunk handed to a `DeviceBackend`. */
 export struct PrefillStepInput {
-	ExpectedProfile profile;
 	sched::Chunk chunk;
 	double presence_penalty;
 	StepConstraint constraint;
@@ -237,7 +235,6 @@ export struct DecodeRowInput {
 
 /** Owning descriptor of one decode/verify batch handed to a `DeviceBackend`. */
 export struct DecodeStepInput {
-	ExpectedProfile profile;
 	std::vector<DecodeRowInput> rows;
 	std::chrono::steady_clock::time_point deadline;
 };
@@ -356,66 +353,67 @@ struct PrefillCardView {
 	std::uint32_t slot = core::narrow<std::uint32_t>(input.chunk.slot.index());
 	std::uint32_t tap_count = std::min(chunk_tokens, core::narrow<std::uint32_t>(model::df2_window));
 
-	enum class GemmPrecision : std::uint8_t { DenseProfile, ForcedBf16 };
-
-	[[nodiscard]] auto launch_gemm(qwen4_prefill::GemmOp op, std::uint32_t m_tokens, driver::CUdeviceptr w_addr,
-	                             driver::CUdeviceptr s_addr, driver::CUdeviceptr act_addr, driver::CUdeviceptr out_addr,
-	                             GemmPrecision precision) const -> core::Result<void, EngineError> {
+	template<qwen4_prefill::GemmOp Op>
+	[[nodiscard]] auto launch_gemm(std::uint32_t m_tokens, driver::CUdeviceptr w_addr, driver::CUdeviceptr s_addr,
+	                               driver::CUdeviceptr act_addr, driver::CUdeviceptr out_addr) const -> core::Result<void, EngineError> {
 		auto p = qwen4_prefill::PrefillParams{};
 		p.chunk_tokens = m_tokens;
-		p.gemm_op = op;
+		p.gemm_op = Op;
 		bind_device(p.weights, w_addr);
 		bind_device(p.activations, act_addr);
 		bind_device(p.output, out_addr);
-		auto const use_bf16 = precision == GemmPrecision::ForcedBf16 || input.profile.dense_format == model::DenseFormat::Bf16;
-		bind_device(p.epilogue_scales, use_bf16 ? driver::CUdeviceptr{0} : s_addr);
-		auto const launched =
-		    use_bf16 ? qwen4_prefill::launch_gemm_bf16(ctx, prog, stream, p)
-		             : qwen4_prefill::launch_gemm_int8(ctx, prog, stream, p);
+		bind_device(p.epilogue_scales, s_addr);
+		using enum qwen4_prefill::GemmOp;
+		// Routing, sparse selection and PLE use the original BF16 matrices.
+		auto const launched = [&] {
+			if constexpr (Op == Router || Op == QsaIdxQk || Op == PleKey || Op == PleVal) {
+				return qwen4_prefill::launch_gemm_bf16(ctx, prog, stream, p);
+			} else {
+				return qwen4_prefill::launch_gemm_int8(ctx, prog, stream, p);
+			}
+		}();
 		return launched ? core::Result<void, EngineError>{} : std::unexpected(from_device_error(launched.error()));
 	}
 
-	[[nodiscard]] auto launch_hc_pre(qwen4_mega::HcWeights const& hc, qwen4_prefill::HcInjectMode inject_mode,
-	                                   qwen4_prefill::PrefillHcLaneParams acc) const -> core::Result<void, EngineError> {
+	template<qwen4_prefill::HcInjectMode Mode>
+	[[nodiscard]] auto launch_hc_pre(qwen4_mega::HcWeights const& hc, qwen4_prefill::PrefillHcLaneParams acc) const
+	    -> core::Result<void, EngineError> {
+		// Only the last prompt row reaches the LM head. Earlier mixers feed every token into the next sublayer.
+		auto const rows = Mode == qwen4_prefill::HcInjectMode::SkipInject ? 1U : chunk_tokens;
 		auto norm = qwen4_prefill::PrefillHcNormParams{};
-		norm.chunk_tokens = chunk_tokens;
-		norm.inject_mode = inject_mode;
-		bind_device(norm.hc_streams, ws_base + pws.hc_streams.offset);
-		bind_device(norm.norm_weights, device_address_of(hc.norm));
-		bind_device(norm.w_inj, inject_mode == qwen4_prefill::HcInjectMode::ComputeInject ? device_address_of(hc.w_inj) : 0);
+		norm.chunk_tokens = rows;
+		norm.inject_mode = Mode;
+		bind_device(norm.hc_streams, ws_base + pws.hc_streams.offset + (chunk_tokens - rows) * model::hc_hidden * 2);
+		norm.norm_weights = hc.norm;
+		norm.w_inj = hc.w_inj;
 		bind_device(norm.hc_norm_out, ws_base + pws.hc_norm_scratch.offset);
 		bind_device(norm.hc_inj_out, ws_base + pws.hc_inj.offset);
 		if (auto const ok = qwen4_prefill::launch_hc_pre_norm(ctx, prog, stream, norm); !ok) {
 			return std::unexpected(from_device_error(ok.error()));
 		}
-		if (auto const ok = launch_gemm(qwen4_prefill::GemmOp::HcDown, chunk_tokens, device_address_of(hc.w_down),
+		if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::HcDown>(rows, device_address_of(hc.w_down),
 		                                device_address_of(hc.w_down_scales), ws_base + pws.hc_norm_scratch.offset,
-		                                ws_base + pws.hc_z_scratch.offset, GemmPrecision::DenseProfile);
+		                                ws_base + pws.hc_z_scratch.offset);
 		    !ok) {
 			return ok;
 		}
 		auto z = qwen4_prefill::PrefillHcZParams{};
-		z.chunk_tokens = chunk_tokens;
+		z.chunk_tokens = rows;
 		bind_device(z.hc_z, ws_base + pws.hc_z_scratch.offset);
 		if (auto const ok = qwen4_prefill::launch_hc_z_silu(ctx, prog, stream, z); !ok) {
 			return std::unexpected(from_device_error(ok.error()));
 		}
-		auto const w_lane_bytes =
-		    model::hidden * model::hc_lowrank * (input.profile.dense_format == model::DenseFormat::Int8PerChan ? std::size_t{1} : std::size_t{2});
-		auto const s_lane_bytes = model::hidden * sizeof(float);
-		acc.chunk_tokens = chunk_tokens;
-		acc.tap_start = chunk_tokens - tap_count;
-		bind_device(acc.hc_norm, ws_base + pws.hc_norm_scratch.offset);
+		constexpr auto w_lane_bytes = model::hidden * model::hc_lowrank;
+		auto const scales = device_address_of(hc.w_up_scales);
+		acc.chunk_tokens = rows;
+		acc.hc_norm = norm.hc_norm_out;
 		bind_device(acc.lane, ws_base + pws.hidden_rows.offset);
 		bind_device(acc.sub_in_f32, ws_base + pws.hc_sub_in_f32.offset);
 		for (auto lane_c = std::uint32_t{0}; lane_c < model::hc_count; ++lane_c) {
 			auto const w_addr = device_address_of(hc.w_up) + (std::uint64_t{lane_c} * w_lane_bytes);
-			auto const s_addr = device_address_of(hc.w_up_scales) != 0
-			                        ? device_address_of(hc.w_up_scales) + (std::uint64_t{lane_c} * s_lane_bytes)
-			                        : driver::CUdeviceptr{0};
-			if (auto const ok = launch_gemm(qwen4_prefill::GemmOp::HcUpLane, chunk_tokens, w_addr, s_addr,
-			                                ws_base + pws.hc_z_scratch.offset, ws_base + pws.hidden_rows.offset,
-			                                GemmPrecision::DenseProfile);
+			auto const s_addr = scales + lane_c * model::hidden * sizeof(float);
+			if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::HcUpLane>(rows, w_addr, s_addr,
+			                                ws_base + pws.hc_z_scratch.offset, ws_base + pws.hidden_rows.offset);
 			    !ok) {
 				return ok;
 			}
@@ -478,7 +476,7 @@ struct PrefillCardView {
 			ple.chunk_tokens = chunk_tokens;
 			ple.slot = slot;
 			ple.ple_weight_scale = hw.ple_weight_scale;
-			ple.ple_format = hw.ple_format;
+
 			bind_device(ple.ple_staging_host, hw.ple_staging_slab.device_address());
 			bind_device(ple.ple_staging_bf16, ws_base + pws.hidden_rows.offset);
 			bind_device(ple.ple_k_and_conv_in, ws_base + pws.hc_norm_scratch.offset);
@@ -491,33 +489,34 @@ struct PrefillCardView {
 			bind_device(ple.ple_conv_states, st_base + device_state_layout.ple_conv_states);
 			bind_device(ple.hc_streams, ws_base + pws.hc_streams.offset);
 			if (auto const ok = qwen4_prefill::launch_ple_unpack(ctx, prog, stream, ple); !ok) { return std::unexpected(from_device_error(ok.error())); }
-			if (auto const ok = launch_gemm(qwen4_prefill::GemmOp::PleKey, chunk_tokens, device_address_of(mega_w.ple.w_key), 0,
-			                                ws_base + pws.hidden_rows.offset, ws_base + pws.hc_norm_scratch.offset, GemmPrecision::ForcedBf16); !ok) { return ok; }
-			if (auto const ok = launch_gemm(qwen4_prefill::GemmOp::PleVal, chunk_tokens, device_address_of(mega_w.ple.w_val), 0,
-			                                ws_base + pws.hidden_rows.offset, ws_base + pws.ple_v.offset, GemmPrecision::ForcedBf16); !ok) { return ok; }
+			if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::PleKey>(chunk_tokens, device_address_of(mega_w.ple.w_key), 0,
+			                                ws_base + pws.hidden_rows.offset, ws_base + pws.hc_norm_scratch.offset); !ok) { return ok; }
+			if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::PleVal>(chunk_tokens, device_address_of(mega_w.ple.w_val), 0,
+			                                ws_base + pws.hidden_rows.offset, ws_base + pws.ple_v.offset); !ok) { return ok; }
 			if (auto const ok = qwen4_prefill::launch_ple_gate_norm(ctx, prog, stream, ple); !ok) { return std::unexpected(from_device_error(ok.error())); }
 			if (auto const ok = qwen4_prefill::launch_ple_conv(ctx, prog, stream, ple); !ok) { return std::unexpected(from_device_error(ok.error())); }
 		}
 
 		auto mix = qwen4_prefill::PrefillHcLaneParams{};
 		// Only the five attention-mix layers feed DFlash2.
-		if (auto const plane = model::df2_tap_slot(layer); input.profile.dflash2 == Dflash2Mode::Included && plane >= 0) {
+		if (auto const plane = model::df2_tap_slot(layer); plane >= 0) {
+			mix.tap_start = chunk_tokens - tap_count;
 			bind_device(mix.df2_tap_out, ws_base + pws.df2_prompt_taps.offset +
 			                               core::narrow<std::size_t>(plane) * model::df2_window * model::hidden * 2);
 		}
-		if (auto const ok = launch_hc_pre(mega_w.attn_hc[layer], qwen4_prefill::HcInjectMode::ComputeInject, mix); !ok) {
+		if (auto const ok = launch_hc_pre<qwen4_prefill::HcInjectMode::ComputeInject>(mega_w.attn_hc[layer], mix); !ok) {
 			return ok;
 		}
 
 		if (model::is_gdn_layer(core::narrow<int>(layer))) {
 			auto const gdn_idx = model::gdn_layer_index(layer);
 			auto const& g = mega_w.gdn[gdn_idx];
-			if (auto const ok = launch_gemm(qwen4_prefill::GemmOp::GdnQkv, chunk_tokens, device_address_of(g.qkv_proj),
+			if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::GdnQkv>(chunk_tokens, device_address_of(g.qkv_proj),
 			                                device_address_of(g.qkv_scales), ws_base + pws.hidden_rows.offset,
-			                                ws_base + pws.proj_scratch.offset, GemmPrecision::DenseProfile); !ok) { return ok; }
-			if (auto const ok = launch_gemm(qwen4_prefill::GemmOp::GdnZ, chunk_tokens, device_address_of(g.z_proj),
+			                                ws_base + pws.proj_scratch.offset); !ok) { return ok; }
+			if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::GdnZ>(chunk_tokens, device_address_of(g.z_proj),
 			                                device_address_of(g.z_scales), ws_base + pws.hidden_rows.offset,
-			                                ws_base + pws.gdn_z.offset, GemmPrecision::DenseProfile); !ok) { return ok; }
+			                                ws_base + pws.gdn_z.offset); !ok) { return ok; }
 			auto ab = qwen4_prefill::PrefillGdnAbParams{};
 			ab.chunk_tokens = chunk_tokens;
 			bind_device(ab.sub_in, ws_base + pws.hidden_rows.offset);
@@ -546,24 +545,23 @@ struct PrefillCardView {
 			bind_device(wy.recurrent_state, st_base + device_state_layout.gdn_states + gdn_slot_off);
 			bind_device(wy.out, ws_base + pws.hidden_rows.offset);
 			if (auto const ok = qwen4_prefill::launch_gdn_wy(ctx, prog, stream, wy); !ok) { return std::unexpected(from_device_error(ok.error())); }
-			if (auto const ok = launch_gemm(qwen4_prefill::GemmOp::AttnOut, chunk_tokens, device_address_of(g.out_proj),
+			if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::AttnOut>(chunk_tokens, device_address_of(g.out_proj),
 			                                device_address_of(g.out_scales), ws_base + pws.hidden_rows.offset,
-			                                ws_base + pws.local_out.offset, GemmPrecision::DenseProfile); !ok) { return ok; }
+			                                ws_base + pws.local_out.offset); !ok) { return ok; }
 		} else {
 			auto const qsa_idx = model::qsa_layer_index(layer);
 			auto const& q = mega_w.qsa[qsa_idx];
-			if (auto const ok = launch_gemm(qwen4_prefill::GemmOp::QsaQGate, chunk_tokens, device_address_of(q.q_gate_proj),
+			if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::QsaQGate>(chunk_tokens, device_address_of(q.q_gate_proj),
 			                                device_address_of(q.q_gate_scales), ws_base + pws.hidden_rows.offset,
-			                                ws_base + pws.proj_scratch.offset, GemmPrecision::DenseProfile); !ok) { return ok; }
-			if (auto const ok = launch_gemm(qwen4_prefill::GemmOp::QsaK, chunk_tokens, device_address_of(q.k_proj),
+			                                ws_base + pws.proj_scratch.offset); !ok) { return ok; }
+			if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::QsaK>(chunk_tokens, device_address_of(q.k_proj),
 			                                device_address_of(q.k_scales), ws_base + pws.hidden_rows.offset,
-			                                ws_base + pws.qsa_k_buf.offset, GemmPrecision::DenseProfile); !ok) { return ok; }
-			if (auto const ok = launch_gemm(qwen4_prefill::GemmOp::QsaV, chunk_tokens, device_address_of(q.v_proj),
+			                                ws_base + pws.qsa_k_buf.offset); !ok) { return ok; }
+			if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::QsaV>(chunk_tokens, device_address_of(q.v_proj),
 			                                device_address_of(q.v_scales), ws_base + pws.hidden_rows.offset,
-			                                ws_base + pws.qsa_v_buf.offset, GemmPrecision::DenseProfile); !ok) { return ok; }
-			if (auto const ok = launch_gemm(qwen4_prefill::GemmOp::QsaIdxQk, chunk_tokens, device_address_of(q.idx_qk_proj), 0,
-			                                ws_base + pws.hidden_rows.offset, ws_base + pws.qsa_idx_qk_buf.offset,
-			                                GemmPrecision::ForcedBf16); !ok) { return ok; }
+			                                ws_base + pws.qsa_v_buf.offset); !ok) { return ok; }
+			if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::QsaIdxQk>(chunk_tokens, device_address_of(q.idx_qk_proj), 0,
+			                                ws_base + pws.hidden_rows.offset, ws_base + pws.qsa_idx_qk_buf.offset); !ok) { return ok; }
 			if (auto const cleared = ctx.memset_vmm(stream, hw.workspace_slabs[idx], pws.phase_sync_counter.offset, 0, sizeof(std::uint32_t));
 			    !cleared) {
 				return std::unexpected(from_device_error(cleared.error()));
@@ -589,13 +587,11 @@ struct PrefillCardView {
 			bind_device(fa2.idx_scores_ws, ws_base + pws.qsa_idx_scores_ws.offset);
 			bind_device(fa2.phase_sync_counter, ws_base + pws.phase_sync_counter.offset);
 			bind_device(fa2.out, ws_base + pws.hidden_rows.offset);
-			auto const qsa_ok = input.profile.kv_format == model::KvFormat::Bf16
-			                        ? qwen4_prefill::launch_qsa_fa2_bf16kv(ctx, prog, stream, fa2)
-			                        : qwen4_prefill::launch_qsa_fa2_fp8kv(ctx, prog, stream, fa2);
+			auto const qsa_ok = qwen4_prefill::launch_qsa_fa2_bf16kv(ctx, prog, stream, fa2);
 			if (!qsa_ok) { return std::unexpected(from_device_error(qsa_ok.error())); }
-			if (auto const ok = launch_gemm(qwen4_prefill::GemmOp::AttnOut, chunk_tokens, device_address_of(q.o_proj),
+			if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::AttnOut>(chunk_tokens, device_address_of(q.o_proj),
 			                                device_address_of(q.o_scales), ws_base + pws.hidden_rows.offset,
-			                                ws_base + pws.local_out.offset, GemmPrecision::DenseProfile); !ok) { return ok; }
+			                                ws_base + pws.local_out.offset); !ok) { return ok; }
 		}
 
 		auto attn_inj = qwen4_prefill::PrefillHcInjectParams{};
@@ -619,8 +615,8 @@ struct PrefillCardView {
 		auto const& m = mega_w.moe[layer];
 		auto const sub_n = std::min<std::uint32_t>(core::narrow<std::uint32_t>(qwen4_prefill::moe_max_subchunk_tokens), chunk_tokens - sub_off);
 		auto const sub_in = ws_base + pws.hidden_rows.offset + (std::uint64_t{sub_off} * model::hidden * 2ULL);
-		if (auto const ok = launch_gemm(qwen4_prefill::GemmOp::Router, sub_n, device_address_of(m.router_weight), 0, sub_in,
-		                                ws_base + pws.moe_router_logits.offset, GemmPrecision::ForcedBf16); !ok) { return ok; }
+		if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::Router>(sub_n, device_address_of(m.router_weight), 0, sub_in,
+		                                ws_base + pws.moe_router_logits.offset); !ok) { return ok; }
 		auto route = qwen4_prefill::PrefillMoeRouteParams{};
 		route.sub_tokens = sub_n;
 		bind_device(route.router_logits, ws_base + pws.moe_router_logits.offset);
@@ -644,9 +640,7 @@ struct PrefillCardView {
 			bind_device(gp.all_experts_scale2, s2);
 			bind_device(gp.activations, act);
 			bind_device(gp.output, out);
-			auto const ok = input.profile.weight_tier == model::WeightTier::TierA_NvFp4
-			                    ? qwen4_prefill::launch_moe_grouped_nvfp4(ctx, prog, stream, gp)
-			                    : qwen4_prefill::launch_moe_grouped_fp8(ctx, prog, stream, gp);
+			auto const ok = qwen4_prefill::launch_moe_grouped_nvfp4(ctx, prog, stream, gp);
 			return ok ? core::Result<void, EngineError>{} : std::unexpected(from_device_error(ok.error()));
 		};
 		if (auto const ok = launch_grouped(qwen4_prefill::MoeProjKind::Gate, device_address_of(m.expert_gate_w),
@@ -664,20 +658,18 @@ struct PrefillCardView {
 		                                   device_address_of(m.expert_down_scales), device_address_of(m.expert_down_scale2),
 		                                   ws_base + pws.moe_gate_buf.offset, ws_base + pws.moe_slot_out.offset); !ok) { return ok; }
 
-		if (auto const ok = launch_gemm(qwen4_prefill::GemmOp::SharedGate, sub_n, device_address_of(m.shared_gate_w),
-		                                device_address_of(m.shared_gate_scales), sub_in, ws_base + pws.moe_shared_gate.offset,
-		                                GemmPrecision::DenseProfile); !ok) { return ok; }
-		if (auto const ok = launch_gemm(qwen4_prefill::GemmOp::SharedUp, sub_n, device_address_of(m.shared_up_w),
-		                                device_address_of(m.shared_up_scales), sub_in, ws_base + pws.moe_shared_up.offset,
-		                                GemmPrecision::DenseProfile); !ok) { return ok; }
+		if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::SharedGate>(sub_n, device_address_of(m.shared_gate_w),
+		                                device_address_of(m.shared_gate_scales), sub_in, ws_base + pws.moe_shared_gate.offset); !ok) { return ok; }
+		if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::SharedUp>(sub_n, device_address_of(m.shared_up_w),
+		                                device_address_of(m.shared_up_scales), sub_in, ws_base + pws.moe_shared_up.offset); !ok) { return ok; }
 		auto sw_shared = qwen4_prefill::PrefillSwigluParams{};
 		sw_shared.total_elems = std::uint64_t{sub_n} * model::shared_inter_per_card;
 		bind_device(sw_shared.gate_in_out, ws_base + pws.moe_shared_gate.offset);
 		bind_device(sw_shared.up_in, ws_base + pws.moe_shared_up.offset);
 		if (auto const ok = qwen4_prefill::launch_swiglu(ctx, prog, stream, sw_shared); !ok) { return std::unexpected(from_device_error(ok.error())); }
-		if (auto const ok = launch_gemm(qwen4_prefill::GemmOp::SharedDown, sub_n, device_address_of(m.shared_down_w),
+		if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::SharedDown>(sub_n, device_address_of(m.shared_down_w),
 		                                device_address_of(m.shared_down_scales), ws_base + pws.moe_shared_gate.offset,
-		                                ws_base + pws.moe_shared_out.offset, GemmPrecision::DenseProfile); !ok) { return ok; }
+		                                ws_base + pws.moe_shared_out.offset); !ok) { return ok; }
 
 		auto comb = qwen4_prefill::PrefillMoeCombineParams{};
 		comb.sub_tokens = sub_n;
@@ -701,30 +693,26 @@ struct PrefillCardView {
 
 	[[nodiscard]] auto finish() const -> core::Result<void, EngineError> {
 		auto const card = idx == 0 ? model::Card::Zero : model::Card::One;
-		if (input.profile.dflash2 == Dflash2Mode::Included) {
-			auto df2 = qwen4_draft::Dflash2InjectParams{};
-			bind_device(df2.weights, st_base + device_state_layout.dflash2_weights);
-			bind_device(df2.workspace, st_base + device_state_layout.dflash2_ws);
-			bind_device(df2.target_taps.mix_hidden, ws_base + pws.df2_prompt_taps.offset);
-			df2.target_taps.tap_stride_rows = core::narrow<unsigned>(model::df2_window);
-			bind_device(df2.ring, st_base + device_state_layout.dflash2_rings + slot * model::df2_ring_bytes_per_slot());
-			df2.inject_count = tap_count;
-			df2.inject_start_pos = prompt_len - tap_count;
-			if (auto const ok = qwen4_draft::launch_dflash2_inject(ctx, hw.draft_programs[idx], stream, df2); !ok) {
-				return std::unexpected(from_device_error(ok.error()));
-			}
+		auto df2 = qwen4_draft::Dflash2InjectParams{};
+		bind_device(df2.weights, st_base + device_state_layout.dflash2_weights);
+		bind_device(df2.workspace, st_base + device_state_layout.dflash2_ws);
+		bind_device(df2.target_taps.mix_hidden, ws_base + pws.df2_prompt_taps.offset);
+		df2.target_taps.tap_stride_rows = core::narrow<unsigned>(model::df2_window);
+		bind_device(df2.ring, st_base + device_state_layout.dflash2_rings + slot * model::df2_ring_bytes_per_slot());
+		df2.inject_count = tap_count;
+		df2.inject_start_pos = prompt_len - tap_count;
+		if (auto const ok = qwen4_draft::launch_dflash2_inject(ctx, hw.draft_programs[idx], stream, df2); !ok) {
+			return std::unexpected(from_device_error(ok.error()));
 		}
 
 		if (input.chunk.read == sched::Read::Last) {
-			if (auto const ok = launch_hc_pre(mega_w.final_hc, qwen4_prefill::HcInjectMode::SkipInject, {}); !ok) {
-				return ok;
-			}
+			if (auto const ok = launch_hc_pre<qwen4_prefill::HcInjectMode::SkipInject>(mega_w.final_hc, {}); !ok) { return ok; }
 			if (auto const cleared = ctx.memset_vmm(stream, hw.workspace_slabs[idx], pws.phase_sync_counter.offset, 0, sizeof(std::uint32_t));
 			    !cleared) {
 				return std::unexpected(from_device_error(cleared.error()));
 			}
 			auto lm = qwen4_prefill::PrefillLmHeadParams{};
-			bind_device(lm.h_final, ws_base + pws.hidden_rows.offset + (std::uint64_t{chunk_tokens - 1U} * model::hidden * 2ULL));
+			bind_device(lm.h_final, ws_base + pws.hidden_rows.offset);
 			bind_device(lm.hi4, device_address_of(mega_w.lm_head.hi4));
 			bind_device(lm.mid4, device_address_of(mega_w.lm_head.mid4));
 			bind_device(lm.lo8, device_address_of(mega_w.lm_head.lo8));
@@ -908,22 +896,10 @@ export [[nodiscard]] auto launch_card_decode(DeviceHardware& hw, model::Card car
 	bind_device(mega.settled_out, hw.settled_out.device_address());
 	bind_device(mega.top64_out, card == model::Card::Zero && any_logprobs == json::Logprobs::On ? hw.mega_top64_out.device_address() : driver::CUdeviceptr{0});
 	mega.card = card;
-	mega.ple_format = hw.ple_format;
-	mega.gdn_state_format = model::GdnStateFormat::Fp32;
 
-	auto const bf16_dense = input.profile.dense_format == model::DenseFormat::Bf16;
-	auto const mega_ok = [&] -> core::Result<void, driver::DeviceError> {
-		if (input.profile.weight_tier == model::WeightTier::TierA_NvFp4) {
-			return bf16_dense ? qwen4_mega::launch_mega_step_tier_a_bf16dense_bf16kv(ctx, mega_prog, stream, mega)
-			                  : qwen4_mega::launch_mega_step_tier_a_bf16kv(ctx, mega_prog, stream, mega);
-		}
-		if (input.profile.kv_format == model::KvFormat::Bf16) {
-			return bf16_dense ? qwen4_mega::launch_mega_step_tier_b_bf16dense_bf16kv(ctx, mega_prog, stream, mega)
-			                  : qwen4_mega::launch_mega_step_tier_b_bf16kv(ctx, mega_prog, stream, mega);
-		}
-		return bf16_dense ? qwen4_mega::launch_mega_step_tier_b_bf16dense_fp8kv(ctx, mega_prog, stream, mega)
-		                  : qwen4_mega::launch_mega_step_tier_b_fp8kv(ctx, mega_prog, stream, mega);
-	}();
+
+
+	auto const mega_ok = qwen4_mega::launch_mega_step_tier_a_bf16kv(ctx, mega_prog, stream, mega);
 	if (!mega_ok) {
 		return std::unexpected(from_device_error(mega_ok.error()));
 	}
@@ -946,7 +922,7 @@ export [[nodiscard]] auto launch_and_wait_gdn_commit(DeviceHardware const& hw, s
 		bind_device(commit.row_positions, st_base + device_state_layout.row_positions);
 		commit.active_row_mask = commit_row_mask;
 		commit.accepted_rows = accepted_rows;
-		commit.state_format = model::GdnStateFormat::Fp32;
+
 		auto const ok = qwen4_mega::launch_gdn_replay_commit(hw.contexts[idx], hw.mega_programs[idx], hw.compute_streams[idx], commit);
 		return ok ? core::Result<void, EngineError>{} : std::unexpected(from_device_error(ok.error()));
 	});
@@ -1035,7 +1011,7 @@ export struct CudaBackend {
 			return {};
 		}
 		auto const& lay = hw.kv_layout;
-		auto const vec_bytes = model::qsa_head_dim * (lay.kv_format == model::KvFormat::Bf16 ? std::size_t{2} : std::size_t{1});
+		constexpr auto vec_bytes = model::qsa_head_dim * sizeof(std::uint16_t);
 		auto const layer_kv_bytes = 2 * model::kv_block_tokens * vec_bytes;
 		auto const sub_blocks = model::kv_block_tokens / model::idx_compress_ratio;
 		auto const idx_sub_bytes = model::idx_head_dim * std::size_t{2};
@@ -1180,7 +1156,7 @@ export struct CudaBackend {
 			++hw.reduction;
 			if (auto ok = both_cards([&](std::size_t i) { return cards[i].attention(layer); }); !ok) { return ok; }
 			auto const mixed = both_cards([&](std::size_t i) {
-				return cards[i].launch_hc_pre(cards[i].mega_w.moe_hc[layer], qwen4_prefill::HcInjectMode::ComputeInject, {});
+				return cards[i].launch_hc_pre<qwen4_prefill::HcInjectMode::ComputeInject>(cards[i].mega_w.moe_hc[layer], {});
 			});
 			if (!mixed) { return mixed; }
 			for (auto off = std::uint32_t{0}; off < cards[0].chunk_tokens; off += core::narrow<std::uint32_t>(qwen4_prefill::moe_max_subchunk_tokens)) {
@@ -1251,25 +1227,23 @@ export struct CudaBackend {
 
 			// The snapshot excludes the final token. An accepted stop occupies that position instead of a bonus.
 			auto const committed_rows = committed.size();
-			if (input.profile.dflash2 == Dflash2Mode::Included) {
-				// The next cycle may reuse every tap row. Save just the accepted prefix into this slot's persistent ring now.
-				auto const injected = both_cards([&](std::size_t c) -> core::Result<void, EngineError> {
-					auto const st = hw.state_slabs[c].address();
-					auto df2 = qwen4_draft::Dflash2InjectParams{};
-					bind_device(df2.weights, st + device_state_layout.dflash2_weights);
-					bind_device(df2.workspace, st + device_state_layout.dflash2_ws);
-					bind_device(df2.ring, st + device_state_layout.dflash2_rings + slot * model::df2_ring_bytes_per_slot());
-					bind_device(df2.target_taps.mix_hidden, hw.workspace_slabs[c].address() + qwen4_mega::mega_workspace.df2_mix_taps +
-					                                        row_cursor * model::hidden * 2);
-					df2.target_taps.tap_stride_rows = core::narrow<unsigned>(model::max_verify_rows);
-					df2.inject_start_pos = core::narrow<unsigned>(row_in.row.position);
-					df2.inject_count = core::narrow<unsigned>(committed_rows);
-					auto const ok = qwen4_draft::launch_dflash2_inject(hw.contexts[c], hw.draft_programs[c], hw.compute_streams[c], df2);
-					if (!ok) { return std::unexpected(from_device_error(ok.error())); }
-					return {};
-				});
-				if (!injected) { return std::unexpected(injected.error()); }
-			}
+			// The next cycle may reuse every tap row. Save just the accepted prefix into this slot's persistent ring now.
+			auto const injected = both_cards([&](std::size_t c) -> core::Result<void, EngineError> {
+				auto const st = hw.state_slabs[c].address();
+				auto df2 = qwen4_draft::Dflash2InjectParams{};
+				bind_device(df2.weights, st + device_state_layout.dflash2_weights);
+				bind_device(df2.workspace, st + device_state_layout.dflash2_ws);
+				bind_device(df2.ring, st + device_state_layout.dflash2_rings + slot * model::df2_ring_bytes_per_slot());
+				bind_device(df2.target_taps.mix_hidden, hw.workspace_slabs[c].address() + qwen4_mega::mega_workspace.df2_mix_taps +
+				                                        row_cursor * model::hidden * 2);
+				df2.target_taps.tap_stride_rows = core::narrow<unsigned>(model::max_verify_rows);
+				df2.inject_start_pos = core::narrow<unsigned>(row_in.row.position);
+				df2.inject_count = core::narrow<unsigned>(committed_rows);
+				auto const ok = qwen4_draft::launch_dflash2_inject(hw.contexts[c], hw.draft_programs[c], hw.compute_streams[c], df2);
+				if (!ok) { return std::unexpected(from_device_error(ok.error())); }
+				return {};
+			});
+			if (!injected) { return std::unexpected(injected.error()); }
 			row_cursor += 1 + row_in.proposals.size();
 			results.push_back({
 			    .spec_outcome = {.accepted_drafts = *accepted, .bonus = omit ? spec::BonusToken::OmittedOnStop : spec::BonusToken::Included,

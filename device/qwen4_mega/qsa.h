@@ -25,7 +25,7 @@ static_assert(prims::fragment::conflict_free<QsaTile16x64>());
 #if defined(__CUDA_ARCH__)
 
 /** Runs one QSA Sparse Attention layer (`qsa_layer in [0..9]`) + inline NVLink4 output tile-push. */
-template<prims::WeightTileDecoder DenseDecoder, model::KvFormat KvFmt>
+template<prims::WeightTileDecoder DenseDecoder>
 __attribute__((device, always_inline)) inline void run_qsa_layer(MegaExec& exec, MegaParams const& params, unsigned qsa_layer) {
 	auto const [once, reused] = qwen4::policies();
 	QsaLayerWeights const& w = params.weights->qsa[qsa_layer];
@@ -76,8 +76,8 @@ __attribute__((device, always_inline)) inline void run_qsa_layer(MegaExec& exec,
 			qwen4::unpack_chunk_only(prims::load(aligned_ptr<prims::Chunk>(k_buf + kv_off) + exec.lane, reused), kv);
 			qwen4::unpack_chunk_only(prims::load(aligned_ptr<prims::Chunk>(v_buf + kv_off) + exec.lane, reused), vv);
 			qwen4::head_rmsnorm_rope_warp<256U, 32U, model::NormScale::OnePlusWeight, qwen4::RopeLayout::ChunkedShuffle>(kv, w.k_norm, pos, exec.lane);
-			TrunkPool::store_kv_vector_warp<KvFmt>(params.kv_pool, kv_addr.phys_block, qsa_layer, 0U, kv_addr.in_block, kv, exec.lane);
-			TrunkPool::store_kv_vector_warp<KvFmt>(params.kv_pool, kv_addr.phys_block, qsa_layer, 1U, kv_addr.in_block, vv, exec.lane);
+			TrunkPool::store_kv_vector_warp(params.kv_pool, kv_addr.phys_block, qsa_layer, 0U, kv_addr.in_block, kv, exec.lane);
+			TrunkPool::store_kv_vector_warp(params.kv_pool, kv_addr.phys_block, qsa_layer, 1U, kv_addr.in_block, vv, exec.lane);
 		}
 		if (exec.warp >= 1U && exec.warp <= static_cast<unsigned>(model::idx_q_heads)) {
 			qwen4::head_rmsnorm_rope_in_place<128U, 32U, model::NormScale::OnePlusWeight, qwen4::RopeLayout::ChunkedShuffle>(
@@ -216,8 +216,8 @@ __attribute__((device, always_inline)) inline void run_qsa_layer(MegaExec& exec,
 					unsigned const slice = idx / (16U * 8U), r_loc = (idx % (16U * 8U)) / 8U, c_chunk = idx % 8U;
 					if (r_loc < tile_len) {
 						qwen4::KvAddress const addr = TrunkPool::resolve_address(params.block_tables, slot, sh.token_pos[r_loc]);
-						TrunkPool::load_kv_slice_to_swizzled_smem<KvFmt, QsaTile16x64>(params.kv_pool, addr.phys_block, qsa_layer, 0U, addr.in_block, slice, sh.k_tile[slice], r_loc, c_chunk);
-						TrunkPool::load_kv_slice_to_swizzled_smem<KvFmt, QsaTile16x64>(params.kv_pool, addr.phys_block, qsa_layer, 1U, addr.in_block, slice, sh.v_tile[slice], r_loc, c_chunk);
+						TrunkPool::load_kv_slice_to_swizzled_smem<QsaTile16x64>(params.kv_pool, addr.phys_block, qsa_layer, 0U, addr.in_block, slice, sh.k_tile[slice], r_loc, c_chunk);
+						TrunkPool::load_kv_slice_to_swizzled_smem<QsaTile16x64>(params.kv_pool, addr.phys_block, qsa_layer, 1U, addr.in_block, slice, sh.v_tile[slice], r_loc, c_chunk);
 					} else {
 						prims::Chunk const zero = {.word = {0U, 0U, 0U, 0U}};
 						int const swiz_off = QsaTile16x64::offset(static_cast<int>(r_loc), static_cast<int>(c_chunk));

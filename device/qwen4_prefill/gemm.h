@@ -14,7 +14,7 @@ namespace detail {
 enum class MoeActLayout : uint8_t { TokenRow, RoutedSlot };
 
 struct OpSchedule {
-	uint32_t k_dim, n_tiles, k_tiles, k_blocks_128, act_row_chunks, out_row_chunks;
+	uint32_t k_dim, n_tiles, k_tiles, act_row_chunks, out_row_chunks;
 };
 
 template<int NTile, int KTile>
@@ -23,7 +23,6 @@ template<int NTile, int KTile>
 	return {.k_dim = static_cast<uint32_t>(d.k),
 	        .n_tiles = static_cast<uint32_t>(d.n / NTile),
 	        .k_tiles = static_cast<uint32_t>(d.k / KTile),
-	        .k_blocks_128 = static_cast<uint32_t>(d.k / 128),
 	        .act_row_chunks = static_cast<uint32_t>((d.k * 2) / 16),
 	        .out_row_chunks = static_cast<uint32_t>((d.n * 2) / 16)};
 }
@@ -85,7 +84,7 @@ struct PrefillGemm {
 				for (uint32_t t = cta; t < total_tiles; t += n_ctas) {
 					uint32_t const base = (t / n_tiles) * tile_rows, n_tile = t % n_tiles;
 					Core::run_consumer_to_epilogue_smem(layout, ring, ccur, params.epilogue_scales, 1.0F, n_tile,
-					                                    sched.k_tiles, sched.k_blocks_128, rank, lane_id);
+					                                    sched.k_tiles, rank, lane_id);
 					for (uint32_t idx = rank * 32U + lane_id; idx < tile_rows * row_chunks; idx += static_cast<uint32_t>(Consumers::threads)) {
 						uint32_t const r = idx / row_chunks, c = idx % row_chunks;
 						// The final tile may end partway through the prompt.
@@ -103,13 +102,12 @@ struct PrefillGemm {
 };
 
 /** Grouped multi-expert 64x128 prefill GEMM over all 256 routed experts sharing `PrefillGemmTileCore`. */
-template<prims::WeightTileDecoder ExpertDecoder>
 struct PrefillMoeGroupedGemm {
-	using Core = qwen4::PrefillGemmTileCore<ExpertDecoder, moe_grouped_m_tile, gemm_n_tile, gemm_k_tile, gemm_stages>;
-	using Producers = typename Core::Producers;
-	using Consumers = typename Core::Consumers;
-	using Ring = typename Core::Ring;
-	using SharedLayout = typename Core::SharedLayout;
+	using Core = qwen4::PrefillGemmTileCore<prims::NvFp4Tile, moe_grouped_m_tile, gemm_n_tile, gemm_k_tile, gemm_stages>;
+	using Producers = Core::Producers;
+	using Consumers = Core::Consumers;
+	using Ring = Core::Ring;
+	using SharedLayout = Core::SharedLayout;
 
 	static constexpr prims::Budget budget = Core::budget;
 
@@ -118,7 +116,7 @@ struct PrefillMoeGroupedGemm {
 	__attribute__((device, always_inline)) static void run_grouped(PrefillMoeGroupedParams const& params) {
 		static_assert(NDim % static_cast<uint32_t>(Core::n_tile) == 0U && KDim % static_cast<uint32_t>(Core::k_tile) == 0U);
 		constexpr uint32_t n_tiles = NDim / static_cast<uint32_t>(Core::n_tile), k_tiles = KDim / static_cast<uint32_t>(Core::k_tile);
-		constexpr uint32_t k_blocks_128 = KDim / 128U, act_row_chunks = (KDim * 2U) / 16U, out_row_chunks = (NDim * 2U) / 16U;
+		constexpr uint32_t act_row_chunks = (KDim * 2U) / 16U, out_row_chunks = (NDim * 2U) / 16U;
 
 		auto& layout = prims::shared_layout<budget, SharedLayout>();
 		Ring const ring = Ring::at(layout.barriers);
@@ -138,7 +136,7 @@ struct PrefillMoeGroupedGemm {
 				uint32_t const expert_id = lo, e_begin = params.csr_offsets[expert_id];
 				e_end = params.csr_offsets[expert_id + 1U];
 				csr_base = e_begin + (global_mt - params.csr_tile_prefix[expert_id]) * static_cast<uint32_t>(Core::m_tile);
-				return qwen4::select_expert_weights<ExpertDecoder, NDim, KDim>(
+				return qwen4::select_expert_weights<NDim, KDim>(
 				    params.all_experts_w, params.all_experts_scales, params.all_experts_scale2, expert_id);
 			};
 
@@ -149,7 +147,7 @@ struct PrefillMoeGroupedGemm {
 					uint32_t nt = 0U, e_end = 0U, csr_base = 0U;
 					qwen4::ExpertWeightSlice const exp = resolve_tile(t, nt, e_end, csr_base);
 					Core::run_producer(
-					    layout, ring, pcur, exp.w, Core::with_step_scales ? static_cast<prims::E4m3 const*>(exp.scales) : nullptr,
+					    layout, ring, pcur, exp.w, exp.scales,
 					    qwen4::aligned_ptr<prims::Chunk>(params.activations), nt, KDim, k_tiles, act_row_chunks, p_tid,
 					    [&] __attribute__((always_inline)) (unsigned r) -> model::Count {
 						    uint32_t const s_idx = (csr_base + r) < e_end ? (csr_base + r) : (e_end - 1U);
@@ -172,16 +170,14 @@ struct PrefillMoeGroupedGemm {
 				for (uint32_t t = cta; t < total_tiles; t += n_ctas) {
 					uint32_t nt = 0U, e_end = 0U, csr_base = 0U;
 					qwen4::ExpertWeightSlice const exp = resolve_tile(t, nt, e_end, csr_base);
-					Core::run_consumer_to_epilogue_smem(
-					    layout, ring, ccur, prims::HasBlockScaleEpilogue<ExpertDecoder> ? static_cast<float const*>(exp.scales) : nullptr,
-					    exp.scale2, nt, k_tiles, k_blocks_128, c_rank, lane_id);
+					Core::run_consumer_to_epilogue_smem(layout, ring, ccur, nullptr, exp.scale2, nt, k_tiles, c_rank, lane_id);
 					uint32_t const n_base_c = (nt * static_cast<uint32_t>(Core::n_tile)) / 8U;
 					for (uint32_t idx = c_rank * 32U + lane_id; idx < tile_chunks; idx += static_cast<uint32_t>(Consumers::threads)) {
 						uint32_t const local_m = idx / chunks_per_row, local_c = idx % chunks_per_row, csr_idx = csr_base + local_m;
 						if (csr_idx < e_end) {
 							uint32_t const dst_row = params.csr_rows[csr_idx];
 							prims::store(out_c + static_cast<uint64_t>(dst_row) * out_row_chunks + n_base_c + local_c,
-							             prims::load_shared(prims::shared_address(&layout.epilogue_plain[local_m][local_c * 8U])), reused);
+							             prims::load_shared(prims::shared_address(&layout.epilogue_plain[local_m][static_cast<uint64_t>(local_c) * 8U])), reused);
 						}
 					}
 					Core::AllWarpsBarrier::sync();

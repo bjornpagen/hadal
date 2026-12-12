@@ -262,27 +262,16 @@ private:
 	ServiceType service_;
 };
 
-/** Dispatch once at startup. Smaller KV blocks need more blocks to store the same recurrent state. */
-export template<std::size_t I = 0, std::invocable<std::uint16_t> Listening>
+static_assert(kv::model_geometry.snapshot_blocks * model::tier_a_budget.kv_block_bytes >=
+              model::snapshot_state_bytes_per_slot(model::GdnStateFormat::Fp32));
+
+export template<std::invocable<std::uint16_t> Listening>
 [[nodiscard]] auto serve(ServerConfig&& config, SystemSources sources, Listening listening) -> core::Result<void, EngineError> {
-	if constexpr (I == budget_table.size()) {
-		return refuse(EngineFault::TierMismatch, "no compiled server for the requested precision profile");
-	} else {
-		if constexpr (budget_table[I].has_value()) {
-			constexpr auto geometry = kv::geometry_for(*budget_table[I]);
-			static_assert(geometry.snapshot_blocks * budget_table[I]->kv_block_bytes >=
-			              model::snapshot_state_bytes_per_slot(model::GdnStateFormat::Fp32));
-			auto const p = config.bundle.profile();
-			if (budget_index(p.weight_tier, p.dense_format, p.kv_format) == I) {
-				auto server = BasicEngineServer<CudaBackend, geometry>::open(CudaBackend{}, std::move(config), sources);
-				if (!server) { return std::unexpected(server.error()); }
-				if (auto const armed = server->stop_on_signals(); !armed) { return armed; }
-				listening(server->port());
-				return server->run();
-			}
-		}
-		return serve<I + 1>(std::move(config), sources, std::move(listening));
-	}
+	auto server = BasicEngineServer<CudaBackend, kv::model_geometry>::open(CudaBackend{}, std::move(config), sources);
+	if (!server) { return std::unexpected(server.error()); }
+	if (auto const armed = server->stop_on_signals(); !armed) { return armed; }
+	listening(server->port());
+	return server->run();
 }
 
 }

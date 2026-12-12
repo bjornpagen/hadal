@@ -145,11 +145,12 @@ export [[nodiscard]] constexpr auto vmm_slab_bytes(model::VramBudget const& budg
 	       budget.workspace;
 }
 
-static_assert(budget_for(ExpectedProfile{.weight_tier = model::WeightTier::TierA_NvFp4,
-                                         .dense_format = model::DenseFormat::Int8PerChan,
-                                         .kv_format = model::KvFormat::Bf16,
-                                         .dflash2 = Dflash2Mode::Included})
-                  .has_value());
+export inline constexpr std::string_view server_precision = "Tier A NVFP4 W4A16 g16, INT8 dense, BF16 KV, FP8 PLE and DFlash2";
+inline constexpr auto server_profile = ExpectedProfile{.weight_tier = model::WeightTier::TierA_NvFp4,
+                                                       .dense_format = model::DenseFormat::Int8PerChan,
+                                                       .kv_format = model::KvFormat::Bf16,
+                                                       .dflash2 = Dflash2Mode::Included};
+static_assert(model::nvfp4_scale_group == 16 && budget_for(server_profile).has_value());
 static_assert(!budget_for(ExpectedProfile{.weight_tier = model::WeightTier::TierA_NvFp4,
                                           .dense_format = model::DenseFormat::Int8PerChan,
                                           .kv_format = model::KvFormat::Fp8E4m3,
@@ -258,28 +259,34 @@ struct CardImage {
 /** The two card mappings and both relocation tables expire together after DMA. The host table stays mapped for PLE. */
 export class BakedBundle {
 	using Cards = std::array<CardImage, model::cards>;
+	enum class Use : std::uint8_t { Serve, Inspect };
 
-public:
-	[[nodiscard]] static auto open(std::string_view path, std::optional<model::WeightTier> tier, std::optional<model::KvFormat> kv)
-	    -> core::Result<BakedBundle, EngineError> {
+	template<Use use>
+	[[nodiscard]] static auto load(std::string_view path)
+	    -> core::Result<std::conditional_t<use == Use::Serve, BakedBundle, BundleSummary>, EngineError> {
 		auto paths = resolve_bundle_paths(path);
 		if (!paths) { return std::unexpected(paths.error()); }
 		auto first = map_image(paths->card0);
 		if (!first) { return std::unexpected(first.error()); }
 		auto const& h = first->file.header;
 		if (h.card != bake::Card::Zero) { return refuse(EngineFault::ImageInvalid, "QW4I card zero has the wrong domain"); }
-		if (tier && *tier != h.tier) {
-			return refuse(EngineFault::TierMismatch, std::format("bundle '{}' has weight tier {}, expected {}",
-			              paths->stem.string(), tier_name(h.tier), tier_name(*tier)));
-		}
-		auto const selected = kv.value_or(h.kv_format);
-		auto const& budget = budget_table.at(budget_index(h.tier, h.dense_format, selected));
-		if (!budget || !budget_table.at(budget_index(h.tier, h.dense_format, h.kv_format))) {
-			return refuse(EngineFault::TierMismatch, std::format("unsupported image or requested KV format for {}", tier_name(h.tier)));
-		}
-
-		// QW4I v2 encodes the draft inventory in tensor names. Validate the complete inventory on both ranks.
+		// QW4I v2 encodes draft availability in the directory. Both ranks still need a complete inventory match.
 		auto const drafts = bake::card_drafts(first->entries);
+		auto const has_df2 = drafts == bake::DraftInclusion::WithMtpAndDflash2;
+		if constexpr (use == Use::Serve) {
+			auto const found = ExpectedProfile{.weight_tier = h.tier, .dense_format = h.dense_format, .kv_format = h.kv_format,
+			                                   .dflash2 = has_df2 ? Dflash2Mode::Included : Dflash2Mode::Omitted};
+			if (found != server_profile || h.ple_format != bake::PleFormat::Fp8E4m3) {
+				return refuse(EngineFault::TierMismatch, std::format(
+				    "serving requires {}. Bundle '{}' has {}, {} dense, {} KV, {} PLE, DFlash2 {}", server_precision,
+				    paths->stem.string(), tier_name(h.tier), dense_name(h.dense_format), kv_format_name(h.kv_format),
+				    ple_format_name(to_ple_format(h.ple_format)), dflash2_mode_name(found.dflash2)));
+			}
+		}
+		auto const& budget = budget_table.at(budget_index(h.tier, h.dense_format, h.kv_format));
+		if (!budget) {
+			return refuse(EngineFault::TierMismatch, std::format("unsupported {} KV for {}", kv_format_name(h.kv_format), tier_name(h.tier)));
+		}
 		auto const expected = bake::expected_baked_card_entries(h.tier, h.dense_format, drafts);
 		auto const capacity = weights_vmm_bytes(*budget);
 		auto card0 = prepare_card(*first, expected, capacity);
@@ -311,17 +318,20 @@ public:
 		    .ple_weight_scale = scale,
 		    .ple_table = asset(bake::host_ple_table_name),
 		    .embed_tokens = asset(bake::host_embed_tokens_name),
-		    .df2_pred_codebook = drafts == bake::DraftInclusion::WithMtpAndDflash2
-		                             ? std::optional{asset(bake::host_df2_pred_codebook_name)} : std::nullopt,
+		    .df2_pred_codebook = has_df2 ? std::optional{asset(bake::host_df2_pred_codebook_name)} : std::nullopt,
 		};
-		auto images = Cards{CardImage{.mapping = std::move(first->mapping), .layout = std::move(*card0)},
-		                   CardImage{.mapping = std::move(second->mapping), .layout = std::move(*card1)}};
-		return BakedBundle{std::move(images), std::move(host->mapping), selected, std::move(summary)};
+		if constexpr (use == Use::Inspect) {
+			return summary;
+		} else {
+			auto images = Cards{CardImage{.mapping = std::move(first->mapping), .layout = std::move(*card0)},
+			                   CardImage{.mapping = std::move(second->mapping), .layout = std::move(*card1)}};
+			return BakedBundle{std::move(images), std::move(host->mapping), std::move(summary)};
+		}
 	}
 
-	[[nodiscard]] static auto inspect(std::string_view path) -> core::Result<BundleSummary, EngineError> {
-		return open(path, std::nullopt, std::nullopt).transform([](BakedBundle bundle) { return std::move(bundle.summary_); });
-	}
+public:
+	[[nodiscard]] static auto open(std::string_view path) -> core::Result<BakedBundle, EngineError> { return load<Use::Serve>(path); }
+	[[nodiscard]] static auto inspect(std::string_view path) -> core::Result<BundleSummary, EngineError> { return load<Use::Inspect>(path); }
 
 	[[nodiscard]] static auto inspect_file(std::string_view path) -> core::Result<FileSummary, EngineError> {
 		return map_image(std::filesystem::path{path}).transform([](MappedFile image) { return std::move(image.file); });
@@ -333,10 +343,9 @@ public:
 	auto operator=(BakedBundle&&) noexcept -> BakedBundle& = default;
 	~BakedBundle() = default;
 
-	[[nodiscard]] auto profile() const -> ExpectedProfile { return summary_.profile(kv_format_); }
 	[[nodiscard]] auto weight_tier() const -> model::WeightTier { return summary_.host.header.tier; }
 	[[nodiscard]] auto dense_format() const -> model::DenseFormat { return summary_.host.header.dense_format; }
-	[[nodiscard]] auto kv_format() const -> model::KvFormat { return kv_format_; }
+	[[nodiscard]] auto kv_format() const -> model::KvFormat { return summary_.host.header.kv_format; }
 	[[nodiscard]] auto dflash2_mode() const -> Dflash2Mode { return summary_.dflash2_mode(); }
 	[[nodiscard]] auto ple_format() const -> ple::PleFormat { return to_ple_format(summary_.host.header.ple_format); }
 	[[nodiscard]] auto ple_weight_scale() const -> float { return summary_.ple_weight_scale; }
@@ -356,12 +365,12 @@ public:
 	[[nodiscard]] auto embed_bytes() const -> std::span<std::byte const> { return host_slice(summary_.embed_tokens); }
 
 	[[nodiscard]] auto df2_pred_codebook_bytes() const -> std::span<std::byte const> {
-		return summary_.df2_pred_codebook ? host_slice(*summary_.df2_pred_codebook) : std::span<std::byte const>{};
+		return host_slice(summary_.df2_pred_codebook.value());
 	}
 
 private:
-	BakedBundle(Cards cards, file::Mapping host, model::KvFormat kv_format, BundleSummary summary)
-	    : cards_{std::move(cards)}, host_mapping_{std::move(host)}, kv_format_{kv_format}, summary_{std::move(summary)} {}
+	BakedBundle(Cards cards, file::Mapping host, BundleSummary summary)
+	    : cards_{std::move(cards)}, host_mapping_{std::move(host)}, summary_{std::move(summary)} {}
 
 	[[nodiscard]] auto host_slice(ByteRange range) const -> std::span<std::byte const> {
 		return host_mapping_.bytes().subspan(core::narrow<std::size_t>(range.offset), core::narrow<std::size_t>(range.bytes));
@@ -369,7 +378,6 @@ private:
 
 	std::optional<Cards> cards_;
 	file::Mapping host_mapping_;
-	model::KvFormat kv_format_;
 	BundleSummary summary_;
 };
 

@@ -21,83 +21,26 @@ static_assert(model::gdn_k_heads_per_card == 8 && model::gdn_v_heads_per_card ==
 
 #if defined(__CUDA_ARCH__)
 
-[[nodiscard]] __attribute__((device, always_inline)) inline auto fp16_bits_to_f32(unsigned short bits) -> float {
-	unsigned const sign = (static_cast<unsigned>(bits) & 0x8000U) << 16U, exp = (static_cast<unsigned>(bits) >> 10U) & 0x1fU,
-	               mant = static_cast<unsigned>(bits) & 0x03ffU;
-	if (exp == 0U) { float const mag = static_cast<float>(mant) * 0x1p-24F; return sign != 0U ? -mag : mag; }
-	if (exp == 31U) { return __builtin_bit_cast(float, sign | 0x7f800000U | (mant << 13U)); }
-	return __builtin_bit_cast(float, sign | ((exp + 112U) << 23U) | (mant << 13U));
-}
-
-[[nodiscard]] __attribute__((device, always_inline)) inline auto f32_to_fp16_bits(float val) -> unsigned short {
-	unsigned const bits = __builtin_bit_cast(unsigned, val), sign = (bits >> 16U) & 0x8000U, abs_bits = bits & 0x7fffffffU;
-	if (abs_bits > 0x7f800000U) { return static_cast<unsigned short>(sign | 0x7e00U); }
-	if (abs_bits >= 0x477fe000U) { return static_cast<unsigned short>(sign | 0x7bffU); }
-	if (abs_bits < 0x38800000U) {
-		// Adding 0.5f aligns FP32 ULP to 2^-24 (exact IEEE binary16 subnormal quantum) for ties-to-even rounding.
-		return static_cast<unsigned short>(sign | (__builtin_bit_cast(unsigned, __builtin_bit_cast(float, abs_bits) + 0x1p-1F) - 0x3f000000U));
-	}
-	unsigned const exp = (abs_bits >> 23U) - 112U, mant = abs_bits & 0x007fffffU;
-	return static_cast<unsigned short>(sign | ((exp << 10U) + ((mant + 0x0fffU + ((mant >> 13U) & 1U)) >> 13U)));
-}
-
 enum class StateTransfer : unsigned char { Load = 0, Store = 1 };
 enum class GdnStepMode : unsigned char { StateOnly = 0, StateAndOutput = 1 };
 
 /** Transfers one 128x128 V-head state between `sh.state` and persistent VRAM (`Eviction::First`, zero bank conflicts). */
 template<StateTransfer Dir>
-__attribute__((device, always_inline)) inline void transfer_gdn_state_smem(GdnRecurrentShared& sh, void* gdn_states, unsigned slot,
-                                                                           unsigned gdn_layer, unsigned vh, model::GdnStateFormat fmt,
+__attribute__((device, always_inline)) inline void transfer_gdn_state_smem(GdnRecurrentShared& sh, float* gdn_states, unsigned slot,
+                                                                           unsigned gdn_layer, unsigned vh,
                                                                            unsigned warp, unsigned lane) {
 	auto const once = prims::policy<prims::Eviction::First>();
 	constexpr model::Count elems_per_head = model::gdn_head_dim * model::gdn_head_dim;
 	model::Count const elem_base = ((static_cast<model::Count>(slot) * model::gdn_layers + gdn_layer) * model::gdn_v_heads_per_card + vh) * elems_per_head;
 
-	if (fmt == model::GdnStateFormat::Fp32) {
-		auto* const base = aligned_ptr<prims::Chunk>(gdn_states) + elem_base / 4;
+	auto* const base = aligned_ptr<prims::Chunk>(gdn_states) + elem_base / 4;
 #pragma unroll 4
-		for (unsigned c = 0U; c < 16U; ++c) {
-			unsigned const col_v = warp * 16U + c;
-			prims::Chunk* const g_ptr = base + static_cast<model::Count>(col_v) * (model::gdn_head_dim / 4) + lane;
-			prims::SharedAddress const s_addr = prims::shared_address(&sh.state[col_v][static_cast<model::Count>(lane) * 4U]);
-			if constexpr (Dir == StateTransfer::Load) { prims::store_shared(s_addr, prims::load(g_ptr, once)); }
-			else { prims::store(g_ptr, prims::load_shared(s_addr), once); }
-		}
-	} else {
-		auto* const base = aligned_ptr<prims::Chunk>(gdn_states) + elem_base / 8;
-		unsigned const row_off = lane >> 4U, chunk_col = lane & 15U;
-		model::Count const col_base = static_cast<model::Count>(chunk_col) * 8U;
-#pragma unroll 4
-		for (unsigned c = 0U; c < 16U; c += 2U) {
-			unsigned const col_v = warp * 16U + c + row_off;
-			prims::Chunk* const g_ptr = base + static_cast<model::Count>(col_v) * (model::gdn_head_dim / 8) + chunk_col;
-			prims::SharedAddress const s_lo = prims::shared_address(&sh.state[col_v][col_base]);
-			prims::SharedAddress const s_hi = prims::shared_address(&sh.state[col_v][col_base + 4U]);
-			if constexpr (Dir == StateTransfer::Load) {
-				prims::Chunk const raw = prims::load(g_ptr, once);
-				prims::Chunk lo{}, hi{};
-#pragma unroll
-				for (model::Count w = 0; w < 2; ++w) {
-					lo.word[2 * w] = __builtin_bit_cast(unsigned, fp16_bits_to_f32(static_cast<unsigned short>(raw.word[w] & 0xffffU)));
-					lo.word[2 * w + 1] = __builtin_bit_cast(unsigned, fp16_bits_to_f32(static_cast<unsigned short>(raw.word[w] >> 16U)));
-					hi.word[2 * w] = __builtin_bit_cast(unsigned, fp16_bits_to_f32(static_cast<unsigned short>(raw.word[w + 2] & 0xffffU)));
-					hi.word[2 * w + 1] = __builtin_bit_cast(unsigned, fp16_bits_to_f32(static_cast<unsigned short>(raw.word[w + 2] >> 16U)));
-				}
-				prims::store_shared(s_lo, lo);
-				prims::store_shared(s_hi, hi);
-			} else {
-				prims::Chunk const lo = prims::load_shared(s_lo), hi = prims::load_shared(s_hi);
-				prims::Chunk packed{};
-#pragma unroll
-				for (model::Count w = 0; w < 2; ++w) {
-					packed.word[w] = static_cast<unsigned>(f32_to_fp16_bits(__builtin_bit_cast(float, lo.word[2 * w]))) |
-					                 (static_cast<unsigned>(f32_to_fp16_bits(__builtin_bit_cast(float, lo.word[2 * w + 1]))) << 16U);
-					packed.word[w + 2] = static_cast<unsigned>(f32_to_fp16_bits(__builtin_bit_cast(float, hi.word[2 * w]))) |
-					                     (static_cast<unsigned>(f32_to_fp16_bits(__builtin_bit_cast(float, hi.word[2 * w + 1]))) << 16U);
-				}
-				prims::store(g_ptr, packed, once);
-			}
-		}
+	for (unsigned c = 0U; c < 16U; ++c) {
+		unsigned const col_v = warp * 16U + c;
+		prims::Chunk* const g_ptr = base + static_cast<model::Count>(col_v) * (model::gdn_head_dim / 4) + lane;
+		prims::SharedAddress const s_addr = prims::shared_address(&sh.state[col_v][static_cast<model::Count>(lane) * 4U]);
+		if constexpr (Dir == StateTransfer::Load) { prims::store_shared(s_addr, prims::load(g_ptr, once)); }
+		else { prims::store(g_ptr, prims::load_shared(s_addr), once); }
 	}
 }
 
@@ -248,7 +191,7 @@ __attribute__((device, always_inline)) inline void run_gdn_layer(MegaExec& exec,
 
 		for (unsigned slot = 0U; slot < static_cast<unsigned>(model::slots); ++slot) {
 			if (((params.slot_mask >> slot) & 1U) == 0U) { continue; }
-			transfer_gdn_state_smem<StateTransfer::Load>(sh, params.gdn_states, slot, gdn_layer, vh, params.gdn_state_format, exec.warp, exec.lane);
+			transfer_gdn_state_smem<StateTransfer::Load>(sh, params.gdn_states, slot, gdn_layer, vh, exec.warp, exec.lane);
 
 			for (unsigned row = 0U; row < params.active_rows; ++row) {
 				if (params.row_slots[row] != slot) { continue; }
@@ -310,7 +253,7 @@ __attribute__((device, always_inline)) inline void run_gdn_replay_commit(GdnComm
 		auto const* const replay_ring = ws_ptr<GdnReplayEntry>(params.workspace, mega_workspace.gdn_replay_ring) + static_cast<model::Count>(gdn_layer) * model::max_verify_rows;
 		for (unsigned slot = 0U; slot < static_cast<unsigned>(model::slots); ++slot) {
 			if (((slot_mask >> slot) & 1U) == 0U) { continue; }
-			transfer_gdn_state_smem<StateTransfer::Load>(sh, params.gdn_states, slot, gdn_layer, vh, params.state_format, warp, lane);
+			transfer_gdn_state_smem<StateTransfer::Load>(sh, params.gdn_states, slot, gdn_layer, vh, warp, lane);
 			for (unsigned row = 0U; row < params.accepted_rows; ++row) {
 				if (!row_is_active(params.active_row_mask, row) || params.row_slots[row] != slot) { continue; }
 				GdnReplayEntry const& rec = replay_ring[row];
@@ -325,7 +268,7 @@ __attribute__((device, always_inline)) inline void run_gdn_replay_commit(GdnComm
 				step_gdn_state_smem<GdnStepMode::StateOnly>(sh, rec.decay[vh], rec.beta[vh], warp, lane);
 				prims::NamedBarrier<1, 8>::sync();
 			}
-			transfer_gdn_state_smem<StateTransfer::Store>(sh, params.gdn_states, slot, gdn_layer, vh, params.state_format, warp, lane);
+			transfer_gdn_state_smem<StateTransfer::Store>(sh, params.gdn_states, slot, gdn_layer, vh, warp, lane);
 			prims::NamedBarrier<1, 8>::sync();
 		}
 	}

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //
 // Shared Qwen4 Tensor-Core (`mma.sync.m16n8k16`) GEMM & matvec building blocks:
-// - `matvec_m16_tile<Decoder, KDim>`: M=1 matvec across NVFP4 g16, FP8 128x128 block-scale, INT8 per-channel, and BF16
+// - `matvec_m16_tile<KDim>`: BF16 router and DFlash2 matvec
 // - `bf16_mma_m16_splitk_partial<SplitWarps, KDim>`: 16-row K-split BF16 MMA (GDN `a`/`b` projections)
 // - `PrefillGemmTileCore<Decoder, MTile, NTile, KTile, Stages>`: policy-parameterized warp-specialized `StageRing` +
-//   `cp.async` + `Fp8BlockScaleTracker` + `ldmatrix` + MMA core unifying 128x128 dense and 64x128 grouped MoE GEMMs
+//   `cp.async` + `ldmatrix` + MMA core unifying 128x128 dense and 64x128 grouped MoE GEMMs
 #pragma once
 
 #include "prims/budget.h"
@@ -33,80 +33,33 @@ struct GemmStageStorage<StepScaleLayout::Present, MTile, NTile, KTile, WeightChu
 
 struct ExpertWeightSlice {
 	prims::Chunk const* w;
-	void const* scales;
+	prims::E4m3 const* scales;
 	float scale2;
 };
 
-template<prims::WeightTileDecoder ExpertDecoder, unsigned OutRows, unsigned InCols>
-[[nodiscard]] constexpr auto select_expert_weights(prims::Chunk const* all_w, void const* all_scales, float const* all_scale2,
-                                                   unsigned expert_id) -> ExpertWeightSlice {
-	constexpr Count w_chunks = prims::tile::matrix_chunks<ExpertDecoder>(OutRows, InCols);
-	prims::Chunk const* const w = all_w + static_cast<Count>(expert_id) * w_chunks;
-	if constexpr (prims::HasGroup16StepScale<ExpertDecoder>) {
-		constexpr Count sc_stride = prims::tile::nvfp4_scale_index(static_cast<Count>(OutRows) / 16U, 0U, 0U, InCols);
-		return {.w = w,
-		        .scales = static_cast<prims::E4m3 const*>(all_scales) + static_cast<Count>(expert_id) * sc_stride,
-		        .scale2 = all_scale2 != nullptr ? all_scale2[expert_id] : 1.0F};
-	} else if constexpr (prims::HasBlockScaleEpilogue<ExpertDecoder>) {
-		constexpr Count blk_stride = model::divide_up(OutRows, model::fp8_scale_block) * model::divide_up(InCols, model::fp8_scale_block);
-		return {.w = w, .scales = static_cast<float const*>(all_scales) + static_cast<Count>(expert_id) * blk_stride, .scale2 = 1.0F};
-	} else {
-		return {.w = w, .scales = nullptr, .scale2 = 1.0F};
-	}
+template<unsigned OutRows, unsigned InCols>
+[[nodiscard]] constexpr auto select_expert_weights(prims::Chunk const* all_w, prims::E4m3 const* all_scales,
+                                                   float const* all_scale2, unsigned expert_id) -> ExpertWeightSlice {
+	constexpr Count w_chunks = prims::tile::matrix_chunks<prims::NvFp4Tile>(OutRows, InCols);
+	constexpr Count sc_stride = prims::tile::nvfp4_scale_index(OutRows / 16U, 0U, 0U, InCols);
+	return {.w = all_w + expert_id * w_chunks, .scales = all_scales + expert_id * sc_stride, .scale2 = all_scale2[expert_id]};
 }
 
 #if defined(__CUDA_ARCH__)
 
-/** Compile-time-dispatched `M = 1` Tensor-Core matvec (`16` output rows x `KDim` cols) over any `WeightTileDecoder`. */
-template<prims::WeightTileDecoder Decoder, unsigned KDim>
+template<unsigned KDim>
 [[nodiscard]] __attribute__((device, always_inline)) inline auto
-matvec_m16_tile(prims::Chunk const* w_base, void const* scales_ptr, float scale_2, prims::Bf16 const* x_smem, unsigned rt,
-                unsigned ln) -> prims::Accumulator {
-	static_assert(KDim % 128U == 0U);
-	constexpr unsigned chunks_per_row_tile = static_cast<unsigned>(prims::tile::k_chunks_of<Decoder>(KDim));
+matvec_m16_tile(prims::Chunk const* w_base, prims::Bf16 const* x_smem, unsigned rt, unsigned ln) -> prims::Accumulator {
+	static_assert(KDim % 128U == 0U && prims::Bf16Tile::k_steps_per_chunk == 1);
+	constexpr unsigned chunks_per_row_tile = static_cast<unsigned>(prims::tile::k_chunks_of<prims::Bf16Tile>(KDim));
 	auto const once = prims::policy<prims::Eviction::First>();
-	unsigned const g = ln >> 2U;
 	prims::Accumulator total = {.reg = {0.0F, 0.0F, 0.0F, 0.0F}};
-
-	auto run_chunk = [&] __attribute__((always_inline)) (unsigned c) {
-		typename Decoder::Decoded const dec =
-		    Decoder::decode(prims::load_constant(w_base + prims::tile::chunk_index<Decoder>(rt, c, ln, KDim), once));
-#pragma unroll
-		for (int s = 0; s < Decoder::k_steps_per_chunk; ++s) {
-			unsigned const ct = c * static_cast<unsigned>(Decoder::k_steps_per_chunk) + static_cast<unsigned>(s);
-			prims::AFragment a = dec.step[s];
-			if constexpr (prims::HasGroup16StepScale<Decoder>) {
-				auto const* const g_scales = static_cast<prims::E4m3 const*>(scales_ptr);
-				Count const scale_base = prims::tile::nvfp4_scale_index(rt, ct, 0U, KDim);
-				a = Decoder::apply_step_scale(a, {.row_top = g_scales[scale_base + g], .row_bottom = g_scales[scale_base + g + 8U]});
-			}
-			prims::mma(total, a, prims::load_vec_b_fragment(x_smem, ct * 16U, ln));
-		}
-	};
-
-	if constexpr (prims::HasBlockScaleEpilogue<Decoder>) {
-		auto const* const b_scales = static_cast<float const*>(scales_ptr);
-		unsigned const scale_row = (rt * 16U) / 128U;
-		prims::Fp8BlockScaleTracker tracker{};
-		for (unsigned kb = 0U; kb < KDim / 128U; ++kb) {
-			if (!tracker.begin_block(prims::load_constant_f32(b_scales + prims::tile::fp8_block_scale_index(scale_row, kb, KDim), once),
-			                         [&] __attribute__((always_inline)) (float ratio) { scale_acc(total, ratio); })) {
-#pragma unroll
-				for (unsigned sub = 0U; sub < 4U; ++sub) { run_chunk(kb * 4U + sub); }
-			}
-		}
-		return Decoder::apply_epilogue(total, {.block_scale = tracker.final_scale()});
-	} else {
-		for (unsigned c = 0U; c < chunks_per_row_tile; ++c) { run_chunk(c); }
-		if constexpr (prims::HasTensorScale2Epilogue<Decoder>) { return Decoder::apply_epilogue(total, {.scale_2 = scale_2}); }
-		else if constexpr (prims::HasPerChannelEpilogue<Decoder>) {
-			auto const* const rs = static_cast<float const*>(scales_ptr);
-			Count const row_base = static_cast<Count>(rt) * 16U + g;
-			return Decoder::apply_epilogue(
-			    total, {.row_top = prims::load_constant_f32(rs + row_base, once),
-			            .row_bottom = prims::load_constant_f32(rs + row_base + 8U, once)});
-		} else { return total; }
+	for (unsigned c = 0U; c < chunks_per_row_tile; ++c) {
+		auto const idx = prims::tile::chunk_index<prims::Bf16Tile>(rt, c, ln, KDim);
+		auto const a = prims::Bf16Tile::decode(prims::load_constant(w_base + idx, once)).step[0];
+		prims::mma(total, a, prims::load_vec_b_fragment(x_smem, c * 16U, ln));
 	}
+	return total;
 }
 
 /** Emits column-0 outputs `(row_in_tile, value)` of an `M = 1` `mma.sync.m16n8k16` accumulator on lanes `t == 0`. */
@@ -152,6 +105,7 @@ struct PrefillGemmTileCore {
 	static constexpr int weight_chunks_per_stage = (NTile / 16) * chunks_per_m16_block * 32;
 	static constexpr int act_chunks_per_row = (KTile * 2) / 16, epilogue_stride = NTile + 8;
 	static constexpr bool with_step_scales = prims::HasGroup16StepScale<Decoder>;
+	static_assert(with_step_scales == (MTile == 64) && !prims::HasBlockScaleEpilogue<Decoder>);
 
 	using Producers = prims::Warps<0, producer_warps>;
 	using Consumers = prims::Warps<producer_warps, consumer_warps>;
@@ -224,65 +178,48 @@ struct PrefillGemmTileCore {
 
 	__attribute__((device, always_inline)) static void
 	run_consumer_to_epilogue_smem(SharedLayout& layout, Ring ring, typename Ring::Consumer& cursor, float const* epilogue_scales,
-	                              float tensor_scale2, unsigned n_tile_idx, unsigned k_tiles, unsigned k_blocks_128, unsigned c_rank,
-	                              unsigned lane_id) {
+	                              float tensor_scale2, unsigned n_tile_idx, unsigned k_tiles, unsigned c_rank, unsigned lane_id) {
 		auto const once = prims::policy<prims::Eviction::First>();
 		unsigned const n_warp = c_rank / static_cast<unsigned>(m_warps), m_warp = c_rank % static_cast<unsigned>(m_warps);
 		prims::Accumulator acc[warp_n_blocks][warp_m_blocks];
 #pragma unroll
 		for (int nb = 0; nb < warp_n_blocks; ++nb) { zero_accs(acc[nb]); }
-		prims::Fp8BlockScaleTracker fp8_tracker{};
 
 		for (unsigned kt = 0U; kt < k_tiles; ++kt) {
 			auto rt = ring.acquire_read(prims::move(cursor), prims::block_backoff);
 			StageData const& src = layout.stage[rt.stage()];
 			prims::SharedAddress const w_base = prims::shared_address(src.weights), a_base = prims::shared_address(src.activations);
 
-			bool skip_stage = false;
-			if constexpr (prims::HasBlockScaleEpilogue<Decoder>) {
-				float const s_b = prims::load_constant_f32(epilogue_scales + static_cast<Count>(n_tile_idx) * k_blocks_128 + (kt / 2U), once);
-				skip_stage = (kt % 2U) == 0U ? fp8_tracker.begin_block(s_b, [&] __attribute__((always_inline)) (float ratio) {
+			constexpr int m_warp_rows = MTile / m_warps, pairs = warp_m_blocks / 2;
+			auto load_b_pair = [&] __attribute__((always_inline)) (int k_step, int p) -> prims::Matrices4 {
+				return prims::ldmatrix_b2<ActSwizzle, prims::fragment::Transpose::Plain>(
+				    a_base, static_cast<int>(m_warp) * m_warp_rows + p * 16, k_step * 16, lane_id);
+			};
+			unsigned const m16_0 = n_warp * static_cast<unsigned>(warp_n_blocks), m16_1 = m16_0 + 1U;
 #pragma unroll
-					for (int nb = 0; nb < warp_n_blocks; ++nb) {
+			for (int chunk_idx = 0; chunk_idx < chunks_per_m16_block; ++chunk_idx) {
+				unsigned const w_off0 = (m16_0 * static_cast<unsigned>(chunks_per_m16_block) + static_cast<unsigned>(chunk_idx)) * 32U + lane_id;
+				unsigned const w_off1 = (m16_1 * static_cast<unsigned>(chunks_per_m16_block) + static_cast<unsigned>(chunk_idx)) * 32U + lane_id;
+				typename Decoder::Decoded const dec0 = Decoder::decode(prims::load_shared(w_base.plus(w_off0 * 16U)));
+				typename Decoder::Decoded const dec1 = Decoder::decode(prims::load_shared(w_base.plus(w_off1 * 16U)));
 #pragma unroll
-						for (int mb = 0; mb < warp_m_blocks; ++mb) { scale_acc(acc[nb][mb], ratio); }
+				for (int ss = 0; ss < Decoder::k_steps_per_chunk; ++ss) {
+					int const ks = chunk_idx * Decoder::k_steps_per_chunk + ss;
+					prims::AFragment a0 = dec0.step[ss], a1 = dec1.step[ss];
+					if constexpr (with_step_scales) {
+						unsigned const g = lane_id / 4U;
+						a0 = Decoder::apply_step_scale(a0, {.row_top = src.scales[m16_0][ks][g], .row_bottom = src.scales[m16_0][ks][g + 8U]});
+						a1 = Decoder::apply_step_scale(a1, {.row_top = src.scales[m16_1][ks][g], .row_bottom = src.scales[m16_1][ks][g + 8U]});
 					}
-				})
-				                             : (s_b == 0.0F);
-			}
-
-			if (!skip_stage) {
-				constexpr int m_warp_rows = MTile / m_warps, pairs = warp_m_blocks / 2;
-				auto load_b_pair = [&] __attribute__((always_inline)) (int k_step, int p) -> prims::Matrices4 {
-					return prims::ldmatrix_b2<ActSwizzle, prims::fragment::Transpose::Plain>(
-					    a_base, static_cast<int>(m_warp) * m_warp_rows + p * 16, k_step * 16, lane_id);
-				};
-				unsigned const m16_0 = n_warp * static_cast<unsigned>(warp_n_blocks), m16_1 = m16_0 + 1U;
+					prims::Matrices4 b_cur = load_b_pair(ks, 0);
 #pragma unroll
-				for (int chunk_idx = 0; chunk_idx < chunks_per_m16_block; ++chunk_idx) {
-					unsigned const w_off0 = (m16_0 * static_cast<unsigned>(chunks_per_m16_block) + static_cast<unsigned>(chunk_idx)) * 32U + lane_id;
-					unsigned const w_off1 = (m16_1 * static_cast<unsigned>(chunks_per_m16_block) + static_cast<unsigned>(chunk_idx)) * 32U + lane_id;
-					typename Decoder::Decoded const dec0 = Decoder::decode(prims::load_shared(w_base.plus(w_off0 * 16U)));
-					typename Decoder::Decoded const dec1 = Decoder::decode(prims::load_shared(w_base.plus(w_off1 * 16U)));
-#pragma unroll
-					for (int ss = 0; ss < Decoder::k_steps_per_chunk; ++ss) {
-						int const ks = chunk_idx * Decoder::k_steps_per_chunk + ss;
-						prims::AFragment a0 = dec0.step[ss], a1 = dec1.step[ss];
-						if constexpr (with_step_scales) {
-							unsigned const g = lane_id / 4U;
-							a0 = Decoder::apply_step_scale(a0, {.row_top = src.scales[m16_0][ks][g], .row_bottom = src.scales[m16_0][ks][g + 8U]});
-							a1 = Decoder::apply_step_scale(a1, {.row_top = src.scales[m16_1][ks][g], .row_bottom = src.scales[m16_1][ks][g + 8U]});
-						}
-						prims::Matrices4 b_cur = load_b_pair(ks, 0);
-#pragma unroll
-						for (int p = 0; p < pairs; ++p) {
-							prims::Matrices4 b_nxt{};
-							if constexpr (pairs > 1) { if (p + 1 < pairs) { b_nxt = load_b_pair(ks, p + 1); } }
-							prims::BFragment const b0 = {.reg = {b_cur.reg[0], b_cur.reg[1]}}, b1 = {.reg = {b_cur.reg[2], b_cur.reg[3]}};
-							prims::mma(acc[0][2 * p], a0, b0);     prims::mma(acc[0][2 * p + 1], a0, b1);
-							prims::mma(acc[1][2 * p], a1, b0);     prims::mma(acc[1][2 * p + 1], a1, b1);
-							b_cur = b_nxt;
-						}
+					for (int p = 0; p < pairs; ++p) {
+						prims::Matrices4 b_nxt{};
+						if (p + 1 < pairs) { b_nxt = load_b_pair(ks, p + 1); }
+						prims::BFragment const b0 = {.reg = {b_cur.reg[0], b_cur.reg[1]}}, b1 = {.reg = {b_cur.reg[2], b_cur.reg[3]}};
+						prims::mma(acc[0][2 * p], a0, b0);     prims::mma(acc[0][2 * p + 1], a0, b1);
+						prims::mma(acc[1][2 * p], a1, b0);     prims::mma(acc[1][2 * p + 1], a1, b1);
+						b_cur = b_nxt;
 					}
 				}
 			}
@@ -294,7 +231,6 @@ struct PrefillGemmTileCore {
 		for (int nb = 0; nb < warp_n_blocks; ++nb) {
 			typename Decoder::EpilogueScale ep{};
 			if constexpr (prims::HasTensorScale2Epilogue<Decoder>) { ep = {.scale_2 = tensor_scale2}; }
-			else if constexpr (prims::HasBlockScaleEpilogue<Decoder>) { ep = {.block_scale = fp8_tracker.final_scale()}; }
 			else if constexpr (prims::HasPerChannelEpilogue<Decoder>) {
 				unsigned const n_top = n_base + (n_warp * static_cast<unsigned>(warp_n_blocks) + static_cast<unsigned>(nb)) * 16U + row_g;
 				ep = {.row_top = prims::load_constant_f32(epilogue_scales + n_top, once),

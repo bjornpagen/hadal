@@ -13,7 +13,7 @@ namespace engine::qwen4_prefill {
 
 namespace dp = engine::device::qwen4_prefill;
 
-export using dp::GdnWyParams, dp::GemmOp, dp::HcInjectMode, dp::MoeProjKind, dp::PleStorageFormat, dp::PrefillEmbedParams,
+export using dp::GdnWyParams, dp::GemmOp, dp::HcInjectMode, dp::MoeProjKind, dp::PrefillEmbedParams,
     dp::PrefillGdnAbParams, dp::PrefillHcInjectParams, dp::PrefillHcLaneParams, dp::PrefillHcNormParams, dp::PrefillHcZParams,
     dp::PrefillLmHeadParams, dp::PrefillMoeCombineParams, dp::PrefillMoeGroupedParams, dp::PrefillMoeRouteParams, dp::PrefillParams,
     dp::PrefillPleParams, dp::PrefillSwigluParams, dp::QsaFa2Params, dp::default_max_chunk_tokens, dp::lm_head_top_k,
@@ -32,12 +32,10 @@ template<driver::Symbol Entry, std::uint32_t Blocks, driver::Residency Mode, dri
 using Spec = driver::KernelSpec<&image, Entry, driver::grid_1d(Blocks), Mode, Params>;
 using enum driver::Residency;
 export using PrefillMoeGroupedNvFp4Kernel = Spec<"hadal_prefill_moe_grouped_nvfp4", prefill_grid_blocks, Ordinary, PrefillMoeGroupedParams>;
-export using PrefillMoeGroupedFp8Kernel = Spec<"hadal_prefill_moe_grouped_fp8", prefill_grid_blocks, Ordinary, PrefillMoeGroupedParams>;
 export using PrefillGemmInt8Kernel = Spec<"hadal_prefill_gemm_int8", prefill_grid_blocks, Ordinary, PrefillParams>;
 export using PrefillGemmBf16Kernel = Spec<"hadal_prefill_gemm_bf16", prefill_grid_blocks, Ordinary, PrefillParams>;
 export using PrefillGdnWyKernel = Spec<"hadal_prefill_gdn_wy", prefill_gdn_wy_grid_blocks, Ordinary, GdnWyParams>;
 export using PrefillQsaFa2Bf16KvKernel = Spec<"hadal_prefill_qsa_fa2_bf16kv", prefill_grid_blocks, CoResident, QsaFa2Params>;
-export using PrefillQsaFa2Fp8KvKernel = Spec<"hadal_prefill_qsa_fa2_fp8kv", prefill_grid_blocks, CoResident, QsaFa2Params>;
 export using PrefillEmbedHcInitKernel = Spec<"hadal_prefill_embed_hc_init", prefill_grid_blocks, Ordinary, PrefillEmbedParams>;
 export using PrefillHcPreNormKernel = Spec<"hadal_prefill_hc_pre_norm", prefill_grid_blocks, Ordinary, PrefillHcNormParams>;
 export using PrefillHcZSiluKernel = Spec<"hadal_prefill_hc_z_silu", prefill_grid_blocks, Ordinary, PrefillHcZParams>;
@@ -53,8 +51,8 @@ export using PrefillMoeCombineKernel = Spec<"hadal_prefill_moe_combine", prefill
 export using PrefillLmHeadLastKernel = Spec<"hadal_prefill_lm_head_last", prefill_grid_blocks, CoResident, PrefillLmHeadParams>;
 
 export using PrefillProgram =
-    driver::Program<PrefillMoeGroupedNvFp4Kernel, PrefillMoeGroupedFp8Kernel, PrefillGemmInt8Kernel, PrefillGemmBf16Kernel,
-                    PrefillGdnWyKernel, PrefillQsaFa2Bf16KvKernel, PrefillQsaFa2Fp8KvKernel,
+    driver::Program<PrefillMoeGroupedNvFp4Kernel, PrefillGemmInt8Kernel, PrefillGemmBf16Kernel,
+                    PrefillGdnWyKernel, PrefillQsaFa2Bf16KvKernel,
                     PrefillEmbedHcInitKernel, PrefillHcPreNormKernel, PrefillHcZSiluKernel, PrefillHcAccumLaneKernel,
                     PrefillHcPostInjectKernel, PrefillPleUnpackKernel, PrefillPleGateNormKernel, PrefillPleConvKernel,
                     PrefillGdnAbKernel, PrefillMoeRouteCsrKernel, PrefillSwigluKernel, PrefillMoeCombineKernel,
@@ -66,12 +64,10 @@ export template<driver::Kernel K>
     -> core::Result<void, driver::DeviceError> { return ctx.launch<K>(prog, s, p); }
 
 export inline constexpr auto launch_moe_grouped_nvfp4 = driver::launcher<PrefillMoeGroupedNvFp4Kernel>;
-export inline constexpr auto launch_moe_grouped_fp8 = driver::launcher<PrefillMoeGroupedFp8Kernel>;
 export inline constexpr auto launch_gemm_int8 = driver::launcher<PrefillGemmInt8Kernel>;
 export inline constexpr auto launch_gemm_bf16 = driver::launcher<PrefillGemmBf16Kernel>;
 export inline constexpr auto launch_gdn_wy = driver::launcher<PrefillGdnWyKernel>;
 export inline constexpr auto launch_qsa_fa2_bf16kv = driver::launcher<PrefillQsaFa2Bf16KvKernel>;
-export inline constexpr auto launch_qsa_fa2_fp8kv = driver::launcher<PrefillQsaFa2Fp8KvKernel>;
 export inline constexpr auto launch_embed_hc_init = driver::launcher<PrefillEmbedHcInitKernel>;
 export inline constexpr auto launch_hc_pre_norm = driver::launcher<PrefillHcPreNormKernel>;
 export inline constexpr auto launch_hc_z_silu = driver::launcher<PrefillHcZSiluKernel>;

@@ -183,47 +183,26 @@ __attribute__((device, always_inline)) inline void load_norm_rope_q_to_swiz(QsaF
 	}
 }
 
-template<model::KvFormat KvFmt, class PosFn>
+template<class PosFn>
 __attribute__((device, always_inline)) inline void load_kv_tile_32(QsaFa2Params const& params, uint32_t is_v, KvTileBuf& dst,
                                                                    unsigned long long* mbarrier_or_null,
                                                                    prims::Policy<prims::Eviction::First> once, PosFn&& pos_for_row) {
 	uint32_t const tid = prims::thread_in_block();
 	prims::SharedAddress const dst_addr = prims::shared_address(dst.bytes);
 	auto const* const pool_bytes = static_cast<unsigned char const*>(params.kv_pool);
-	if constexpr (KvFmt == model::KvFormat::Bf16) {
-		constexpr uint32_t cpr = static_cast<uint32_t>((head_dim * 2) / 16);
+	constexpr uint32_t cpr = static_cast<uint32_t>(KvSwizzle::chunks_per_row), threads = static_cast<uint32_t>(qsa_fa2_budget.threads);
+	static_assert(KvSwizzle::chunk_bytes == sizeof(prims::Chunk) && (u_kvt * cpr) % threads == 0);
 #pragma unroll
-		for (uint32_t iter = 0U; iter < 4U; ++iter) {
-			uint32_t const lin = tid + iter * 256U, r = lin / cpr, c = lin % cpr;
-			qwen4::KvAddress const addr = TrunkPool::resolve_address(params.block_tables, params.slot, pos_for_row(r));
-			prims::copy_async<prims::Prefetch::None>(
-			    dst_addr.plus(static_cast<unsigned>(KvSwizzle::offset(static_cast<int>(r), static_cast<int>(c)))),
-			    qwen4::aligned_ptr<prims::Chunk>(pool_bytes + TrunkPool::kv_vec_byte_offset<KvFmt>(addr.phys_block, params.qsa_layer, is_v, addr.in_block)) + c,
-			    once);
-		}
-		if (mbarrier_or_null != nullptr) { mbar(*mbarrier_or_null).arrive_on_copies(); }
-		else { prims::commit_copies(); prims::wait_copies<0>(); }
-	} else {
-		constexpr uint32_t fp8_cpr = u_hd / 16U;
-#pragma unroll
-		for (uint32_t iter = 0U; iter < 2U; ++iter) {
-			uint32_t const lin = tid + iter * 256U, r = lin / fp8_cpr, c_fp8 = lin % fp8_cpr;
-			qwen4::KvAddress const addr = TrunkPool::resolve_address(params.block_tables, params.slot, pos_for_row(r));
-			prims::Chunk const raw = prims::load(
-			    qwen4::aligned_ptr<prims::Chunk>(pool_bytes + TrunkPool::kv_vec_byte_offset<KvFmt>(addr.phys_block, params.qsa_layer, is_v, addr.in_block)) + c_fp8,
-			    once);
-			prims::E4m3DecodedPairs const d0 = prims::decode_e4m3_x4(raw.word[0]);
-			prims::E4m3DecodedPairs const d1 = prims::decode_e4m3_x4(raw.word[1]);
-			prims::E4m3DecodedPairs const d2 = prims::decode_e4m3_x4(raw.word[2]);
-			prims::E4m3DecodedPairs const d3 = prims::decode_e4m3_x4(raw.word[3]);
-			int const c_lo = static_cast<int>(c_fp8 * 2U);
-			prims::store_shared(dst_addr.plus(static_cast<unsigned>(KvSwizzle::offset(static_cast<int>(r), c_lo))),
-			                    {.word = {d0.lo.bits, d0.hi.bits, d1.lo.bits, d1.hi.bits}});
-			prims::store_shared(dst_addr.plus(static_cast<unsigned>(KvSwizzle::offset(static_cast<int>(r), c_lo + 1))),
-			                    {.word = {d2.lo.bits, d2.hi.bits, d3.lo.bits, d3.hi.bits}});
-		}
-		if (mbarrier_or_null != nullptr) { mbar(*mbarrier_or_null).arrive(); }
+	for (uint32_t iter = 0U; iter < (u_kvt * cpr) / threads; ++iter) {
+		uint32_t const lin = tid + iter * threads, r = lin / cpr, c = lin % cpr;
+		qwen4::KvAddress const addr = TrunkPool::resolve_address(params.block_tables, params.slot, pos_for_row(r));
+		prims::copy_async<prims::Prefetch::None>(
+		    dst_addr.plus(static_cast<unsigned>(KvSwizzle::offset(static_cast<int>(r), static_cast<int>(c)))),
+		    qwen4::aligned_ptr<prims::Chunk>(pool_bytes + TrunkPool::kv_vec_byte_offset(addr.phys_block, params.qsa_layer, is_v, addr.in_block)) + c,
+		    once);
 	}
+	if (mbarrier_or_null != nullptr) { mbar(*mbarrier_or_null).arrive_on_copies(); }
+	else { prims::commit_copies(); prims::wait_copies<0>(); }
 }
 
 __attribute__((device, always_inline)) inline void write_compressed_indexer_group(QsaFa2Params const& params, uint32_t grp, uint32_t lane_id) {
@@ -249,7 +228,6 @@ __attribute__((device, always_inline)) inline void write_compressed_indexer_grou
 }
 
 /** Phase 1: Fused paged KV cache writer (direct chunked warp store, zero SMEM bounce), and compressed Indexer K. */
-template<model::KvFormat KvFmt>
 __attribute__((device, always_inline)) inline void run_phase1_kv_idx(QsaFa2Params const& params) {
 	uint32_t const cta = prims::block(), n_ctas = prims::grid_blocks(), warp = prims::warp_in_block(), lane_id = prims::lane(), tid = prims::thread_in_block();
 	auto const once = prims::policy<prims::Eviction::First>();
@@ -265,8 +243,8 @@ __attribute__((device, always_inline)) inline void run_phase1_kv_idx(QsaFa2Param
 			qwen4::unpack_chunk_only(prims::load(qwen4::aligned_ptr<prims::Chunk>(params.v_in + kv_in) + lane_id, once), vv);
 			qwen4::head_rmsnorm_rope_warp<256U, 32U, model::NormScale::OnePlusWeight, qwen4::RopeLayout::ChunkedShuffle>(kv, params.k_norm_weight, pos, lane_id);
 			qwen4::KvAddress const addr = TrunkPool::resolve_address(params.block_tables, params.slot, pos);
-			TrunkPool::store_kv_vector_warp<KvFmt>(params.kv_pool, addr.phys_block, params.qsa_layer, 0U, addr.in_block, kv, lane_id);
-			TrunkPool::store_kv_vector_warp<KvFmt>(params.kv_pool, addr.phys_block, params.qsa_layer, 1U, addr.in_block, vv, lane_id);
+			TrunkPool::store_kv_vector_warp(params.kv_pool, addr.phys_block, params.qsa_layer, 0U, addr.in_block, kv, lane_id);
+			TrunkPool::store_kv_vector_warp(params.kv_pool, addr.phys_block, params.qsa_layer, 1U, addr.in_block, vv, lane_id);
 		}
 	}
 
@@ -296,7 +274,6 @@ __attribute__((device, always_inline)) inline void run_phase1_kv_idx(QsaFa2Param
 }
 
 /** Phase 2 (Dense path, `kv_len <= 2048`): 64-row FlashAttention-2 with `mma.sync.m16n8k16`, SFU `ex2_approx`. */
-template<model::KvFormat KvFmt>
 __attribute__((device, always_inline)) inline void run_dense_fa2(QsaFa2Params const& params, QsaFa2Shared& smem) {
 	uint32_t const cta = prims::block(), n_ctas = prims::grid_blocks(), warp = prims::warp_in_block(), lane_id = prims::lane();
 	uint32_t const q_grp = warp / 2U, d_half = warp % 2U, lane_g = lane_id / 4U, lane_t = lane_id % 4U;
@@ -332,7 +309,7 @@ __attribute__((device, always_inline)) inline void run_dense_fa2(QsaFa2Params co
 		prims::SharedAddress const q_addr = prims::shared_address(smem.dense.q_tile.bytes), v_addr = prims::shared_address(smem.dense.v_tile.bytes);
 		int const d_warp_base = static_cast<int>(d_half) * 128, q_row_base = static_cast<int>(q_grp) * 16;
 		auto issue_dense_kv = [&] __attribute__((always_inline)) (uint32_t is_v, KvTileBuf& dst, unsigned long long& bar, uint32_t kv_start) {
-			load_kv_tile_32<KvFmt>(params, is_v, dst, &bar, once, [&] __attribute__((always_inline)) (uint32_t r) -> uint32_t {
+			load_kv_tile_32(params, is_v, dst, &bar, once, [&] __attribute__((always_inline)) (uint32_t r) -> uint32_t {
 				return (kv_start + r) < params.kv_len ? (kv_start + r) : (params.kv_len - 1U);
 			});
 		};
@@ -417,7 +394,6 @@ __attribute__((device, always_inline)) inline void run_dense_fa2(QsaFa2Params co
 }
 
 /** Phase 2 (Sparse path, `kv_len > 2048`): per-row top-512 radix selection + GQA-8 Tensor-Core attention. */
-template<model::KvFormat KvFmt>
 __attribute__((device, always_inline)) inline void run_sparse_fa2(QsaFa2Params const& params, QsaFa2Shared& smem) {
 	uint32_t const cta = prims::block(), n_ctas = prims::grid_blocks(), tid = prims::thread_in_block(), warp = prims::warp_in_block(),
 	               lane_id = prims::lane(), lane_g = lane_id / 4U, lane_t = lane_id % 4U;
@@ -471,7 +447,7 @@ __attribute__((device, always_inline)) inline void run_sparse_fa2(QsaFa2Params c
 				return si < blk_tokens ? (smem.sparse.selected_blocks[si >> 2U] * 4U + (si & 3U))
 				                       : (si < total_sel ? (tail_start + (si - blk_tokens)) : tail_start);
 			};
-			load_kv_tile_32<KvFmt>(params, 0U, smem.sparse.k_tile, nullptr, once, sparse_pos);
+			load_kv_tile_32(params, 0U, smem.sparse.k_tile, nullptr, once, sparse_pos);
 			all_sync.sync();
 
 			prims::Accumulator s_part[4];
@@ -495,7 +471,7 @@ __attribute__((device, always_inline)) inline void run_sparse_fa2(QsaFa2Params c
 			smem.sparse.p_row[warp][lane_id] = prims::round_to_bf16(p_val);
 			smem.sparse.p_row[warp + 8U][lane_id] = {.bits = 0U};
 			if (lane_id == 0U) { smem.sparse.row_m[warp] = m_new; smem.sparse.row_l[warp] = smem.sparse.row_l[warp] * rescale + tile_sum; smem.sparse.row_rescale[warp] = rescale; }
-			load_kv_tile_32<KvFmt>(params, 1U, smem.sparse.attn.v_tile, nullptr, once, sparse_pos);
+			load_kv_tile_32(params, 1U, smem.sparse.attn.v_tile, nullptr, once, sparse_pos);
 			all_sync.sync();
 
 			float const hr = smem.sparse.row_rescale[lane_g];
@@ -518,17 +494,16 @@ inline constexpr prims::Budget qsa_fa2_budget = qsa_detail::qsa_fa2_budget;
 
 #if defined(__CUDA_ARCH__)
 
-template<model::KvFormat KvFmt>
 __attribute__((device, always_inline)) inline void run_qsa_fa2_prefill(QsaFa2Params const& params) {
 	if (params.chunk_tokens == 0U || params.kv_len == 0U) {
 		return;
 	}
 	auto& smem = prims::shared_layout<qsa_fa2_budget, qsa_detail::QsaFa2Shared>();
-	qsa_detail::run_phase1_kv_idx<KvFmt>(params);
+	qsa_detail::run_phase1_kv_idx(params);
 	if (params.kv_len <= static_cast<uint32_t>(model::idx_budget_tokens)) {
-		qsa_detail::run_dense_fa2<KvFmt>(params, smem);
+		qsa_detail::run_dense_fa2(params, smem);
 	} else {
-		qsa_detail::run_sparse_fa2<KvFmt>(params, smem);
+		qsa_detail::run_sparse_fa2(params, smem);
 	}
 }
 

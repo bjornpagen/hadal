@@ -1,7 +1,4 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//
-// The 82-CTA persistent dual-GPU megakernel for Qwen4-35B-A3B on 2x RTX 3090 (sm_86, NVLink4, PTX 9.3):
-// Tier A NVFP4/W4A16 & Tier B FP8 E4M3 routed experts x {INT8, BF16} dense x {BF16, 5-op E4M3 FP8} KV + `ReplaySSM` commit.
 #include "qwen4_mega/gdn.h"
 #include "qwen4_mega/hc.h"
 #include "qwen4_mega/layout.h"
@@ -25,7 +22,6 @@ __attribute__((device, always_inline)) void load_embeddings_to_hc(mega::MegaExec
 	exec.sync_grid(params.workspace);
 }
 
-template<prims::WeightTileDecoder ExpertDecoder, prims::WeightTileDecoder DenseDecoder, model::KvFormat KvFmt>
 __attribute__((device, always_inline)) void run_mega_step(mega::MegaParams const& params) {
 	mega::MegaShared& smem = prims::shared_layout<mega::mega_budget, mega::MegaShared>();
 	unsigned const tid = prims::thread_in_block();
@@ -42,36 +38,36 @@ __attribute__((device, always_inline)) void run_mega_step(mega::MegaParams const
 	auto* const sub_in = mega::ws_ptr<prims::Bf16>(params.workspace, mega::mega_workspace.hc_sub_in);
 
 	load_embeddings_to_hc(exec, params);
-	mega::hc::pre_mix<DenseDecoder, mega::DFlash2Tap::None>(exec, params.workspace, params.weights->attn_hc[0], params.active_rows, -1);
+	mega::hc::pre_mix<prims::Int8PerChanTile, mega::DFlash2Tap::None>(exec, params.workspace, params.weights->attn_hc[0], params.active_rows, -1);
 
 	for (unsigned layer = 0U; layer < static_cast<unsigned>(model::layers); ++layer) {
 		if (layer == static_cast<unsigned>(model::ple_layer_idx)) {
 			mega::ple::run_ple_engram(exec, params);
-			mega::hc::pre_mix<DenseDecoder, mega::DFlash2Tap::None>(exec, params.workspace, params.weights->attn_hc[layer], params.active_rows, -1);
+			mega::hc::pre_mix<prims::Int8PerChanTile, mega::DFlash2Tap::None>(exec, params.workspace, params.weights->attn_hc[layer], params.active_rows, -1);
 		}
 		if (model::is_qsa_layer(static_cast<int>(layer))) {
-			mega::qsa::run_qsa_layer<DenseDecoder, KvFmt>(exec, params, mega::qsa_layer_index(layer));
+			mega::qsa::run_qsa_layer<prims::Int8PerChanTile>(exec, params, mega::qsa_layer_index(layer));
 		} else {
-			mega::gdn::run_gdn_layer<DenseDecoder>(exec, params, mega::gdn_layer_index(layer));
+			mega::gdn::run_gdn_layer<prims::Int8PerChanTile>(exec, params, mega::gdn_layer_index(layer));
 		}
-		mega::hc::fused_inject_and_pre_mix<DenseDecoder, mega::DFlash2Tap::None, mega::HcInjectMode::Enabled, mega::Sublayer::Attention>(
+		mega::hc::fused_inject_and_pre_mix<prims::Int8PerChanTile, mega::DFlash2Tap::None, mega::HcInjectMode::Enabled, mega::Sublayer::Attention>(
 		    exec, params.workspace, params.weights->moe_hc[layer], params.active_rows, -1, sub_in);
 
-		mega::moe::run_moe_layer<ExpertDecoder, DenseDecoder>(exec, params, layer);
+		mega::moe::run_moe_layer<prims::Int8PerChanTile>(exec, params, layer);
 
 		if (layer == 0U) {
 			mega::hc::post_inject_ple(exec, params);
 		} else if (layer + 1U < static_cast<unsigned>(model::layers)) {
 			int const next_tap = mega::df2_tap_slot(layer + 1U);
 			if (next_tap >= 0) {
-				mega::hc::fused_inject_and_pre_mix<DenseDecoder, mega::DFlash2Tap::Capture, mega::HcInjectMode::Enabled, mega::Sublayer::Moe>(
+				mega::hc::fused_inject_and_pre_mix<prims::Int8PerChanTile, mega::DFlash2Tap::Capture, mega::HcInjectMode::Enabled, mega::Sublayer::Moe>(
 				    exec, params.workspace, params.weights->attn_hc[layer + 1U], params.active_rows, next_tap, sub_in);
 			} else {
-				mega::hc::fused_inject_and_pre_mix<DenseDecoder, mega::DFlash2Tap::None, mega::HcInjectMode::Enabled, mega::Sublayer::Moe>(
+				mega::hc::fused_inject_and_pre_mix<prims::Int8PerChanTile, mega::DFlash2Tap::None, mega::HcInjectMode::Enabled, mega::Sublayer::Moe>(
 				    exec, params.workspace, params.weights->attn_hc[layer + 1U], params.active_rows, -1, sub_in);
 			}
 		} else {
-			mega::hc::fused_inject_and_final_mix<DenseDecoder, mega::Sublayer::Moe>(exec, params.workspace, params.weights->final_hc, params.active_rows);
+			mega::hc::fused_inject_and_final_mix<prims::Int8PerChanTile, mega::Sublayer::Moe>(exec, params.workspace, params.weights->final_hc, params.active_rows);
 		}
 	}
 
@@ -88,31 +84,10 @@ __attribute__((device, always_inline)) void run_mega_step(mega::MegaParams const
 extern "C" {
 
 __attribute__((device, used)) constexpr prims::Budget engine_budget_hadal_mega_step_tier_a_bf16kv = mega::mega_budget;
-__attribute__((device, used)) constexpr prims::Budget engine_budget_hadal_mega_step_tier_b_bf16kv = mega::mega_budget;
-__attribute__((device, used)) constexpr prims::Budget engine_budget_hadal_mega_step_tier_b_fp8kv = mega::mega_budget;
-__attribute__((device, used)) constexpr prims::Budget engine_budget_hadal_mega_step_tier_a_bf16dense_bf16kv = mega::mega_budget;
-__attribute__((device, used)) constexpr prims::Budget engine_budget_hadal_mega_step_tier_b_bf16dense_bf16kv = mega::mega_budget;
-__attribute__((device, used)) constexpr prims::Budget engine_budget_hadal_mega_step_tier_b_bf16dense_fp8kv = mega::mega_budget;
 __attribute__((device, used)) constexpr prims::Budget engine_budget_hadal_gdn_replay_commit = mega::gdn_commit_budget;
 
 __attribute__((global, launch_bounds(mega::mega_budget.threads, mega::mega_budget.blocks_per_sm))) void
-hadal_mega_step_tier_a_bf16kv(mega::MegaParams p) { run_mega_step<prims::NvFp4Tile, prims::Int8PerChanTile, model::KvFormat::Bf16>(p); }
-
-__attribute__((global, launch_bounds(mega::mega_budget.threads, mega::mega_budget.blocks_per_sm))) void
-hadal_mega_step_tier_b_bf16kv(mega::MegaParams p) { run_mega_step<prims::Fp8E4m3Tile, prims::Int8PerChanTile, model::KvFormat::Bf16>(p); }
-
-__attribute__((global, launch_bounds(mega::mega_budget.threads, mega::mega_budget.blocks_per_sm))) void
-hadal_mega_step_tier_b_fp8kv(mega::MegaParams p) { run_mega_step<prims::Fp8E4m3Tile, prims::Int8PerChanTile, model::KvFormat::Fp8E4m3>(p); }
-
-__attribute__((global, launch_bounds(mega::mega_budget.threads, mega::mega_budget.blocks_per_sm))) void
-hadal_mega_step_tier_a_bf16dense_bf16kv(mega::MegaParams p) { run_mega_step<prims::NvFp4Tile, prims::Bf16Tile, model::KvFormat::Bf16>(p); }
-
-__attribute__((global, launch_bounds(mega::mega_budget.threads, mega::mega_budget.blocks_per_sm))) void
-hadal_mega_step_tier_b_bf16dense_bf16kv(mega::MegaParams p) { run_mega_step<prims::Fp8E4m3Tile, prims::Bf16Tile, model::KvFormat::Bf16>(p); }
-
-__attribute__((global, launch_bounds(mega::mega_budget.threads, mega::mega_budget.blocks_per_sm))) void
-hadal_mega_step_tier_b_bf16dense_fp8kv(mega::MegaParams p) { run_mega_step<prims::Fp8E4m3Tile, prims::Bf16Tile, model::KvFormat::Fp8E4m3>(p); }
-
+hadal_mega_step_tier_a_bf16kv(mega::MegaParams p) { run_mega_step(p); }
 __attribute__((global, launch_bounds(mega::gdn_commit_budget.threads, mega::gdn_commit_budget.blocks_per_sm))) void
 hadal_gdn_replay_commit(mega::GdnCommitParams p) { mega::gdn::run_gdn_replay_commit(p); }
 

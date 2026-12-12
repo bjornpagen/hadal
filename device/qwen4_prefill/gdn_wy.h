@@ -464,9 +464,12 @@ __attribute__((device, always_inline)) inline void run_gdn_wy_prefill(GdnWyParam
 		sync_vhead(vh_local);
 
 #pragma unroll
-		for (int vb = 0; vb < 2; ++vb) {
+		for (auto& row : s_state) {
 #pragma unroll
-			for (int kb = 0; kb < 16; ++kb) { qwen4::scale_acc(s_state[vb][kb], decay_end); }
+			for (auto& acc : row) {
+#pragma unroll
+				for (float& value : acc.reg) { value *= decay_end; }
+			}
 		}
 #pragma unroll
 		for (int j_step = 0; j_step < 2; ++j_step) {

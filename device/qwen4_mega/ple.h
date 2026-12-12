@@ -31,7 +31,7 @@ __attribute__((device, always_inline)) inline void run_ple_engram(MegaExec& exec
 
 	if (unsigned const row = exec.cta; row < params.active_rows) {
 		qwen4::ple_unpack_row(params.ple_staging_host, staging_bf16 + static_cast<model::Count>(row) * model::hidden, row,
-		                      params.ple_format, params.ple_weight_scale, exec.tid);
+		                      params.ple_weight_scale, exec.tid);
 	}
 	exec.sync_grid(params.workspace);
 

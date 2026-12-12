@@ -37,7 +37,6 @@ namespace sampling = engine::device::sampling;
 using qwen4::HcInjectMode;
 using qwen4::LmHeadException;
 using qwen4::LmHeadRowMeta;
-using qwen4::PleStorageFormat;
 using qwen4::row_is_active;
 #if defined(__CUDA_ARCH__)
 using qwen4::aligned_ptr;
@@ -198,9 +197,9 @@ struct QsaLayerWeights {
 };
 struct MoeLayerWeights {
 	prims::Chunk const* router_weight;
-	prims::Chunk const* expert_gate_w; void const* expert_gate_scales; float const* expert_gate_scale2;
-	prims::Chunk const* expert_up_w;   void const* expert_up_scales;   float const* expert_up_scale2;
-	prims::Chunk const* expert_down_w; void const* expert_down_scales; float const* expert_down_scale2;
+	prims::Chunk const* expert_gate_w; prims::E4m3 const* expert_gate_scales; float const* expert_gate_scale2;
+	prims::Chunk const* expert_up_w;   prims::E4m3 const* expert_up_scales;   float const* expert_up_scale2;
+	prims::Chunk const* expert_down_w; prims::E4m3 const* expert_down_scales; float const* expert_down_scale2;
 	prims::Chunk const* shared_gate_w; float const* shared_gate_scales;
 	prims::Chunk const* shared_up_w;   float const* shared_up_scales;
 	prims::Chunk const* shared_down_w; float const* shared_down_scales;
@@ -288,8 +287,8 @@ struct MegaParams {
 	MegaWeights const* weights;
 	unsigned char *workspace, *peer_workspace;
 	prims::Bf16 const* embed_tokens;
-	void const* ple_staging_host;
-	void* gdn_states;
+	prims::E4m3 const* ple_staging_host;
+	float* gdn_states;
 	prims::Bf16 *gdn_conv_states, *ple_conv_states;
 	void* kv_pool;
 	prims::Bf16 *idx_k_pool, *idx_k_tail;
@@ -303,18 +302,15 @@ struct MegaParams {
 	sampling::Settled* settled_out;
 	sampling::Candidate* top64_out;
 	model::Card card;
-	PleStorageFormat ple_format;
-	model::GdnStateFormat gdn_state_format;
 };
 
 struct GdnCommitParams {
 	unsigned char const* workspace;
-	void* gdn_states;
+	float* gdn_states;
 	prims::Bf16 *gdn_conv_states, *ple_conv_states, *idx_k_tail;
 	unsigned const *row_slots, *row_positions;
 	unsigned long long active_row_mask;
 	unsigned accepted_rows;
-	model::GdnStateFormat state_format;
 };
 
 static_assert(__is_trivially_copyable(MegaParams) && __is_standard_layout(MegaParams) && sizeof(MegaParams) <= 512 &&
@@ -465,6 +461,7 @@ mega_tile_gemm_step(MegaExec& exec,
 	constexpr unsigned k_chunk_stride = static_cast<unsigned>(Decoder::tile_k_per_chunk), act_chunks_per_row = k_chunk_stride / 8U,
 	                   k_iters = InCols / k_chunk_stride;
 	constexpr bool with_step_scales = prims::HasGroup16StepScale<Decoder>;
+	static_assert(!prims::HasBlockScaleEpilogue<Decoder>);
 	static_assert(ActSwizzle::rows == MaxSubTiles * mma_tile_n && act_chunks_per_row <= static_cast<unsigned>(ActSwizzle::chunks_per_row));
 
 	auto const [once, reused] = qwen4::policies();
@@ -501,50 +498,29 @@ mega_tile_gemm_step(MegaExec& exec,
 	} else {
 		unsigned const cw = ConsumerRole::rank(exec.warp), g = exec.lane / 4U, out_row_base = rtile * 64U;
 		prims::Accumulator acc0 = {.reg = {0.0F, 0.0F, 0.0F, 0.0F}}, acc1 = {.reg = {0.0F, 0.0F, 0.0F, 0.0F}};
-		prims::Fp8BlockScaleTracker fp8_tracker{};
 
 		for (unsigned k_iter = 0U; k_iter < k_iters; ++k_iter) {
 			auto rt = ring.acquire_read(prims::move(exec.cons_cursor), prims::block_backoff);
 			auto const& stage = sh.stages[rt.stage()];
-			bool skip_k = false;
-			if constexpr (prims::HasBlockScaleEpilogue<Decoder>) {
-				constexpr unsigned iters_per_128 = static_cast<unsigned>(model::fp8_scale_block) / k_chunk_stride;
-				constexpr model::Count s_cols = model::divide_up(InCols, model::fp8_scale_block);
-				float const s_b = prims::load_constant_f32(
-				    static_cast<float const*>(scales) +
-				        static_cast<model::Count>(out_row_base / static_cast<unsigned>(model::fp8_scale_block)) * s_cols +
-				        (k_iter / iters_per_128),
-				    once);
-				skip_k = (k_iter % iters_per_128) == 0U
-				             ? fp8_tracker.begin_block(s_b, [&] __attribute__((always_inline)) (float ratio) {
-					               qwen4::scale_acc(acc0, ratio);
-					               if constexpr (MaxSubTiles == 2U) {
-						               if (nt_active == 2U) { qwen4::scale_acc(acc1, ratio); }
-					               }
-				               })
-				             : (s_b == 0.0F);
-			}
-			if (!skip_k) {
-				typename Decoder::Decoded const decoded = Decoder::decode(prims::load_shared(prims::shared_address(stage.weights + cw * 32U + exec.lane)));
-				prims::SharedAddress const act_addr = prims::shared_address(stage.act_tile);
+			typename Decoder::Decoded const decoded = Decoder::decode(prims::load_shared(prims::shared_address(stage.weights + cw * 32U + exec.lane)));
+			prims::SharedAddress const act_addr = prims::shared_address(stage.act_tile);
 #pragma unroll
-				for (int step = 0; step < Decoder::k_steps_per_chunk; ++step) {
-					typename Decoder::StepScale step_scale{};
-					if constexpr (with_step_scales) {
-						step_scale = {.row_top = stage.scales[cw][step][g], .row_bottom = stage.scales[cw][step][g + 8U]};
-					}
-					prims::AFragment const a_frag = Decoder::apply_step_scale(decoded.step[step], step_scale);
-					// A final single subtile has no producer writes to the second eight rows.
-					if constexpr (MaxSubTiles == 2U) {
-						if (nt_active == 2U) {
-							auto const m = prims::ldmatrix_b2<ActSwizzle, prims::fragment::Transpose::Plain>(act_addr, 0, step * 16, exec.lane);
-							prims::mma(acc0, a_frag, {.reg = {m.reg[0], m.reg[1]}});
-							prims::mma(acc1, a_frag, {.reg = {m.reg[2], m.reg[3]}});
-							continue;
-						}
-					}
-					prims::mma(acc0, a_frag, prims::ldmatrix_b1<ActSwizzle, prims::fragment::Transpose::Plain>(act_addr, 0, step * 16, exec.lane));
+			for (int step = 0; step < Decoder::k_steps_per_chunk; ++step) {
+				typename Decoder::StepScale step_scale{};
+				if constexpr (with_step_scales) {
+					step_scale = {.row_top = stage.scales[cw][step][g], .row_bottom = stage.scales[cw][step][g + 8U]};
 				}
+				prims::AFragment const a_frag = Decoder::apply_step_scale(decoded.step[step], step_scale);
+				// A final single subtile has no producer writes to the second eight rows.
+				if constexpr (MaxSubTiles == 2U) {
+					if (nt_active == 2U) {
+						auto const m = prims::ldmatrix_b2<ActSwizzle, prims::fragment::Transpose::Plain>(act_addr, 0, step * 16, exec.lane);
+						prims::mma(acc0, a_frag, {.reg = {m.reg[0], m.reg[1]}});
+						prims::mma(acc1, a_frag, {.reg = {m.reg[2], m.reg[3]}});
+						continue;
+					}
+				}
+				prims::mma(acc0, a_frag, prims::ldmatrix_b1<ActSwizzle, prims::fragment::Transpose::Plain>(act_addr, 0, step * 16, exec.lane));
 			}
 			exec.cons_cursor = ring.release_drained_warp(prims::move(rt), exec.lane);
 		}
@@ -553,12 +529,10 @@ mega_tile_gemm_step(MegaExec& exec,
 		if constexpr (prims::HasPerChannelEpilogue<Decoder>) {
 			auto const* const sc = static_cast<float const*>(scales);
 			unsigned const row_top = out_row_base + cw * 16U + g;
-			ep = {.row_top = sc != nullptr ? prims::load_constant_f32(sc + row_top, once) : 1.0F,
-			      .row_bottom = sc != nullptr ? prims::load_constant_f32(sc + row_top + 8U, once) : 1.0F};
+			ep = {.row_top = prims::load_constant_f32(sc + row_top, once),
+			      .row_bottom = prims::load_constant_f32(sc + row_top + 8U, once)};
 		} else if constexpr (prims::HasTensorScale2Epilogue<Decoder>) {
 			ep = {.scale_2 = scale2};
-		} else if constexpr (prims::HasBlockScaleEpilogue<Decoder>) {
-			ep = {.block_scale = fp8_tracker.final_scale()};
 		}
 		acc0 = Decoder::apply_epilogue(acc0, ep);
 		if constexpr (MaxSubTiles == 2U) {

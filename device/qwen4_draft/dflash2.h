@@ -378,7 +378,7 @@ __attribute__((device, always_inline)) inline void hadal_dflash2_inject_taps_imp
 				for (unsigned pass = 0U; pass < 2U; ++pass) {
 					unsigned const rt = warp * 2U + pass;
 					qwen4::emit_m16_vec(
-					    qwen4::matvec_m16_tile<prims::Bf16Tile, static_cast<unsigned>(model::hidden)>(wm, nullptr, 1.0F, smem.tap_smem, rt, ln), ln,
+					    qwen4::matvec_m16_tile<static_cast<unsigned>(model::hidden)>(wm, smem.tap_smem, rt, ln), ln,
 					    [&] __attribute__((always_inline)) (unsigned r, float v) { smem.acc_merge[rt * 16U + r] = v; });
 				}
 				prims::sync_block();

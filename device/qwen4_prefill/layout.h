@@ -43,7 +43,6 @@ enum class GemmOp : uint8_t {
 enum class MoeProjKind : uint8_t { Gate, Up, Down };
 enum class HcInjectMode : uint8_t { ComputeInject, SkipInject };
 
-using PleStorageFormat = engine::device::qwen4::PleStorageFormat;
 using PrefillLmHeadRowMeta = engine::device::qwen4::LmHeadRowMeta;
 using PrefillLmHeadException = engine::device::qwen4::LmHeadException;
 
@@ -96,7 +95,7 @@ struct PrefillMoeGroupedParams {
 	uint8_t reserved[3];
 	uint32_t const *csr_offsets, *csr_tile_prefix, *csr_rows;
 	prims::Chunk const* all_experts_w;
-	void const* all_experts_scales;
+	prims::E4m3 const* all_experts_scales;
 	float const* all_experts_scale2;
 	prims::Bf16 const* activations;
 	prims::Bf16* output;
@@ -165,9 +164,7 @@ struct PrefillHcInjectParams {
 struct PrefillPleParams {
 	uint32_t chunk_tokens, slot;
 	float ple_weight_scale;
-	PleStorageFormat ple_format;
-	uint8_t reserved[3];
-	void const* ple_staging_host;
+	prims::E4m3 const* ple_staging_host;
 	prims::Bf16 *ple_staging_bf16, *ple_k_and_conv_in;
 	prims::Bf16 const* ple_v;
 	float* ple_sig_g;

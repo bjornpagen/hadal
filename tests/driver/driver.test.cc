@@ -393,27 +393,18 @@ auto qwen4_all_kernels_load_and_launch(t::Context& ctx) -> void {
 			return;
 		}
 
-		// Exercise all 7 mega kernels (both `launch_*` callables and generic `launch<Spec>` / `driver::launch<Spec>`).
 		auto mega_params = mega::MegaParams{};
 		mega_params.active_rows = 4;
 		auto gdn_commit = mega::GdnCommitParams{};
 		gdn_commit.accepted_rows = 3;
 		ctx.expect(mega::launch_mega_step_tier_a_bf16kv(*ctx0, *mega_prog, *stream, mega_params).has_value(), "mega tier a bf16kv");
-		ctx.expect(mega::launch_mega_step_tier_b_bf16kv(*ctx0, *mega_prog, *stream, mega_params).has_value(), "mega tier b bf16kv");
-		ctx.expect(mega::launch_mega_step_tier_b_fp8kv(*ctx0, *mega_prog, *stream, mega_params).has_value(), "mega tier b fp8kv");
-		ctx.expect(mega::launch_mega_step_tier_a_bf16dense_bf16kv(*ctx0, *mega_prog, *stream, mega_params).has_value(), "mega tier a bf16d");
-		ctx.expect(mega::launch<mega::MegaStepTierBBf16DenseBf16KvKernel>(*ctx0, *mega_prog, *stream, mega_params).has_value(), "mega generic launch");
-		ctx.expect(driver::launch<mega::MegaStepTierBBf16DenseFp8KvKernel>(*ctx0, *mega_prog, *stream, mega_params).has_value(), "driver::launch");
 		ctx.expect(mega::launch_gdn_replay_commit(*ctx0, *mega_prog, *stream, gdn_commit).has_value(), "gdn replay commit");
 
-		// Exercise all 21 prefill kernels.
 		ctx.expect(prefill::launch_moe_grouped_nvfp4(*ctx0, *pref_prog, *stream, prefill::PrefillMoeGroupedParams{}).has_value(), "prefill 1");
-		ctx.expect(prefill::launch_moe_grouped_fp8(*ctx0, *pref_prog, *stream, prefill::PrefillMoeGroupedParams{}).has_value(), "prefill 2");
 		ctx.expect(prefill::launch_gemm_int8(*ctx0, *pref_prog, *stream, prefill::PrefillParams{}).has_value(), "prefill 3");
 		ctx.expect(prefill::launch_gemm_bf16(*ctx0, *pref_prog, *stream, prefill::PrefillParams{}).has_value(), "prefill 4");
 		ctx.expect(prefill::launch_gdn_wy(*ctx0, *pref_prog, *stream, prefill::GdnWyParams{}).has_value(), "prefill 5");
 		ctx.expect(prefill::launch_qsa_fa2_bf16kv(*ctx0, *pref_prog, *stream, prefill::QsaFa2Params{}).has_value(), "prefill 6");
-		ctx.expect(prefill::launch_qsa_fa2_fp8kv(*ctx0, *pref_prog, *stream, prefill::QsaFa2Params{}).has_value(), "prefill 7");
 		ctx.expect(prefill::launch_embed_hc_init(*ctx0, *pref_prog, *stream, prefill::PrefillEmbedParams{}).has_value(), "prefill 9");
 		ctx.expect(prefill::launch_hc_pre_norm(*ctx0, *pref_prog, *stream, prefill::PrefillHcNormParams{}).has_value(), "prefill 10");
 		ctx.expect(prefill::launch_hc_z_silu(*ctx0, *pref_prog, *stream, prefill::PrefillHcZParams{}).has_value(), "prefill 11");
@@ -428,7 +419,6 @@ auto qwen4_all_kernels_load_and_launch(t::Context& ctx) -> void {
 		ctx.expect(prefill::launch_moe_combine(*ctx0, *pref_prog, *stream, prefill::PrefillMoeCombineParams{}).has_value(), "prefill 20");
 		ctx.expect(prefill::launch_lm_head_last(*ctx0, *pref_prog, *stream, prefill::PrefillLmHeadParams{}).has_value(), "prefill 21");
 
-		// Exercise all 8 draft kernels.
 		ctx.expect(draft::launch_dflash2_inject(*ctx0, *draft_prog, *stream, draft::Dflash2InjectParams{}).has_value(), "draft 1");
 		ctx.expect(draft::launch_dflash2_draft(*ctx0, *draft_prog, *stream, draft::Dflash2DraftParams{}).has_value(), "draft 2");
 
@@ -442,14 +432,14 @@ auto qwen4_all_kernels_load_and_launch(t::Context& ctx) -> void {
 			ctx.expect_eq(launches[0].parameters.size(), sizeof(mega::MegaParams));
 			auto const expected_mega_bytes = std::bit_cast<std::array<std::byte, sizeof(mega::MegaParams)>>(mega_params);
 			ctx.expect(std::ranges::equal(launches[0].parameters, expected_mega_bytes), "mega param bytes forwarded intact");
-			ctx.expect_eq(launches[6].entry, "hadal_gdn_replay_commit");
-			ctx.expect_eq(launches[6].residency, driver::Residency::Ordinary);
-			ctx.expect_eq(launches[11].entry, "hadal_prefill_gdn_wy");
-			ctx.expect_eq(launches[11].grid.x, prefill::prefill_gdn_wy_grid_blocks);
-			ctx.expect_eq(launches[23].entry, "hadal_prefill_moe_route_csr");
-			ctx.expect_eq(launches[23].grid.x, std::uint32_t{1});
-			ctx.expect_eq(launches[27].entry, "hadal_dflash2_inject_taps");
-			ctx.expect_eq(launches[27].grid.x, draft::df2_grid_blocks);
+			ctx.expect_eq(launches[1].entry, "hadal_gdn_replay_commit");
+			ctx.expect_eq(launches[1].residency, driver::Residency::Ordinary);
+			ctx.expect_eq(launches[5].entry, "hadal_prefill_gdn_wy");
+			ctx.expect_eq(launches[5].grid.x, prefill::prefill_gdn_wy_grid_blocks);
+			ctx.expect_eq(launches[16].entry, "hadal_prefill_moe_route_csr");
+			ctx.expect_eq(launches[16].grid.x, std::uint32_t{1});
+			ctx.expect_eq(launches[20].entry, "hadal_dflash2_inject_taps");
+			ctx.expect_eq(launches[20].grid.x, draft::df2_grid_blocks);
 		}
 	}
 	ctx.expect(fake.nothing_live() && fake.violations().empty(), "kernel load/launch clean");

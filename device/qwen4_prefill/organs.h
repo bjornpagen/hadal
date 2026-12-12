@@ -163,7 +163,7 @@ __attribute__((device, always_inline)) inline void run_ple_unpack(PrefillPlePara
 	uint32_t const tid = prims::thread_in_block();
 	for (uint32_t tok = prims::block(); tok < params.chunk_tokens; tok += prims::grid_blocks()) {
 		qwen4::ple_unpack_row(params.ple_staging_host, params.ple_staging_bf16 + static_cast<model::Count>(tok) * model::hidden, tok,
-		                      params.ple_format, params.ple_weight_scale, tid);
+		                      params.ple_weight_scale, tid);
 	}
 }
 

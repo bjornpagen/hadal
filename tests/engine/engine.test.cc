@@ -206,13 +206,6 @@ struct BundleSpec {
 	return stem;
 }
 
-constexpr eng::ExpectedProfile tier_a_full_profile{
-    .weight_tier = model::WeightTier::TierA_NvFp4,
-    .dense_format = model::DenseFormat::Int8PerChan,
-    .kv_format = model::KvFormat::Bf16,
-    .dflash2 = eng::Dflash2Mode::Included,
-};
-
 constexpr BundleSpec tier_a_bundle_spec{
     .tier = bake::WeightTier::TierA_NvFp4,
     .dense = bake::DenseFormat::Int8PerChan,
@@ -436,7 +429,7 @@ auto baked_bundle_open_inspect_and_refusals(t::Context& ctx) -> void {
 	// All 5 path spellings resolve to the same 3-file bundle.
 	for (auto const suffix : std::array<std::string_view, 5>{"", ".qw4i", ".card0.qw4i", ".card1.qw4i", ".host.qw4i"}) {
 		auto const path = std::format("{}{}", stem.string(), suffix);
-		auto opened = eng::BakedBundle::open(path, tier_a_full_profile.weight_tier, tier_a_full_profile.kv_format);
+		auto opened = eng::BakedBundle::open(path);
 		if (!ctx.expect(opened.has_value(), std::format("bundle opens via '{}'", suffix))) { return; }
 		ctx.expect_eq(opened->ple_format(), ple::PleFormat::Fp8E4m3);
 		ctx.expect_eq(opened->ple_weight_scale(), 0.015625F);
@@ -454,7 +447,7 @@ auto baked_bundle_open_inspect_and_refusals(t::Context& ctx) -> void {
 		ctx.expect_eq(opened->ple_bytes().size(), std::size_t{2048});
 	}
 
-	auto tiny = eng::BakedBundle::open(stem.string(), tier_a_full_profile.weight_tier, tier_a_full_profile.kv_format);
+	auto tiny = eng::BakedBundle::open(stem.string());
 	if (ctx.expect(tiny.has_value(), "synthetic bundle opens")) {
 		auto const runtime = eng::Runtime::open(eng::CudaBackend{}, *std::move(tiny), make_runtime_config());
 		ctx.expect(!runtime && runtime.error().fault == eng::EngineFault::ImageInvalid, "undersized PLE refused before driver startup");
@@ -485,23 +478,17 @@ auto baked_bundle_open_inspect_and_refusals(t::Context& ctx) -> void {
 		ctx.expect_eq(ins_b->dflash2_mode(), eng::Dflash2Mode::Omitted);
 	}
 
-	// Refusals: TierMismatch, Tier A + FP8 KV, missing MTP/DFlash2, missing sibling, tampered SHA-256, non-positive PLE scale.
-	auto bad_kv = tier_a_full_profile;
-	bad_kv.kv_format = model::KvFormat::Fp8E4m3;
-	auto const r_kv = eng::BakedBundle::open(stem.string(), bad_kv.weight_tier, bad_kv.kv_format);
-	ctx.expect(!r_kv && r_kv.error().fault == eng::EngineFault::TierMismatch, "Tier A + FP8 KV refused");
-
-	auto const r_tier = eng::BakedBundle::open(stem_b.string(), tier_a_full_profile.weight_tier, tier_a_full_profile.kv_format);
+	auto const r_tier = eng::BakedBundle::open(stem_b.string());
 	ctx.expect(!r_tier && r_tier.error().fault == eng::EngineFault::TierMismatch, "Tier B opened as Tier A refused");
 
 	auto missing_dir_path = dir.file("nonexistent");
-	auto const r_miss = eng::BakedBundle::open(missing_dir_path.string(), tier_a_full_profile.weight_tier, tier_a_full_profile.kv_format);
+	auto const r_miss = eng::BakedBundle::open(missing_dir_path.string());
 	ctx.expect(!r_miss && r_miss.error().fault == eng::EngineFault::ImageInvalid, "missing bundle refused");
 
 	auto bad_scale_spec = tier_a_bundle_spec;
 	bad_scale_spec.ple_scale = 0.0F;
 	auto const bad_scale_stem = write_synthetic_bundle(dir, "bad_scale", bad_scale_spec);
-	auto const r_scale = eng::BakedBundle::open(bad_scale_stem.string(), tier_a_full_profile.weight_tier, tier_a_full_profile.kv_format);
+	auto const r_scale = eng::BakedBundle::open(bad_scale_stem.string());
 	ctx.expect(!r_scale && r_scale.error().fault == eng::EngineFault::ImageInvalid, "zero ple_weight_scale refused");
 
 	// Tamper one byte in card1.qw4i -> SHA-256 mismatch -> ImageInvalid.
@@ -511,7 +498,7 @@ auto baked_bundle_open_inspect_and_refusals(t::Context& ctx) -> void {
 		auto tampered = std::vector<std::byte>(c1_file->bytes().begin(), c1_file->bytes().end());
 		tampered.back() ^= std::byte{0xFF};
 		ctx.expect(write_bytes(c1_path, tampered), "overwrite tampered card1");
-		auto const r_tamper = eng::BakedBundle::open(stem.string(), tier_a_full_profile.weight_tier, tier_a_full_profile.kv_format);
+		auto const r_tamper = eng::BakedBundle::open(stem.string());
 		ctx.expect(!r_tamper && r_tamper.error().fault == eng::EngineFault::ImageInvalid, "tampered card1 SHA-256 refused");
 	}
 }
@@ -524,7 +511,7 @@ auto weight_streaming_kernels_and_machine_gates(t::Context& ctx) -> void {
 	{
 		auto const fake = fake_driver::Fake{fake_driver::Machine{}};
 		{
-			auto bundle = eng::BakedBundle::open(stem.string(), tier_a_full_profile.weight_tier, tier_a_full_profile.kv_format);
+			auto bundle = eng::BakedBundle::open(stem.string());
 			if (!ctx.expect(bundle.has_value(), "open full bundle")) { return; }
 			auto const resident_copy = [&](model::Card card) {
 				auto const& layout = bundle->resident(card);
@@ -557,7 +544,7 @@ auto weight_streaming_kernels_and_machine_gates(t::Context& ctx) -> void {
 			auto const meta_addr = eng::device_address_of(lm1.row_meta);
 			auto const exc_addr = eng::device_address_of(lm1.exceptions);
 			ctx.expect_eq(exc_addr - meta_addr, model::vocab_per_card * sizeof(qmega::LmHeadRowMeta));
-			ctx.expect(hw.weight_tables[0].dflash2.has_value(), "DFlash2 tables resolved");
+			ctx.expect(eng::device_address_of(hw.weight_tables[0].dflash2.tap_fc) != 0, "DFlash2 tables resolved");
 
 			auto const dev_mega = fake.read_vmm(hw.state_slabs[0].address() + eng::device_state_layout.mega_weights,
 			                                    sizeof(qmega::MegaWeights));
@@ -573,7 +560,7 @@ auto weight_streaming_kernels_and_machine_gates(t::Context& ctx) -> void {
 		omit_spec.omit_card0_tensor = "model.language_model.layers.39.mlp.experts.down_proj.weight";
 		auto const omit_stem = write_synthetic_bundle(dir, "missing_tensor", omit_spec);
 		auto const fake = fake_driver::Fake{fake_driver::Machine{}};
-		auto bundle = eng::BakedBundle::open(omit_stem.string(), tier_a_full_profile.weight_tier, tier_a_full_profile.kv_format);
+		auto bundle = eng::BakedBundle::open(omit_stem.string());
 		if (ctx.expect(bundle.has_value(), "bundle opens structurally before weight resolution")) {
 			auto const rt = eng::BasicRuntime<DoubleBackend, kv::model_geometry>::open(
 			    DoubleBackend{fake.driver(), DriverPresence::Available, {}}, std::move(*bundle),
@@ -583,51 +570,11 @@ auto weight_streaming_kernels_and_machine_gates(t::Context& ctx) -> void {
 		ctx.expect(fake.nothing_live() && fake.violations().empty(), "clean teardown after missing-tensor refusal");
 	}
 
-	// 2b. Tier B + BF16 dense + FP8 KV end-to-end kernel dispatch (verifying all Tier B / BF16-dense / FP8-KV kernels).
-	{
-		auto const spec_b = BundleSpec{
-		    .tier = bake::WeightTier::TierB_OfficialFp8, .dense = bake::DenseFormat::Bf16, .kv = model::KvFormat::Fp8E4m3,
-		    .ple = bake::PleFormat::Bf16, .drafts = bake::DraftInclusion::WithMtp, .ple_scale = 1.0F, .omit_card0_tensor = {},
-		};
-		auto const prof_b = eng::ExpectedProfile{
-		    .weight_tier = model::WeightTier::TierB_OfficialFp8, .dense_format = model::DenseFormat::Bf16,
-		    .kv_format = model::KvFormat::Fp8E4m3, .dflash2 = eng::Dflash2Mode::Omitted,
-		};
-		auto const stem_b = write_synthetic_bundle(dir, "tier_b_bf16_fp8", spec_b);
-		auto const fake = fake_driver::Fake{fake_driver::Machine{}};
-		{
-			auto bundle = eng::BakedBundle::open(stem_b.string(), prof_b.weight_tier, prof_b.kv_format);
-			auto tok_loaded = tok::load();
-			if (!ctx.expect(bundle.has_value() && tok_loaded.has_value(), "open Tier B BF16-dense FP8-KV bundle")) { return; }
-			auto script = encode_utf8(*tok_loaded, "ok");
-			script.push_back(tok::id(tok::Added::im_end));
-			auto rt = eng::BasicRuntime<DoubleBackend, kv::model_geometry>::open(
-			    DoubleBackend{fake.driver(), DriverPresence::Available, script}, std::move(*bundle),
-			    make_runtime_config());
-			if (!ctx.expect(rt.has_value(), "Tier B runtime opened")) { return; }
-			auto const res = rt->run_request(eng::RuntimeRequest{
-			    .tag = "tier-b",
-			    .submission = {.prompt = encode_utf8(rt->tokenizer(), "Hi"), .marks = {},
-			                   .sampling = sampling::Params{sampling::Greedy{}}, .limit = sched::AtMost{.tokens = 8}},
-			    .grammar = std::nullopt, .reply = std::nullopt,
-			});
-			ctx.expect(res.has_value(), "Tier B request completed");
-			auto saw = std::unordered_set<std::string_view>{};
-			for (auto const& l : fake.launches()) { saw.insert(l.entry); }
-			for (auto const k : std::array<std::string_view, 4>{
-			         "hadal_prefill_gemm_bf16", "hadal_prefill_qsa_fa2_fp8kv", "hadal_prefill_moe_grouped_fp8",
-			         "hadal_mega_step_tier_b_bf16dense_fp8kv"}) {
-				ctx.expect(saw.contains(k), std::format("Tier B kernel '{}' launched", k));
-			}
-		}
-		ctx.expect(fake.nothing_live() && fake.violations().empty(), "clean teardown after Tier B test");
-	}
-
 	// 3. Machine gate refusals (DriverUnavailable, old driver, 1 card, wrong SM, missing NVLink4, OOM).
 	auto const check_machine_refusal = [&](std::string_view label, fake_driver::Machine machine, DriverPresence pres,
 	                                 eng::EngineFault expected_fault) {
 		auto const fake = fake_driver::Fake{std::move(machine)};
-		auto bundle = eng::BakedBundle::open(stem.string(), tier_a_full_profile.weight_tier, tier_a_full_profile.kv_format);
+		auto bundle = eng::BakedBundle::open(stem.string());
 		if (!ctx.expect(bundle.has_value(), label)) { return; }
 		auto const rt = eng::BasicRuntime<DoubleBackend, kv::model_geometry>::open(
 		    DoubleBackend{fake.driver(), pres, {}}, std::move(*bundle),
@@ -659,7 +606,7 @@ auto dual_gpu_non_deadlocking_enqueue_and_settled_slot_abi(t::Context& ctx) -> v
 	{
 		auto const fake = fake_driver::Fake{fake_driver::Machine{}};
 		{
-			auto bundle = eng::BakedBundle::open(stem.string(), tier_a_full_profile.weight_tier, tier_a_full_profile.kv_format);
+			auto bundle = eng::BakedBundle::open(stem.string());
 			if (!ctx.expect(bundle.has_value(), "open bundle")) { return; }
 			auto rt = eng::BasicRuntime<DoubleBackend, kv::model_geometry>::open(
 			    DoubleBackend{fake.driver(), DriverPresence::Available, {}}, std::move(*bundle),
@@ -674,7 +621,6 @@ auto dual_gpu_non_deadlocking_enqueue_and_settled_slot_abi(t::Context& ctx) -> v
 			    .slot = slot5, .request = {1}, .position = 10, .token = 42, .rule = greedy_rule, .draft_depth = 3, .most = 8,
 			};
 			auto decode_in = eng::DecodeStepInput{
-			    .profile = tier_a_full_profile,
 			    .rows = {{
 			        .row = sched_row,
 			        .source = spec::DraftSource::Dflash2,
@@ -738,7 +684,6 @@ auto dual_gpu_non_deadlocking_enqueue_and_settled_slot_abi(t::Context& ctx) -> v
 			hw.prefill_settled_out.host()[0] = 111;
 			hw.prefill_settled_out.host()[5] = 888;
 			auto pre_in = eng::PrefillStepInput{
-			    .profile = tier_a_full_profile,
 			    .chunk = {.slot = slot5, .request = {1}, .from = 0, .tokens = {10, 20}, .read = sched::Read::Last, .rule = greedy_rule},
 			    .presence_penalty = 0.0,
 			    .constraint = eng::StepConstraint::Unconstrained, .presence_bitset = {}, .grammar_masks = {},
@@ -799,7 +744,7 @@ auto cuda_backend_apply_kv_all_seven_commands(t::Context& ctx) -> void {
 	auto const stem = write_synthetic_bundle(dir, "kv", tier_a_bundle_spec);
 	auto const fake = fake_driver::Fake{fake_driver::Machine{}};
 	{
-		auto bundle = eng::BakedBundle::open(stem.string(), tier_a_full_profile.weight_tier, tier_a_full_profile.kv_format);
+		auto bundle = eng::BakedBundle::open(stem.string());
 		if (!ctx.expect(bundle.has_value(), "open bundle")) { return; }
 		auto rt = eng::BasicRuntime<DoubleBackend, tight_host_slab_geometry>::open(
 		    DoubleBackend{fake.driver(), DriverPresence::Available, {}}, std::move(*bundle),
@@ -908,7 +853,7 @@ auto runtime_speculation_ple_grammar_presence_and_cancel(t::Context& ctx) -> voi
 	auto const stem = write_synthetic_bundle(dir, "spec", tier_a_bundle_spec);
 	auto const fake = fake_driver::Fake{fake_driver::Machine{}};
 	{
-		auto bundle = eng::BakedBundle::open(stem.string(), tier_a_full_profile.weight_tier, tier_a_full_profile.kv_format);
+		auto bundle = eng::BakedBundle::open(stem.string());
 		auto tok_loaded = tok::load();
 		if (!ctx.expect(bundle.has_value() && tok_loaded.has_value(), "bundle & tokenizer loaded")) { return; }
 
@@ -1067,7 +1012,7 @@ auto host_slab_park_restore_and_divergence(t::Context& ctx) -> void {
 	auto const stem = write_synthetic_bundle(dir, "hs", tier_a_bundle_spec);
 	auto const fake = fake_driver::Fake{fake_driver::Machine{}};
 	{
-		auto bundle = eng::BakedBundle::open(stem.string(), tier_a_full_profile.weight_tier, tier_a_full_profile.kv_format);
+		auto bundle = eng::BakedBundle::open(stem.string());
 		auto tok_loaded = tok::load();
 		if (!ctx.expect(bundle.has_value() && tok_loaded.has_value(), "bundle & tokenizer loaded")) { return; }
 		auto const short_reply = std::vector<tok::Id>{encode_utf8(*tok_loaded, "ok").front(), tok::id(tok::Added::im_end)};
@@ -1186,7 +1131,7 @@ auto live_http_worker(t::Context& ctx) -> void {
 	auto const config = [&] {
 		return eng::ServerConfig{
 		    .endpoint = {.address = net::loopback, .port = 0},
-		    .bundle = eng::BakedBundle::open(stem.string(), tier_a_full_profile.weight_tier, tier_a_full_profile.kv_format).value(),
+		    .bundle = eng::BakedBundle::open(stem.string()).value(),
 		    .runtime = make_runtime_config(), .read_timeout = 5000ms, .write_timeout = 5000ms,
 		};
 	};

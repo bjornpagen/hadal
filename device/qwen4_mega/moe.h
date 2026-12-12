@@ -37,8 +37,8 @@ __attribute__((device, always_inline)) inline void run_router_topk(MegaExec& exe
 		exec.sync_cta();
 		for (unsigned pass = 0U; pass < 2U; ++pass) {
 			unsigned const rt16 = exec.warp * 2U + pass;
-			qwen4::emit_m16_vec(qwen4::matvec_m16_tile<prims::Bf16Tile, static_cast<unsigned>(model::hidden)>(
-			                        w.router_weight, nullptr, 1.0F, sh.x_bf16, rt16, exec.lane),
+			qwen4::emit_m16_vec(qwen4::matvec_m16_tile<static_cast<unsigned>(model::hidden)>(
+			                        w.router_weight, sh.x_bf16, rt16, exec.lane),
 			                    exec.lane, [&] __attribute__((always_inline)) (unsigned r, float v) { sh.logits[rt16 * 16U + r] = v; });
 		}
 		exec.sync_cta();
@@ -113,21 +113,20 @@ __attribute__((device, always_inline)) inline void moe_group_unique_det(MegaExec
 }
 
 /** Warp-specialized unique-expert GEMM delegating to `mega_tile_gemm_step` with 2-subtile activation reuse. */
-template<prims::WeightTileDecoder ExpertDecoder, unsigned OutRows, unsigned InCols, MoeInputMode InMode, MoeOutputMode OutMode>
+template<unsigned OutRows, unsigned InCols, MoeInputMode InMode, MoeOutputMode OutMode>
 __attribute__((device, always_inline)) inline void
 expert_unique_tile_gemm(MegaExec& exec, unsigned expert_id, unsigned rtile, MoeRoutePair const* pairs, unsigned pair_begin,
                         unsigned pair_count, prims::Bf16 const* input_buf, prims::Chunk const* all_experts_w,
-                        void const* all_experts_scales, float const* all_experts_scale2, prims::Bf16* out_buf) {
-	using GemmShared = MegaGemmShared<ActTile16x64, prims::HasGroup16StepScale<ExpertDecoder> ? qwen4::StepScaleLayout::Present
-	                                                                                         : qwen4::StepScaleLayout::Absent>;
+                        prims::E4m3 const* all_experts_scales, float const* all_experts_scale2, prims::Bf16* out_buf) {
+	using GemmShared = MegaGemmShared<ActTile16x64, qwen4::StepScaleLayout::Present>;
 	auto& sh = arena_as<GemmShared>(*exec.smem);
 	qwen4::ExpertWeightSlice const exp =
-	    qwen4::select_expert_weights<ExpertDecoder, OutRows, InCols>(all_experts_w, all_experts_scales, all_experts_scale2, expert_id);
+	    qwen4::select_expert_weights<OutRows, InCols>(all_experts_w, all_experts_scales, all_experts_scale2, expert_id);
 	unsigned const out_row_base = rtile * 64U;
 	unsigned const n_tiles = (pair_count + static_cast<unsigned>(mma_tile_n) - 1U) / static_cast<unsigned>(mma_tile_n);
 	for (unsigned nt_group = 0U; nt_group < n_tiles; nt_group += 2U) {
 		unsigned const nt_active = (nt_group + 2U <= n_tiles) ? 2U : 1U;
-		mega_tile_gemm_step<ExpertDecoder, OutRows, InCols, ActTile16x64, 2U>(
+		mega_tile_gemm_step<prims::NvFp4Tile, OutRows, InCols, ActTile16x64, 2U>(
 		    exec, sh, rtile, nt_group, nt_active, pair_count, input_buf, exp.w, exp.scales, exp.scale2,
 		    [&] __attribute__((always_inline)) (unsigned clamped) -> unsigned {
 			    return InMode == MoeInputMode::TokenRow ? static_cast<unsigned>(pairs[pair_begin + clamped].row) : (pair_begin + clamped);
@@ -158,7 +157,7 @@ expert_unique_tile_gemm(MegaExec& exec, unsigned expert_id, unsigned rtile, MoeR
 }
 
 /** Runs one complete MoE layer (router + CSR + unique-expert MoE + shared expert + inline NVLink4 push). */
-template<prims::WeightTileDecoder ExpertDecoder, prims::WeightTileDecoder DenseDecoder>
+template<prims::WeightTileDecoder DenseDecoder>
 __attribute__((device, always_inline)) inline void run_moe_layer(MegaExec& exec, MegaParams const& params, unsigned layer) {
 	auto const [once, reused] = qwen4::policies();
 	MoeLayerWeights const& w = params.weights->moe[layer];
@@ -195,7 +194,7 @@ __attribute__((device, always_inline)) inline void run_moe_layer(MegaExec& exec,
 		for (unsigned wid = claim_work_unit(exec, work_counter); wid < total_units; wid = claim_work_unit(exec, work_counter)) {
 			unsigned const e = active_experts[wid / (inter_row_tiles * 2U)], rem = wid % (inter_row_tiles * 2U), p_begin = csr_offsets[e];
 			bool const is_up = (rem / inter_row_tiles) != 0U;
-			expert_unique_tile_gemm<ExpertDecoder, static_cast<unsigned>(model::moe_inter_per_card), static_cast<unsigned>(model::hidden),
+			expert_unique_tile_gemm<static_cast<unsigned>(model::moe_inter_per_card), static_cast<unsigned>(model::hidden),
 			                        MoeInputMode::TokenRow, MoeOutputMode::CompactPair>(
 			    exec, e, rem % inter_row_tiles, csr_pairs, p_begin, csr_offsets[e + 1U] - p_begin, sub_in,
 			    is_up ? w.expert_up_w : w.expert_gate_w, is_up ? w.expert_up_scales : w.expert_gate_scales,
@@ -228,7 +227,7 @@ __attribute__((device, always_inline)) inline void run_moe_layer(MegaExec& exec,
 		unsigned const total_units = unique_count * down_row_tiles;
 		for (unsigned wid = claim_work_unit(exec, work_counter); wid < total_units; wid = claim_work_unit(exec, work_counter)) {
 			unsigned const e = active_experts[wid / down_row_tiles], p_begin = csr_offsets[e];
-			expert_unique_tile_gemm<ExpertDecoder, static_cast<unsigned>(model::hidden), static_cast<unsigned>(model::moe_inter_per_card),
+			expert_unique_tile_gemm<static_cast<unsigned>(model::hidden), static_cast<unsigned>(model::moe_inter_per_card),
 			                        MoeInputMode::PairIndex, MoeOutputMode::ScatterSlot>(
 			    exec, e, wid % down_row_tiles, csr_pairs, p_begin, csr_offsets[e + 1U] - p_begin, gate_buf, w.expert_down_w,
 			    w.expert_down_scales, w.expert_down_scale2, slot_out);

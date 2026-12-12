@@ -2,7 +2,7 @@
 //
 // Shared Qwen4-35B-A3B device foundation (host-safe for layout headers): synchronization policies, L2-aligned
 // workspace bump allocator, pointer/chunk helpers, active-row bitmasks, canonical 3-plane lm_head descriptors,
-// PLE storage format, and atomic-free cluster L2 epoch handoff.
+// and atomic-free cluster L2 epoch handoff.
 #pragma once
 
 #include "model.h"
@@ -28,7 +28,6 @@ inline constexpr Count l2_line_bytes = model::l2_line_bytes;
 
 inline constexpr sampling::Candidate padding = {.logit = -__builtin_inff(), .id = static_cast<int>(model::vocab)};
 
-enum class PleStorageFormat : unsigned char { Bf16 = 0, Fp8E4m3 = 1 };
 enum class HcInjectMode : unsigned char { Disabled = 0, Enabled = 1 };
 
 #if defined(__CUDA_ARCH__)
@@ -191,10 +190,6 @@ __attribute__((device, always_inline)) inline void unpack_chunk_only(prims::Chun
 		acc = __builtin_fmaf(prims::widen_second(pa), prims::widen_second(pb), acc);
 	}
 	return acc;
-}
-
-__attribute__((device, always_inline)) inline void scale_acc(prims::Accumulator& a, float s) {
-	a.reg[0] *= s; a.reg[1] *= s; a.reg[2] *= s; a.reg[3] *= s;
 }
 
 template<int N>

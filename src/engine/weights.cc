@@ -90,14 +90,12 @@ static_assert(device_state_layout.dflash2_ws % model::l2_line_bytes == 0 &&
 /** Resolved host-cached weight tables for one GPU card (mirrored into device `state_slabs[c]` for kernel reads). */
 export struct CardWeightTables {
 	qwen4_mega::MegaWeights mega{};
-	std::optional<qwen4_draft::Dflash2Weights> dflash2;
+	qwen4_draft::Dflash2Weights dflash2{};
 };
 
 struct TensorResolver {
 	bake::ResidentLayout const& layout;
 	driver::CUdeviceptr slab_base;
-	model::WeightTier tier;
-	bake::TensorKind dense_kind;
 
 	[[nodiscard]] auto address(std::string_view name, bake::TensorKind kind) const -> driver::CUdeviceptr {
 		// The bundle proved the complete inventory. A mismatch here is a kernel binding error.
@@ -111,21 +109,14 @@ struct TensorResolver {
 	}
 
 	auto bind_dense(auto& weight, auto& scales, std::string_view name) const -> void {
-		bind_one(weight, name, dense_kind);
-		if (dense_kind == bake::TensorKind::Int8PerChan) {
-			bind_one(scales, std::format("{}.row_scales", name), bake::TensorKind::Fp32Raw);
-		}
+		bind_one(weight, name, bake::TensorKind::Int8PerChan);
+		bind_one(scales, std::format("{}.row_scales", name), bake::TensorKind::Fp32Raw);
 	}
 
 	auto bind_expert(auto& weight, auto& scales, auto& scale2, std::string_view base) const -> void {
-		if (tier == model::WeightTier::TierA_NvFp4) {
-			bind_one(weight, std::format("{}.weight", base), bake::TensorKind::NvFp4G16);
-			bind_one(scales, std::format("{}.weight_scale", base), bake::TensorKind::NvFp4G16);
-			bind_one(scale2, std::format("{}.weight_scale_2", base), bake::TensorKind::Fp32Raw);
-		} else {
-			bind_one(weight, std::format("{}.weight", base), bake::TensorKind::Fp8E4m3Block128);
-			bind_one(scales, std::format("{}.weight_scale_inv", base), bake::TensorKind::Fp32Raw);
-		}
+		bind_one(weight, std::format("{}.weight", base), bake::TensorKind::NvFp4G16);
+		bind_one(scales, std::format("{}.weight_scale", base), bake::TensorKind::NvFp4G16);
+		bind_one(scale2, std::format("{}.weight_scale_2", base), bake::TensorKind::Fp32Raw);
 	}
 };
 
@@ -176,9 +167,6 @@ export [[nodiscard]] auto resolve_card_weights(BakedBundle const& bundle, model:
 	auto const r = TensorResolver{
 	    .layout = layout,
 	    .slab_base = weights_slab_base,
-	    .tier = bundle.weight_tier(),
-	    .dense_kind = bundle.dense_format() == model::DenseFormat::Int8PerChan ? bake::TensorKind::Int8PerChan
-	                                                                           : bake::TensorKind::Bf16Mma,
 	};
 
 	auto tables = CardWeightTables{};
@@ -234,36 +222,34 @@ export [[nodiscard]] auto resolve_card_weights(BakedBundle const& bundle, model:
 
 	mega.lm_head = resolve_lm_head(r);
 
-	if (bundle.dflash2_mode() == Dflash2Mode::Included) {
-		auto& df2 = tables.dflash2.emplace();
-		bind_device(df2.embed_tokens, host_embed_addr);
-		r.bind_one(df2.tap_fc, "fc.weight", bake::TensorKind::Bf16Mma);
-		r.bind_one(df2.hidden_norm, "hidden_norm.weight", bake::TensorKind::Bf16Raw);
-		r.bind_one(df2.final_norm, "norm.weight", bake::TensorKind::Bf16Raw);
-		for (auto l = std::size_t{0}; l < model::df2_layers; ++l) {
-			auto& dl = df2.layers[l];
-			auto const lp = std::format("layers.{}.", l);
-			r.bind_one(dl.input_layernorm, std::format("{}input_layernorm.weight", lp), bake::TensorKind::Bf16Raw);
-			r.bind_one(dl.post_attention_layernorm, std::format("{}post_attention_layernorm.weight", lp), bake::TensorKind::Bf16Raw);
-			r.bind_one(dl.q_norm, std::format("{}self_attn.q_norm.weight", lp), bake::TensorKind::Bf16Raw);
-			r.bind_one(dl.k_norm, std::format("{}self_attn.k_norm.weight", lp), bake::TensorKind::Bf16Raw);
-			r.bind_one(dl.q_proj, std::format("{}self_attn.q_proj.weight", lp), bake::TensorKind::Bf16Mma);
-			r.bind_one(dl.k_proj, std::format("{}self_attn.k_proj.weight", lp), bake::TensorKind::Bf16Mma);
-			r.bind_one(dl.v_proj, std::format("{}self_attn.v_proj.weight", lp), bake::TensorKind::Bf16Mma);
-			r.bind_one(dl.o_proj, std::format("{}self_attn.o_proj.weight", lp), bake::TensorKind::Bf16Mma);
-			r.bind_one(dl.attn_base_kernel, std::format("{}attention_conv.base_kernel", lp), bake::TensorKind::Bf16Raw);
-			r.bind_one(dl.attn_kernel_proj, std::format("{}attention_conv.kernel_projection.weight", lp), bake::TensorKind::Bf16Mma);
-			r.bind_one(dl.mlp_gate_proj, std::format("{}mlp.gate_proj.weight", lp), bake::TensorKind::Bf16Mma);
-			r.bind_one(dl.mlp_up_proj, std::format("{}mlp.up_proj.weight", lp), bake::TensorKind::Bf16Mma);
-			r.bind_one(dl.mlp_down_proj, std::format("{}mlp.down_proj.weight", lp), bake::TensorKind::Bf16Mma);
-			r.bind_one(dl.mlp_base_kernel, std::format("{}mlp_conv.base_kernel", lp), bake::TensorKind::Bf16Raw);
-			r.bind_one(dl.mlp_kernel_proj, std::format("{}mlp_conv.kernel_projection.weight", lp), bake::TensorKind::Bf16Mma);
-		}
-		df2.screened_head = make_screened_shard(mega.lm_head, card);
-		r.bind_one(df2.selector_hidden_proj, "candidate_selector.hidden_projection.weight", bake::TensorKind::Bf16Mma);
-		bind_device(df2.selector_pred_embed, host_df2_pred_addr);
-		r.bind_one(df2.selector_succ_embed, "candidate_selector.successor_codebook", bake::TensorKind::Bf16Raw);
+	auto& df2 = tables.dflash2;
+	bind_device(df2.embed_tokens, host_embed_addr);
+	r.bind_one(df2.tap_fc, "fc.weight", bake::TensorKind::Bf16Mma);
+	r.bind_one(df2.hidden_norm, "hidden_norm.weight", bake::TensorKind::Bf16Raw);
+	r.bind_one(df2.final_norm, "norm.weight", bake::TensorKind::Bf16Raw);
+	for (auto l = std::size_t{0}; l < model::df2_layers; ++l) {
+		auto& dl = df2.layers[l];
+		auto const lp = std::format("layers.{}.", l);
+		r.bind_one(dl.input_layernorm, std::format("{}input_layernorm.weight", lp), bake::TensorKind::Bf16Raw);
+		r.bind_one(dl.post_attention_layernorm, std::format("{}post_attention_layernorm.weight", lp), bake::TensorKind::Bf16Raw);
+		r.bind_one(dl.q_norm, std::format("{}self_attn.q_norm.weight", lp), bake::TensorKind::Bf16Raw);
+		r.bind_one(dl.k_norm, std::format("{}self_attn.k_norm.weight", lp), bake::TensorKind::Bf16Raw);
+		r.bind_one(dl.q_proj, std::format("{}self_attn.q_proj.weight", lp), bake::TensorKind::Bf16Mma);
+		r.bind_one(dl.k_proj, std::format("{}self_attn.k_proj.weight", lp), bake::TensorKind::Bf16Mma);
+		r.bind_one(dl.v_proj, std::format("{}self_attn.v_proj.weight", lp), bake::TensorKind::Bf16Mma);
+		r.bind_one(dl.o_proj, std::format("{}self_attn.o_proj.weight", lp), bake::TensorKind::Bf16Mma);
+		r.bind_one(dl.attn_base_kernel, std::format("{}attention_conv.base_kernel", lp), bake::TensorKind::Bf16Raw);
+		r.bind_one(dl.attn_kernel_proj, std::format("{}attention_conv.kernel_projection.weight", lp), bake::TensorKind::Bf16Mma);
+		r.bind_one(dl.mlp_gate_proj, std::format("{}mlp.gate_proj.weight", lp), bake::TensorKind::Bf16Mma);
+		r.bind_one(dl.mlp_up_proj, std::format("{}mlp.up_proj.weight", lp), bake::TensorKind::Bf16Mma);
+		r.bind_one(dl.mlp_down_proj, std::format("{}mlp.down_proj.weight", lp), bake::TensorKind::Bf16Mma);
+		r.bind_one(dl.mlp_base_kernel, std::format("{}mlp_conv.base_kernel", lp), bake::TensorKind::Bf16Raw);
+		r.bind_one(dl.mlp_kernel_proj, std::format("{}mlp_conv.kernel_projection.weight", lp), bake::TensorKind::Bf16Mma);
 	}
+	df2.screened_head = make_screened_shard(mega.lm_head, card);
+	r.bind_one(df2.selector_hidden_proj, "candidate_selector.hidden_projection.weight", bake::TensorKind::Bf16Mma);
+	bind_device(df2.selector_pred_embed, host_df2_pred_addr);
+	r.bind_one(df2.selector_succ_embed, "candidate_selector.successor_codebook", bake::TensorKind::Bf16Raw);
 
 	return tables;
 }
@@ -274,21 +260,16 @@ export [[nodiscard]] auto upload_bundle_weights(
     std::array<driver::Stream, model::cards> const& transfer_streams,
     std::array<driver::VmmBuffer, model::cards> const& weights_slabs,
     std::array<driver::VmmBuffer, model::cards> const& state_slabs, driver::MappedSlab& host_embed_slab,
-    std::optional<driver::MappedSlab>& host_df2_pred_slab, hugepage::AllocationPolicy bounce_policy,
+    driver::MappedSlab& pred_slab, hugepage::AllocationPolicy bounce_policy,
     std::chrono::milliseconds timeout) -> core::Result<std::array<CardWeightTables, model::cards>, EngineError> {
 	auto const embed = bundle.embed_bytes();
 	core::invariant(embed.size() <= host_embed_slab.host().size());
 	std::ranges::copy(embed, host_embed_slab.host().begin());
 
-	auto df2_pred_addr = driver::CUdeviceptr{0};
-	if (bundle.dflash2_mode() == Dflash2Mode::Included) {
-		core::invariant(host_df2_pred_slab.has_value());
-		auto& pred_slab = host_df2_pred_slab.value();
-		auto const pred = bundle.df2_pred_codebook_bytes();
-		core::invariant(pred.size() <= pred_slab.host().size());
-		std::ranges::copy(pred, pred_slab.host().begin());
-		df2_pred_addr = pred_slab.device_address();
-	}
+	auto const pred = bundle.df2_pred_codebook_bytes();
+	core::invariant(pred.size() <= pred_slab.host().size());
+	std::ranges::copy(pred, pred_slab.host().begin());
+	auto const df2_pred_addr = pred_slab.device_address();
 
 	// Neither card starts DMA until both tables fit their physical slabs.
 	constexpr auto cards = std::array{model::Card::Zero, model::Card::One};
@@ -349,10 +330,8 @@ export [[nodiscard]] auto upload_bundle_weights(
 		if (auto const ok = descriptor(device_state_layout.mega_weights, tables[idx].mega); !ok) {
 			return std::unexpected(ok.error());
 		}
-		if (auto const& df2 = tables[idx].dflash2) {
-			if (auto const ok = descriptor(device_state_layout.dflash2_weights, *df2); !ok) {
-				return std::unexpected(ok.error());
-			}
+		if (auto const ok = descriptor(device_state_layout.dflash2_weights, tables[idx].dflash2); !ok) {
+			return std::unexpected(ok.error());
 		}
 	}
 
