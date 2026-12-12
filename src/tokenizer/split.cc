@@ -22,8 +22,8 @@ struct Unicode {
 	std::vector<ClassRun> classes;
 };
 
-/** What the pretokenizer's pattern distinguishes about one character (`Space` is literal U+0020; `Newline` is CR/LF). */
-enum class Kind : std::uint8_t { Other, LetterOrMark, Number, Whitespace, Space, Newline };
+/** Byte-aligned pretokenizer classes. A scalar's leading byte carries its class, so cuts are already UTF-8 byte offsets. */
+enum class Kind : std::uint8_t { Other, LetterOrMark, Number, Whitespace, Space, Newline, Continuation };
 
 [[nodiscard]] auto kind_of(Unicode const& unicode, char32_t point) -> Kind {
 	if (point == U' ') {
@@ -55,18 +55,18 @@ enum class Kind : std::uint8_t { Other, LetterOrMark, Number, Whitespace, Space,
 }
 
 // Contraction matching folds ASCII A-Z (via bit 0x20) and Unicode U+017F (long s -> 's').
-[[nodiscard]] constexpr auto contraction(std::span<char32_t const> text) noexcept -> std::optional<std::size_t> {
-	if (text.size() < 2 || text[0] != U'\'') {
+[[nodiscard]] constexpr auto contraction(std::string_view text) noexcept -> std::optional<std::size_t> {
+	if (text.size() < 2 || text[0] != '\'') {
 		return std::nullopt;
 	}
-	auto const c1 = text[1];
-	auto const f1 = c1 | char32_t{0x20U};
-	if (f1 == U's' || c1 == U'ſ' || f1 == U't' || f1 == U'm' || f1 == U'd') {
+	auto const fold = [](char byte) { return std::bit_cast<std::uint8_t>(byte) | 0x20U; };
+	auto const f1 = fold(text[1]);
+	if (f1 == 's' || f1 == 't' || f1 == 'm' || f1 == 'd') {
 		return std::size_t{2};
 	}
 	if (text.size() >= 3) {
-		auto const f2 = text[2] | char32_t{0x20U};
-		if ((f1 == U'r' && f2 == U'e') || (f1 == U'v' && f2 == U'e') || (f1 == U'l' && f2 == U'l')) {
+		auto const f2 = fold(text[2]);
+		if (text.starts_with("'ſ") || ((f1 == 'r' || f1 == 'v') && f2 == 'e') || (f1 == 'l' && f2 == 'l')) {
 			return std::size_t{3};
 		}
 	}
@@ -78,42 +78,41 @@ export inline constexpr std::string_view pattern =
     R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
 
 template<class Emit>
-auto split(std::span<char32_t const> text, std::span<Kind const> kinds, Emit const& emit) -> void {
+auto split(std::string_view text, std::span<Kind const> kinds, Emit const& emit) -> void {
 	core::invariant(text.size() == kinds.size());
 	auto const size = kinds.size();
 	auto const run = [&](std::size_t from, Kind target) {
-		while (from < size && kinds[from] == target) {
+		while (from < size && (kinds[from] == target || kinds[from] == Kind::Continuation)) {
 			++from;
 		}
 		return from;
 	};
 	for (auto at = std::size_t{0}; at < size;) {
 		auto const here = kinds[at];
-		auto const next = at + 1 < size ? std::optional{kinds[at + 1]} : std::nullopt;
+		auto const next = run(at + 1, Kind::Continuation);
+		auto const followed_by = [&](Kind kind) { return next < size && kinds[next] == kind; };
 		auto end = at;
-		if (auto const length = contraction(text.subspan(at))) {
+		if (auto const length = contraction(text.substr(at))) {
 			end = at + *length;
-		} else if (here == Kind::LetterOrMark) {
-			end = run(at + 1, Kind::LetterOrMark);
-		} else if (here != Kind::Newline && here != Kind::Number && next == Kind::LetterOrMark) {
-			end = run(at + 2, Kind::LetterOrMark);
+		} else if (here == Kind::LetterOrMark || (here != Kind::Newline && here != Kind::Number && followed_by(Kind::LetterOrMark))) {
+			end = run(next, Kind::LetterOrMark);
 		} else if (here == Kind::Number) {
-			end = at + 1;
-		} else if (here == Kind::Other || (here == Kind::Space && next == Kind::Other)) {
-			auto const others = run(here == Kind::Space ? at + 2 : at + 1, Kind::Other);
-			end = run(others, Kind::Newline);
+			end = next;
+		} else if (here == Kind::Other || (here == Kind::Space && followed_by(Kind::Other))) {
+			end = run(run(next, Kind::Other), Kind::Newline);
 		} else {
 			// `\s*[\r\n]+` takes through the last newline; else `\s+(?!\S)` leaves the final space before a non-space.
 			auto spaces = at;
+			auto last = at;
 			auto newline_end = at;
 			while (spaces < size && spacing(kinds[spaces])) {
-				auto const is_nl = kinds[spaces] == Kind::Newline;
-				++spaces;
-				newline_end = is_nl ? spaces : newline_end;
+				last = spaces;
+				spaces = run(last + 1, Kind::Continuation);
+				if (kinds[last] == Kind::Newline) { newline_end = spaces; }
 			}
-			end = newline_end > at ? newline_end : (spaces == size || spaces - at == 1 ? spaces : spaces - 1);
+			end = newline_end > at ? newline_end : (spaces == size || last == at ? spaces : last);
 		}
-		emit(at, end);
+		emit(text.substr(at, end - at));
 		at = end;
 	}
 }

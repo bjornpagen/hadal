@@ -46,7 +46,6 @@ export struct [[nodiscard]] DecodeError {
 struct EncodeScratch {
 	Scratch bpe;
 	std::string run_bytes;
-	std::vector<char32_t> run;
 	std::vector<Kind> kinds;
 };
 
@@ -133,17 +132,15 @@ private:
 	explicit Tokenizer(Tables tables) : tables_{std::move(tables)}, fast_kinds_{build_fast_kinds(tables_.unicode)} {}
 
 	[[nodiscard]] auto append_run(EncodeScratch& scratch, std::string_view chunk) const -> std::optional<std::size_t> {
-		// Subsequent pieces grow geometrically even if a run spans many small chunks.
-		if (scratch.run.empty()) {
-			scratch.run.reserve(chunk.size());
-			scratch.kinds.reserve(chunk.size());
-		}
+		auto const start = scratch.run_bytes.size();
+		// Reuse the full allocation even when a malformed fragment consumes only a short prefix.
+		if (scratch.kinds.size() < start + chunk.size()) { scratch.kinds.resize(start + chunk.size()); }
+		auto const kinds = std::span{scratch.kinds}.subspan(start, chunk.size());
 		auto at = std::size_t{0};
 		while (at < chunk.size()) {
 			auto const byte = std::bit_cast<std::uint8_t>(chunk[at]);
 			if (byte < 0x80U) [[likely]] {
-				scratch.run.push_back(char32_t{byte});
-				scratch.kinds.push_back(fast_kinds_.at(byte));
+				kinds[at] = fast_kinds_.at(byte);
 				++at;
 				continue;
 			}
@@ -152,32 +149,16 @@ private:
 				return at;
 			}
 			auto const scalar = std::get<core::utf8::Scalar>(next);
-			scratch.run.push_back(scalar.value);
-			scratch.kinds.push_back(kind_of(tables_.unicode, fast_kinds_, scalar.value));
+			kinds[at] = kind_of(tables_.unicode, fast_kinds_, scalar.value);
+			std::ranges::fill(kinds.subspan(at + 1, scalar.length - 1), Kind::Continuation);
 			at += scalar.length;
 		}
 		return std::nullopt;
 	}
 
 	auto flush(EncodeScratch& scratch, std::string_view last) const -> void {
-		if (scratch.run.empty()) {
-			return;
-		}
 		auto const all_bytes = scratch.run_bytes.empty() ? last : std::string_view{scratch.run_bytes.append(last)};
-		auto const ascii = scratch.run.size() == all_bytes.size();
-		auto byte_pos = std::size_t{0};
-		split(scratch.run, scratch.kinds, [&](std::size_t begin, std::size_t end) {
-			auto raw = std::string_view{};
-			if (ascii) {
-				raw = all_bytes.substr(begin, end - begin);
-			} else {
-				auto byte_len = std::size_t{0};
-				for (auto i = begin; i < end; ++i) {
-					byte_len += core::utf8::encoded_length(scratch.run[i]);
-				}
-				raw = all_bytes.substr(byte_pos, byte_len);
-				byte_pos += byte_len;
-			}
+		split(all_bytes, std::span{scratch.kinds}.first(all_bytes.size()), [&](std::string_view raw) {
 			// Qwen4 (`tiktoken` / `ignore_merges: true`) emits a pretokenized piece directly if it is in the vocabulary.
 			if (auto const direct = tables_.find_whole(raw)) {
 				scratch.bpe.ids.push_back(*direct);
@@ -185,10 +166,7 @@ private:
 				merge_word(tables_.merges, scratch.bpe, raw, tables_.byte_tokens);
 			}
 		});
-		core::invariant(ascii || byte_pos == all_bytes.size());
 		scratch.run_bytes.clear();
-		scratch.run.clear();
-		scratch.kinds.clear();
 	}
 
 	Tables tables_;
