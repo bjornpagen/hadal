@@ -132,15 +132,14 @@ prims_check_qwen4_nvlink_rope(Qwen4NvlinkRopeParams params) {
 	prims::rope::RotatedPair const turned = prims::rope::apply_pair(r_lo.cos + r_m.cos, r_hi.sin + r_m.sin, r_hi);
 	params.rope_out[tid] = turned.lo + turned.hi;
 
-	// Instantiate PeerTilePush<512>, poll_local_sentinel, and staggered_l2_prefetch.
 	if (tid == 0U) {
-		prims::nvlink::PeerTilePush<512U> const pusher = {
-		    .local_tile = params.local_tile,
-		    .peer_tile = params.peer_tile,
-		    .peer_flag = params.peer_flag,
-		};
-		[[maybe_unused]] prims::PeerDrained const drained = pusher.push(params.src_tile, params.generation);
-		prims::nvlink::staggered_l2_prefetch(params.next_hc_weights, 512U);
+		auto const reused = prims::policy<prims::Eviction::Last>();
+#pragma unroll
+		for (unsigned i = 0; i < 512U / sizeof(prims::Chunk); ++i) {
+			prims::nvlink::store_both(params.local_tile + i, params.peer_tile + i, params.src_tile[i], reused);
+		}
+		[[maybe_unused]] auto const drained = prims::nvlink::publish_ready(params.peer_flag, params.generation);
+		prims::prefetch_to_l2(params.next_hc_weights);
 		[[maybe_unused]] prims::PeerArrived const arrived = prims::nvlink::poll_local_sentinel(params.local_flag, params.generation);
 	}
 }

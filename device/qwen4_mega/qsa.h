@@ -64,8 +64,7 @@ __attribute__((device, always_inline)) inline void run_qsa_layer(MegaExec& exec,
 	}
 	exec.sync_grid(params.workspace);
 
-	for (unsigned row = exec.cta; row < params.active_rows; row += static_cast<unsigned>(persistent_ctas)) {
-		if (!row_is_active(params.active_row_mask, row)) { continue; }
+	if (unsigned const row = exec.cta; row < params.active_rows) {
 		unsigned const slot = params.row_slots[row], pos = params.row_positions[row];
 		qwen4::KvAddress const kv_addr = TrunkPool::resolve_address(params.block_tables, slot, pos);
 
@@ -100,16 +99,15 @@ __attribute__((device, always_inline)) inline void run_qsa_layer(MegaExec& exec,
 		return params.idx_k_pool + TrunkPool::idx_k_elem_offset(addr.phys_block, qsa_layer, addr.in_block / u_ic);
 	};
 	if (exec.cta == 0U && exec.warp == 0U) {
-		unsigned const slot_mask = qwen4::active_slot_mask(params.active_row_mask, params.row_slots, params.active_rows);
 		for (unsigned slot = 0U; slot < static_cast<unsigned>(model::slots); ++slot) {
-			if (((slot_mask >> slot) & 1U) == 0U) { continue; }
+			if (((params.slot_mask >> slot) & 1U) == 0U) { continue; }
 			float tail_reg[model::idx_compress_ratio][4];
 #pragma unroll
 			for (unsigned t = 0U; t < u_ic; ++t) {
 				qwen4::load_bf16_quad(params.idx_k_tail + TrunkPool::idx_k_tail_offset(slot, qsa_layer, t), exec.lane, once, tail_reg[t]);
 			}
 			for (unsigned row = 0U; row < params.active_rows; ++row) {
-				if (!row_is_active(params.active_row_mask, row) || params.row_slots[row] != slot) { continue; }
+				if (params.row_slots[row] != slot) { continue; }
 				unsigned const pos = params.row_positions[row], t_slot = pos % u_ic;
 				model::Count const raw_off = static_cast<model::Count>(row) * model::idx_head_dim;
 				float r[4];
@@ -138,7 +136,6 @@ __attribute__((device, always_inline)) inline void run_qsa_layer(MegaExec& exec,
 		struct IdxScoreShared { float q_idx[model::idx_q_heads][model::idx_head_dim]; };
 		auto& sh = arena_as<IdxScoreShared>(*exec.smem);
 		for (unsigned row = 0U; row < params.active_rows; ++row) {
-			if (!row_is_active(params.active_row_mask, row)) { continue; }
 			unsigned const slot = params.row_slots[row], total_blocks = params.row_positions[row] / u_ic;
 			if (total_blocks <= SelectedBlocks::capacity) { continue; }
 			model::Count const iq_row = static_cast<model::Count>(row) * idx_qk_dim;
@@ -160,15 +157,13 @@ __attribute__((device, always_inline)) inline void run_qsa_layer(MegaExec& exec,
 	}
 	exec.sync_grid(params.workspace);
 
-	for (unsigned row = exec.cta; row < params.active_rows; row += static_cast<unsigned>(persistent_ctas)) {
-		if (!row_is_active(params.active_row_mask, row)) { continue; }
+	if (unsigned const row = exec.cta; row < params.active_rows) {
 		AscendingBlockWriter writer{selected_blocks[row]};
 		unsigned const emitted = qwen4::select_top512_radix(
 		    arena_as<qwen4::RadixTop512Shared>(*exec.smem), idx_scores + static_cast<model::Count>(row) * qsa_max_compressed_blocks,
 		    params.row_positions[row] / static_cast<unsigned>(model::idx_compress_ratio), exec.tid, exec.warp, exec.lane, exec,
 		    [&] __attribute__((always_inline)) (unsigned out_idx, unsigned blk_id) { writer.write_verified_ascending(out_idx, blk_id); });
 		if (exec.tid == 0U) { writer.finish(emitted); }
-		exec.sync_cta();
 	}
 	exec.sync_grid(params.workspace);
 
@@ -185,7 +180,6 @@ __attribute__((device, always_inline)) inline void run_qsa_layer(MegaExec& exec,
 
 		for (unsigned work = exec.cta; work < total_splits; work += static_cast<unsigned>(persistent_ctas)) {
 			unsigned const row = work / static_cast<unsigned>(qsa_kv_splits), split = work % static_cast<unsigned>(qsa_kv_splits);
-			if (!row_is_active(params.active_row_mask, row)) { continue; }
 			unsigned const slot = params.row_slots[row], pos = params.row_positions[row];
 			SelectedBlocks const& sel = selected_blocks[row];
 			unsigned const completed_tokens = sel.size() * static_cast<unsigned>(model::idx_compress_ratio);
@@ -310,7 +304,6 @@ __attribute__((device, always_inline)) inline void run_qsa_layer(MegaExec& exec,
 	unsigned const total_heads = params.active_rows * static_cast<unsigned>(model::qsa_q_heads_per_card);
 	for (unsigned work = exec.cta; work < total_heads; work += static_cast<unsigned>(persistent_ctas)) {
 		unsigned const row = work / static_cast<unsigned>(model::qsa_q_heads_per_card), qh = work % static_cast<unsigned>(model::qsa_q_heads_per_card);
-		if (!row_is_active(params.active_row_mask, row)) { continue; }
 		model::Count const sb = (static_cast<model::Count>(row) * model::qsa_q_heads_per_card + qh) * qsa_kv_splits;
 		float const o_norm = qwen4::split_kv_online_merge<static_cast<unsigned>(qsa_kv_splits)>(
 		    [&] __attribute__((always_inline)) (unsigned s) -> float { return split_partials[sb + s].max_logit; },

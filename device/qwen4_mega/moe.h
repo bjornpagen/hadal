@@ -31,8 +31,7 @@ __attribute__((device, always_inline)) inline void run_router_topk(MegaExec& exe
 	auto const* const sub_in = ws_ptr<prims::Bf16>(params.workspace, mega_workspace.hc_sub_in);
 	auto* const topk_out = ws_ptr<RouterChoice>(params.workspace, mega_workspace.moe_router_topk);
 
-	for (unsigned row = exec.cta; row < params.active_rows; row += static_cast<unsigned>(persistent_ctas)) {
-		if (!row_is_active(params.active_row_mask, row)) { continue; }
+	if (unsigned const row = exec.cta; row < params.active_rows) {
 		aligned_ptr<prims::Chunk>(sh.x_bf16)[exec.tid] =
 		    prims::load(aligned_ptr<prims::Chunk>(sub_in + static_cast<model::Count>(row) * model::hidden) + exec.tid, reused);
 		exec.sync_cta();
@@ -50,7 +49,6 @@ __attribute__((device, always_inline)) inline void run_router_topk(MegaExec& exe
 				                                        .expert_id = expert_id, .weight = weight};
 			                                    });
 		}
-		exec.sync_cta();
 	}
 }
 
@@ -73,7 +71,6 @@ __attribute__((device, always_inline)) inline void moe_group_unique_det(MegaExec
 		// Top-8 never repeats an expert in a row. Its one lane owns the slot and one bit per routed row.
 		unsigned long long rows = 0ULL;
 		for (unsigned row = 0U; row < params.active_rows; ++row) {
-			if (!row_is_active(params.active_row_mask, row)) { continue; }
 #pragma unroll
 			for (unsigned k = 0U; k < static_cast<unsigned>(model::top_k_experts); ++k) {
 				if (topk[static_cast<model::Count>(row) * model::top_k_experts + k].expert_id == e) {
@@ -214,7 +211,7 @@ __attribute__((device, always_inline)) inline void run_moe_layer(MegaExec& exec,
 	qwen4::swiglu_range(gate_buf, up_buf, gate_buf, static_cast<model::Count>(total_pairs) * (model::moe_inter_per_card / 8), g_tid, g_stride);
 	qwen4::swiglu_range(shared_gate, shared_up, shared_gate, static_cast<model::Count>(params.active_rows) * (model::shared_inter_per_card / 8), g_tid, g_stride);
 	auto* const shared_gate_scalars = ws.template operator()<float>(mega_workspace.moe_shared_scalars);
-	if (exec.cta < params.active_rows && row_is_active(params.active_row_mask, exec.cta)) {
+	if (exec.cta < params.active_rows) {
 		struct SharedGateSmem { float warp_scratch[8]; };
 		auto& sh = arena_as<SharedGateSmem>(*exec.smem);
 		prims::Chunk const sgc = prims::load_constant(aligned_ptr<prims::Chunk>(w.shared_gate_vec) + exec.tid, once);
@@ -246,7 +243,6 @@ __attribute__((device, always_inline)) inline void run_moe_layer(MegaExec& exec,
 		auto* const local_part = ws.template operator()<prims::Bf16>(mega_workspace.sublayer_local_partial);
 		auto* const peer_base = ws_ptr<prims::Bf16>(params.peer_workspace, Tiles::inbox);
 		for (unsigned row = 0U; row < params.active_rows; ++row) {
-			if (!row_is_active(params.active_row_mask, row)) { continue; }
 			float const g_s = shared_gate_scalars[row];
 			model::Count const col_base = static_cast<model::Count>(tile) * nvlink_tile_cols + static_cast<model::Count>(exec.lane) * 8U;
 			model::Count const row_tile_off = static_cast<model::Count>(row) * model::hidden + static_cast<model::Count>(tile) * nvlink_tile_cols;
@@ -256,11 +252,8 @@ __attribute__((device, always_inline)) inline void run_moe_layer(MegaExec& exec,
 			    [&] __attribute__((always_inline)) (unsigned k) -> prims::Chunk {
 				    return prims::load(aligned_ptr<prims::Chunk>(slot_out + (static_cast<model::Count>(row) * model::top_k_experts + k) * model::hidden + col_base), reused);
 			    });
-			prims::nvlink::PeerTilePush<static_cast<unsigned>(nvlink_tile_bytes_m1)>{
-			    .local_tile = aligned_ptr<prims::Chunk>(local_part + row_tile_off),
-			    .peer_tile = aligned_ptr<prims::Chunk>(peer_base + row_tile_off),
-			    .peer_flag = nullptr}
-			    .store_local_and_peer_chunk(exec.lane, combined, reused);
+			prims::nvlink::store_both(aligned_ptr<prims::Chunk>(local_part + row_tile_off) + exec.lane,
+			                          aligned_ptr<prims::Chunk>(peer_base + row_tile_off) + exec.lane, combined, reused);
 		}
 		prims::sync_warp();
 		if (exec.lane == 0U) { Tiles::publish(exec, params); }

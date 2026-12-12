@@ -18,8 +18,8 @@ export using dm::AscendingBlockWriter, dm::DFlash2Tap, dm::GdnCommitParams, dm::
     dm::LmHeadException, dm::LmHeadRowMeta, dm::LmHeadWeights, dm::MegaParams, dm::MegaWeights, dm::MegaWorkspaceLayout,
     dm::MoeLayerWeights, dm::MoeRoutePair, dm::PleStorageFormat, dm::PleWeights, dm::QsaLayerWeights, dm::QsaSplitPartial, dm::RouterChoice,
     dm::SelectedBlocks, dm::df2_tap_slot, dm::gdn_commit_budget, dm::gdn_layer_index, dm::l2_line_bytes, dm::lm_head_mask_words_u32,
-    dm::lm_head_top_k, dm::mega_budget, dm::mega_workspace, dm::nvlink_prefetch_ctas, dm::nvlink_slots, dm::nvlink_tile_bytes_m1,
-    dm::nvlink_tile_bytes_max, dm::nvlink_tile_cols, dm::nvlink_tiles, dm::persistent_ctas, dm::qsa_kv_splits, dm::qsa_layer_index,
+    dm::lm_head_top_k, dm::mega_budget, dm::mega_workspace, dm::nvlink_slots, dm::nvlink_tile_bytes_m1,
+    dm::nvlink_tile_cols, dm::nvlink_tiles, dm::persistent_ctas, dm::qsa_kv_splits, dm::qsa_layer_index,
     dm::qsa_max_compressed_blocks, dm::row_is_active;
 
 constexpr char qwen4_mega_text[] = {

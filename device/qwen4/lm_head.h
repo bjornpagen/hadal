@@ -319,21 +319,20 @@ screen_and_rescore_cta(LmHeadPlanes const& planes, ActElem const* h_smem, unsign
 }
 
 /** Cooperative CTA-0 NVLink4 top-K candidate exchange and deterministic merge across `num_slots` slots. */
-template<unsigned TopK, unsigned PushBytes>
+template<unsigned TopK>
 __attribute__((device, always_inline)) inline void
 nvlink_exchange_and_merge_topk_coop(sampling::Candidate* local_top, sampling::Candidate const* peer_top, sampling::Candidate* global_top, prims::Chunk* remote_peer,
                                     unsigned* peer_flag, unsigned const* local_flag, unsigned gen, unsigned num_slots, unsigned tid) {
 	constexpr unsigned slot_chunks = static_cast<unsigned>(TopK * sizeof(sampling::Candidate) / sizeof(prims::Chunk));
 	static_assert(TopK * sizeof(sampling::Candidate) % sizeof(prims::Chunk) == 0U);
 	auto* const loc_chunks = aligned_ptr<prims::Chunk>(local_top);
-	prims::nvlink::PeerTilePush<PushBytes> const pusher = {.local_tile = loc_chunks, .peer_tile = remote_peer, .peer_flag = peer_flag};
 	// Only proposed positions have candidates to send.
 	if (tid < num_slots * slot_chunks) {
-		pusher.store_peer_only_chunk(tid, prims::load(loc_chunks + tid, prims::policy<prims::Eviction::Last>()));
+		prims::store_peer(remote_peer + tid, prims::load(loc_chunks + tid, prims::policy<prims::Eviction::Last>()));
 	}
 	prims::sync_block();
 	if (tid == 0U) {
-		[[maybe_unused]] prims::PeerDrained const sent = pusher.publish(gen);
+		[[maybe_unused]] prims::PeerDrained const sent = prims::nvlink::publish_ready(peer_flag, gen);
 		[[maybe_unused]] prims::PeerArrived const arrived = prims::nvlink::poll_local_sentinel(local_flag, gen);
 		for (unsigned s = 0U; s < num_slots; ++s) {
 			Count const off = static_cast<Count>(s) * TopK;
@@ -349,11 +348,9 @@ merge_top64_on_sampler(model::Card card, unsigned lane, sampling::Candidate cons
                        unsigned* flag, unsigned generation, sampling::Candidate* merged) {
 	static_assert(nvlink_top64_bytes == 32U * sizeof(prims::Chunk));
 	if (card == model::Card::One) {
-		prims::nvlink::PeerTilePush<nvlink_top64_bytes> const push{
-		    .local_tile = nullptr, .peer_tile = aligned_ptr<prims::Chunk>(inbox), .peer_flag = flag};
-		push.store_peer_only_chunk(lane, aligned_ptr<prims::Chunk>(local_smem)[lane]);
+		prims::store_peer(aligned_ptr<prims::Chunk>(inbox) + lane, aligned_ptr<prims::Chunk>(local_smem)[lane]);
 		prims::sync_warp();
-		if (lane == 0U) { [[maybe_unused]] auto const sent = push.publish(generation); }
+		if (lane == 0U) { [[maybe_unused]] auto const sent = prims::nvlink::publish_ready(flag, generation); }
 	} else if (lane == 0U) {
 		[[maybe_unused]] auto const arrived = prims::nvlink::poll_local_sentinel(flag, generation);
 		merge_sorted_topk<lm_head_top_k_bound>(merged, local_smem, inbox);

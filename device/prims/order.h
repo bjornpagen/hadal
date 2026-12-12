@@ -187,6 +187,15 @@ struct EpochReader {
 	}
 };
 
+// One weak 128-bit write per chunk. The designated publisher releases the tile after the participating lanes converge.
+__attribute__((device, always_inline)) inline void store_peer(Chunk* destination, Chunk value) {
+	static_assert(ptx_isa >= 74 && sm >= 80);
+	asm volatile("st.global.v4.u32 [%0], {%1, %2, %3, %4};"
+	             :
+	             : "l"(destination), "r"(value.word[0]), "r"(value.word[1]), "r"(value.word[2]), "r"(value.word[3])
+	             : "memory");
+}
+
 /**
  * This card's receive slots in the peer's memory and the peer's flag for them. It can only be stored to: the peer
  * never pulls, and this card never reads across the link.
@@ -197,10 +206,7 @@ struct PeerOutbox {
 
 	/** A weak store of one chunk into slot `index`; ordered for the peer by the next `publish`. */
 	__attribute__((device)) void push(unsigned index, Chunk value) const {
-		asm volatile("st.global.v4.u32 [%0], {%1, %2, %3, %4};"
-		             :
-		             : "l"(slots + index), "r"(value.word[0]), "r"(value.word[1]), "r"(value.word[2]), "r"(value.word[3])
-		             : "memory");
+		store_peer(slots + index, value);
 	}
 
 	/** Releases every chunk this thread pushed, as item `epoch`. */

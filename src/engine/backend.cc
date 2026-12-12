@@ -821,6 +821,7 @@ export [[nodiscard]] auto launch_card_decode(DeviceHardware& hw, model::Card car
 	auto const ws_base = hw.workspace_slabs[idx].address();
 	auto const peer_ws = hw.workspace_slabs[peer_idx].address();
 
+	auto mega = qwen4_mega::MegaParams{};
 	auto token_ids = std::vector<std::uint32_t>{};
 	auto row_slots = std::vector<std::uint32_t>{};
 	auto row_positions = std::vector<std::uint32_t>{};
@@ -840,6 +841,7 @@ export [[nodiscard]] auto launch_card_decode(DeviceHardware& hw, model::Card car
 		auto const slot = core::narrow<std::size_t>(r.row.slot.index());
 		if (r.logprobs == json::Logprobs::On) { any_logprobs = json::Logprobs::On; }
 		rules[slot] = r.row.rule;
+		mega.slot_mask |= 1U << slot;
 		penalties[slot] = static_cast<float>(r.presence_penalty);
 		if (r.presence_penalty > 0.0 && !r.presence_bitsets[idx].empty()) {
 			any_presence = true;
@@ -871,10 +873,6 @@ export [[nodiscard]] auto launch_card_decode(DeviceHardware& hw, model::Card car
 		                               std::as_bytes(std::span{grammar})); !ok) { return ok; }
 	}
 
-	auto const active_rows = core::narrow<unsigned>(token_ids.size());
-	auto const active_mask =
-	    active_rows >= 64U ? ~std::uint64_t{0} : (active_rows == 0U ? std::uint64_t{0} : ((std::uint64_t{1} << active_rows) - 1ULL));
-
 	if (auto const ok = stage_and_upload(hw, idx, stream, device_state_layout.token_ids, control_staging_layout.token_ids,
 	                                     std::as_bytes(std::span{token_ids})); !ok) { return ok; }
 	if (auto const ok = stage_and_upload(hw, idx, stream, device_state_layout.row_slots, control_staging_layout.row_slots,
@@ -886,7 +884,6 @@ export [[nodiscard]] auto launch_card_decode(DeviceHardware& hw, model::Card car
 	if (auto const ok = stage_and_upload(hw, idx, stream, device_state_layout.presence_penalties,
 	                                     control_staging_layout.presence_penalties, std::as_bytes(std::span{penalties})); !ok) { return ok; }
 
-	auto mega = qwen4_mega::MegaParams{};
 	bind_device(mega.weights, st_base + device_state_layout.mega_weights);
 	bind_device(mega.workspace, ws_base);
 	bind_device(mega.peer_workspace, peer_ws);
@@ -902,8 +899,7 @@ export [[nodiscard]] auto launch_card_decode(DeviceHardware& hw, model::Card car
 	bind_device(mega.token_ids, st_base + device_state_layout.token_ids);
 	bind_device(mega.row_slots, st_base + device_state_layout.row_slots);
 	bind_device(mega.row_positions, st_base + device_state_layout.row_positions);
-	mega.active_row_mask = active_mask;
-	mega.active_rows = active_rows;
+	mega.active_rows = core::narrow<unsigned>(token_ids.size());
 	bind_device(mega.grammar_mask, masked ? st_base + device_state_layout.grammar_mask : driver::CUdeviceptr{0});
 	bind_device(mega.presence_bitsets, any_presence ? st_base + device_state_layout.presence_bitsets : driver::CUdeviceptr{0});
 	bind_device(mega.presence_penalties, st_base + device_state_layout.presence_penalties);

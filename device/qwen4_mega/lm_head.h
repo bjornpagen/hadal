@@ -21,7 +21,7 @@ token_presence_penalty(MegaParams const& params, unsigned row, unsigned slot, un
 	               (((params.presence_bitsets[static_cast<model::Count>(slot) * lm_head_mask_words_u32 + (local_r >> 5U)] >> (local_r & 31U)) &
 	                 1U) != 0U);
 	// The committed bitset covers the anchor. Each later row consumes one proposal before predicting the next.
-	for (unsigned i = row; !present && i > 0U && row_is_active(params.active_row_mask, i - 1U) && params.row_slots[i - 1U] == slot; --i) {
+	for (unsigned i = row; !present && i > 0U && params.row_slots[i - 1U] == slot; --i) {
 		present = params.token_ids[i] == global_tok;
 	}
 	return present ? params.presence_penalties[slot] : 0.0F;
@@ -37,7 +37,6 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 		sampling::Survivors target_surv, draft_surv, residual_surv;
 		sampling::Rule rule_smem;
 		double norm_l1[row_tile], norm_l2[row_tile];
-		unsigned tile_rows[row_tile];
 	};
 	auto& sh = arena_as<LmHeadShared>(*exec.smem);
 	auto const [once, reused] = qwen4::policies();
@@ -54,11 +53,11 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 	auto* const merged_top64_buf = ws.template operator()<sampling::Candidate>(mega_workspace.lm_head_merged_top64);
 	auto* const threshold_buf = ws.template operator()<float>(mega_workspace.lm_head_threshold);
 
-	auto publish_tile_to_grid = [&] __attribute__((always_inline)) (unsigned nb) {
+	auto publish_tile_to_grid = [&] __attribute__((always_inline)) (unsigned base, unsigned nb) {
 		if (exec.tid == 0U) {
 			for (unsigned b = 0U; b < nb; ++b) {
 				qwen4::reduce_cta_topk<top_k>(sh.cta_top64, sh.tmp_top64, &sh.warp_top64[b][0][0], 8U);
-				sampling::Candidate* const dst = cta_top64_buf + (static_cast<model::Count>(exec.cta) * model::max_verify_rows + sh.tile_rows[b]) * lm_head_top_k;
+				sampling::Candidate* const dst = cta_top64_buf + (static_cast<model::Count>(exec.cta) * model::max_verify_rows + base + b) * lm_head_top_k;
 				for (unsigned i = 0U; i < top_k; ++i) { dst[i] = sh.cta_top64[i]; }
 			}
 		}
@@ -83,19 +82,12 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 	unsigned const total_warps = static_cast<unsigned>(persistent_ctas) * 8U, global_warp = exec.cta * 8U + exec.warp;
 	bool const use_screened_fast = params.grammar_mask == nullptr;
 
-	for (unsigned cursor = 0U; cursor < params.active_rows;) {
-		unsigned nb = 0U;
-		while (cursor < params.active_rows && nb < row_tile) {
-			if (unsigned const r = cursor++; row_is_active(params.active_row_mask, r)) {
-				if (exec.tid == 0U) { sh.tile_rows[nb] = r; }
-				++nb;
-			}
-		}
-		if (nb == 0U) { break; }
-		exec.sync_cta();
+	// Other CTAs can publish the next tile while CTA 0 is still reducing this one. Keep full row offsets.
+	for (unsigned base = 0U; base < params.active_rows; base += row_tile) {
+		unsigned const remaining = params.active_rows - base, nb = remaining < row_tile ? remaining : row_tile;
 
 		for (unsigned b = 0U; b < nb; ++b) {
-			unsigned const row = sh.tile_rows[b];
+			unsigned const row = base + b;
 			float hv[8];
 			qwen4::unpack_chunk_only(prims::load(aligned_ptr<prims::Chunk>(h_final + static_cast<model::Count>(row) * model::hidden) + exec.tid, reused), hv);
 #pragma unroll
@@ -126,7 +118,7 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 #pragma unroll
 					for (unsigned b = 0U; b < row_tile; ++b) {
 						if (b >= nb) { break; }
-						unsigned const row = sh.tile_rows[b];
+						unsigned const row = base + b;
 						float approx = -__builtin_inff(), upper = -__builtin_inff();
 						qwen4::compute_sound_screen_bounds(qsum[b], meta, sh.norm_l1[b], sh.norm_l2[b],
 						                                   token_presence_penalty(params, row, params.row_slots[row], local_r, global_tok), approx, upper);
@@ -136,11 +128,11 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 				}
 			}
 			exec.sync_cta();
-			publish_tile_to_grid(nb);
+			publish_tile_to_grid(base, nb);
 
 			if (exec.cta == 0U) {
 				for (unsigned b = 0U; b < nb; ++b) {
-					unsigned const row = sh.tile_rows[b], slot = params.row_slots[row];
+					unsigned const row = base + b, slot = params.row_slots[row];
 					reduce_all_ctas_row(row);
 					float min_seed = __builtin_inff();
 					for (unsigned s_idx = exec.warp; s_idx < top_k; s_idx += 8U) {
@@ -163,7 +155,7 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 			exec.broadcast_from_cta0(params.workspace);
 
 			for (unsigned b = 0U; b < nb; ++b) {
-				unsigned const row = sh.tile_rows[b], slot = params.row_slots[row];
+				unsigned const row = base + b, slot = params.row_slots[row];
 				float const* const upper_row = row_upper + b * model::vocab_per_card;
 				float const tau = threshold_buf[b];
 				for (unsigned i = exec.lane; i < top_k; i += 32U) { sh.warp_top64[b][exec.warp][i] = qwen4::padding; }
@@ -178,7 +170,7 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 			}
 		} else {
 			for (unsigned b = 0U; b < nb; ++b) {
-				unsigned const row = sh.tile_rows[b], slot = params.row_slots[row];
+				unsigned const row = base + b, slot = params.row_slots[row];
 				unsigned const* const mask_row = params.grammar_mask + static_cast<model::Count>(row) * lm_head_mask_words_u32;
 				for (unsigned g = global_warp; g < static_cast<unsigned>(lm_head_mask_words_u32); g += total_warps) {
 					for (unsigned m = prims::broadcast(exec.lane == 0U ? prims::load_word(mask_row + g, once) : 0U, 0U); m != 0U; m &= m - 1U) {
@@ -192,10 +184,10 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 			}
 		}
 
-		publish_tile_to_grid(nb);
+		publish_tile_to_grid(base, nb);
 		if (exec.cta == 0U) {
 			for (unsigned b = 0U; b < nb; ++b) {
-				unsigned const row = sh.tile_rows[b];
+				unsigned const row = base + b;
 				reduce_all_ctas_row(row);
 				// Consecutive tiles advance the same sentinel. A later publication also covers every earlier row in its own inbox.
 				unsigned const generation = static_cast<unsigned>(exec.gpu_epoch * model::max_verify_rows + row);
@@ -248,10 +240,9 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 		}
 	};
 	for (unsigned first = 0U; first < params.active_rows;) {
-		if (!row_is_active(params.active_row_mask, first)) { ++first; continue; }
 		unsigned const slot = params.row_slots[first];
 		unsigned end = first + 1U;
-		while (end < params.active_rows && row_is_active(params.active_row_mask, end) && params.row_slots[end] == slot) { ++end; }
+		while (end < params.active_rows && params.row_slots[end] == slot) { ++end; }
 		sh.rule_smem = params.sampling_rules[slot];
 		params.settled_out[slot] = settle(first, end);
 		first = end;

@@ -17,19 +17,10 @@ namespace prims = engine::device::prims;
 namespace {
 
 __attribute__((device, always_inline)) void load_embeddings_to_hc(mega::MegaExec& exec, mega::MegaParams const& params) {
-	auto const reused = prims::policy<prims::Eviction::Last>();
-	auto* const h_stream = mega::ws_ptr<prims::Bf16>(params.workspace, mega::mega_workspace.hc_stream);
-	for (unsigned row = exec.cta; row < params.active_rows; row += static_cast<unsigned>(mega::persistent_ctas)) {
-		prims::Bf16* const dst_row = h_stream + static_cast<model::Count>(row) * model::hc_hidden;
-		if (mega::row_is_active(params.active_row_mask, row)) {
-			engine::device::qwen4::embed_hc_broadcast_row(params.embed_tokens, params.token_ids[row], dst_row, exec.tid);
-		} else {
-			prims::Chunk const zero = {.word = {0U, 0U, 0U, 0U}};
-#pragma unroll
-			for (unsigned c = 0U; c < static_cast<unsigned>(model::hc_count); ++c) {
-				prims::store(mega::aligned_ptr<prims::Chunk>(dst_row + static_cast<model::Count>(c) * model::hidden) + exec.tid, zero, reused);
-			}
-		}
+	if (unsigned const row = exec.cta; row < params.active_rows) {
+		auto* const h_stream = mega::ws_ptr<prims::Bf16>(params.workspace, mega::mega_workspace.hc_stream);
+		auto* const dst_row = h_stream + static_cast<model::Count>(row) * model::hc_hidden;
+		engine::device::qwen4::embed_hc_broadcast_row(params.embed_tokens, params.token_ids[row], dst_row, exec.tid);
 	}
 	exec.sync_grid(params.workspace);
 }
@@ -69,8 +60,7 @@ __attribute__((device, always_inline)) void run_mega_step(mega::MegaParams const
 		mega::moe::run_moe_layer<ExpertDecoder, DenseDecoder>(exec, params, layer);
 
 		if (layer == 0U) {
-			mega::hc::post_inject_only<mega::Sublayer::Moe>(exec, params.workspace, params.active_rows, params.weights->ple.w_key,
-			                               model::hc_hidden * model::hidden * sizeof(prims::Bf16));
+			mega::hc::post_inject_ple(exec, params);
 		} else if (layer + 1U < static_cast<unsigned>(model::layers)) {
 			int const next_tap = mega::df2_tap_slot(layer + 1U);
 			if (next_tap >= 0) {

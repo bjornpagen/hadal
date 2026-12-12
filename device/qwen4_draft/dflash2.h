@@ -597,7 +597,8 @@ __attribute__((device, always_inline)) inline void hadal_dflash2_draft_block8_im
 		// The top-16 merge and each dependent selector slot publish to the same monotonic sentinel.
 		unsigned const first = params.nvlink_generation * static_cast<unsigned>(1U + df2_mask_slots);
 		constexpr unsigned top_bytes = static_cast<unsigned>(df2_mask_slots * df2_sel_topk * sizeof(sampling::Candidate));
-		qwen4::nvlink_exchange_and_merge_topk_coop<static_cast<unsigned>(df2_sel_topk), top_bytes>(
+		static_assert(top_bytes <= df2_draft_budget.threads * sizeof(prims::Chunk));
+		qwen4::nvlink_exchange_and_merge_topk_coop<static_cast<unsigned>(df2_sel_topk)>(
 		    local_top16, ws.template operator()<sampling::Candidate>(df2_workspace.peer_top16), global_top16, remote_top16, remote_flag,
 		    local_flag, first, draft_k, tid);
 
@@ -632,11 +633,15 @@ __attribute__((device, always_inline)) inline void hadal_dflash2_draft_block8_im
 			if (tid == 0U) {
 				constexpr unsigned bytes = static_cast<unsigned>(df2_sel_topk * sizeof(float));
 				Count const off = static_cast<Count>(slot) * df2_sel_topk;
-				prims::nvlink::PeerTilePush<bytes> const push = {
-				    .local_tile = nullptr, .peer_tile = ws_ptr<prims::Chunk>(params.peer_workspace, df2_workspace.peer_bilinear + off * sizeof(float)),
-				    .peer_flag = remote_flag};
+				static_assert(bytes % sizeof(prims::Chunk) == 0);
+				auto* const peer = ws_ptr<prims::Chunk>(params.peer_workspace, df2_workspace.peer_bilinear + off * sizeof(float));
+				auto const* const local = aligned_ptr<prims::Chunk>(local_bilinear);
+#pragma unroll
+				for (unsigned i = 0; i < bytes / sizeof(prims::Chunk); ++i) {
+					prims::store_peer(peer + i, prims::load(local + i, prims::policy<prims::Eviction::Last>()));
+				}
 				unsigned const phase = first + 1U + slot;
-				[[maybe_unused]] auto const drained = push.push_peer_only(aligned_ptr<prims::Chunk>(local_bilinear), phase);
+				[[maybe_unused]] auto const drained = prims::nvlink::publish_ready(remote_flag, phase);
 				[[maybe_unused]] auto const arrived = prims::nvlink::poll_local_sentinel(local_flag, phase);
 				auto energy = [&] __attribute__((always_inline)) (unsigned c) -> sampling::Candidate {
 					auto const cand = cands[c];

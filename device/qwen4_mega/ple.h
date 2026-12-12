@@ -29,7 +29,7 @@ __attribute__((device, always_inline)) inline void run_ple_engram(MegaExec& exec
 	auto* const h_stream = ws.template operator()<prims::Bf16>(mega_workspace.hc_stream);
 	PleWeights const& w = params.weights->ple;
 
-	for (unsigned row = exec.cta; row < params.active_rows; row += static_cast<unsigned>(persistent_ctas)) {
+	if (unsigned const row = exec.cta; row < params.active_rows) {
 		qwen4::ple_unpack_row(params.ple_staging_host, staging_bf16 + static_cast<model::Count>(row) * model::hidden, row,
 		                      params.ple_format, params.ple_weight_scale, exec.tid);
 	}
@@ -66,9 +66,8 @@ __attribute__((device, always_inline)) inline void run_ple_engram(MegaExec& exec
 			w0[k] = load_bf16_at(w.conv_weight, static_cast<model::Count>(2U * ch_pair) * model::ple_conv_k + k, once);
 			w1[k] = load_bf16_at(w.conv_weight, static_cast<model::Count>(2U * ch_pair + 1U) * model::ple_conv_k + k, once);
 		}
-		unsigned const slot_mask = qwen4::active_slot_mask(params.active_row_mask, params.row_slots, params.active_rows);
 		for (unsigned slot = 0U; slot < static_cast<unsigned>(model::slots); ++slot) {
-			if (((slot_mask >> slot) & 1U) == 0U) { continue; }
+			if (((params.slot_mask >> slot) & 1U) == 0U) { continue; }
 			model::Count const st_base = static_cast<model::Count>(slot) * model::ple_conv_state_len * model::hc_hidden;
 			prims::Bf16x2 ring[model::ple_conv_state_len];
 #pragma unroll
@@ -76,8 +75,7 @@ __attribute__((device, always_inline)) inline void run_ple_engram(MegaExec& exec
 				ring[s] = load_bf16x2_at(params.ple_conv_states + st_base + s * model::hc_hidden, ch_pair, once);
 			}
 			for (unsigned row = 0U; row < params.active_rows; ++row) {
-				// Essential guard: padded/inactive rows never advance the register conv ring.
-				if (!row_is_active(params.active_row_mask, row) || params.row_slots[row] != slot) { continue; }
+				if (params.row_slots[row] != slot) { continue; }
 				model::Count const ro = static_cast<model::Count>(row) * model::hc_hidden;
 				prims::Bf16x2 const gv_p = load_bf16x2_at(gv_buf + ro, ch_pair, reused);
 				store_bf16x2_at(h_stream + ro, ch_pair,

@@ -199,9 +199,8 @@ __attribute__((device, always_inline)) inline void run_gdn_layer(MegaExec& exec,
 			w0[k] = load_bf16_at(w.conv_weight, static_cast<model::Count>(2U * pair) * model::gdn_conv_k + k, once);
 			w1[k] = load_bf16_at(w.conv_weight, static_cast<model::Count>(2U * pair + 1U) * model::gdn_conv_k + k, once);
 		}
-		unsigned const slot_mask = qwen4::active_slot_mask(params.active_row_mask, params.row_slots, params.active_rows);
 		for (unsigned slot = 0U; slot < static_cast<unsigned>(model::slots); ++slot) {
-			if (((slot_mask >> slot) & 1U) == 0U) { continue; }
+			if (((params.slot_mask >> slot) & 1U) == 0U) { continue; }
 			model::Count const st_base = (static_cast<model::Count>(slot) * model::gdn_layers + gdn_layer) * (model::gdn_conv_k - 1) * model::gdn_conv_channels_per_card;
 			float sa[3], sb[3];
 #pragma unroll
@@ -211,7 +210,7 @@ __attribute__((device, always_inline)) inline void run_gdn_layer(MegaExec& exec,
 				sb[s] = prims::widen_second(ps);
 			}
 			for (unsigned row = 0U; row < params.active_rows; ++row) {
-				if (!row_is_active(params.active_row_mask, row) || params.row_slots[row] != slot) { continue; }
+				if (params.row_slots[row] != slot) { continue; }
 				model::Count const rb = static_cast<model::Count>(row) * model::gdn_conv_channels_per_card;
 				prims::Bf16x2 const xp = load_bf16x2_at(qkv_raw + rb, pair, reused);
 				float const x0 = prims::widen_first(xp), x1 = prims::widen_second(xp);
@@ -226,7 +225,7 @@ __attribute__((device, always_inline)) inline void run_gdn_layer(MegaExec& exec,
 	exec.sync_grid(params.workspace);
 
 	constexpr float inv_sqrt_128 = 0.08838834764831845F;
-	for (unsigned row = exec.cta; row < params.active_rows; row += static_cast<unsigned>(persistent_ctas)) {
+	if (unsigned const row = exec.cta; row < params.active_rows) {
 		model::Count const rb = static_cast<model::Count>(row) * model::gdn_conv_channels_per_card;
 		for (unsigned is_k = 0U; is_k < 2U; ++is_k) {
 			model::Count const hoff = rb + (static_cast<model::Count>(is_k) * model::gdn_k_heads_per_card + exec.warp) * model::gdn_head_dim;
@@ -246,15 +245,13 @@ __attribute__((device, always_inline)) inline void run_gdn_layer(MegaExec& exec,
 		unsigned const vh = exec.cta, kh = vh / static_cast<unsigned>(model::gdn_v_heads_per_card / model::gdn_k_heads_per_card);
 		float const neg_exp_a_log = -prims::sfu::fast_exp(w.a_log[vh]), dt_bias_val = w.dt_bias[vh];
 		constexpr float inv_head_dim = 1.0F / static_cast<float>(model::gdn_head_dim);
-		unsigned const slot_mask = qwen4::active_slot_mask(params.active_row_mask, params.row_slots, params.active_rows);
 
 		for (unsigned slot = 0U; slot < static_cast<unsigned>(model::slots); ++slot) {
-			if (((slot_mask >> slot) & 1U) == 0U) { continue; }
+			if (((params.slot_mask >> slot) & 1U) == 0U) { continue; }
 			transfer_gdn_state_smem<StateTransfer::Load>(sh, params.gdn_states, slot, gdn_layer, vh, params.gdn_state_format, exec.warp, exec.lane);
-			exec.sync_cta();
 
 			for (unsigned row = 0U; row < params.active_rows; ++row) {
-				if (!row_is_active(params.active_row_mask, row) || params.row_slots[row] != slot) { continue; }
+				if (params.row_slots[row] != slot) { continue; }
 				model::Count const row_qkv = static_cast<model::Count>(row) * model::gdn_conv_channels_per_card;
 				if (exec.tid < static_cast<unsigned>(model::gdn_head_dim / 2)) {
 					model::Count const t2 = model::Count{2} * exec.tid;
@@ -272,10 +269,12 @@ __attribute__((device, always_inline)) inline void run_gdn_layer(MegaExec& exec,
 				float const decay = prims::sfu::fast_exp(neg_exp_a_log * prims::sfu::fast_softplus(ab_buf[ab_off + vh] + dt_bias_val));
 				float const beta = prims::sfu::fast_sigmoid(ab_buf[ab_off + model::gdn_v_heads_per_card + vh]);
 				if (exec.tid == 0U) { replay_ring[row].decay[vh] = decay; replay_ring[row].beta[vh] = beta; }
+				// In decode and replay this first row barrier publishes both the state load and the row inputs.
 				exec.sync_cta();
 				step_gdn_state_smem<GdnStepMode::StateAndOutput>(sh, decay, beta, exec.warp, exec.lane);
 				exec.sync_cta();
 
+				// Only the next step overwrites sh.out, after its input barrier has joined warp zero.
 				if (exec.warp == 0U) {
 					model::Count const z_off = (static_cast<model::Count>(row) * model::gdn_v_heads_per_card + vh) * model::gdn_head_dim;
 					float o[4], zv[4], nv[4], sq = 0.0F;
@@ -288,7 +287,6 @@ __attribute__((device, always_inline)) inline void run_gdn_layer(MegaExec& exec,
 					for (int i = 0; i < 4; ++i) { o[i] = o[i] * inv_rms * nv[i] * prims::sfu::fast_sigmoid(zv[i]); }
 					qwen4::store_bf16_quad(out_buf + z_off, exec.lane, o, reused);
 				}
-				exec.sync_cta();
 			}
 		}
 	}
@@ -298,7 +296,7 @@ __attribute__((device, always_inline)) inline void run_gdn_layer(MegaExec& exec,
 	    exec, params, out_buf, w.out_proj, w.out_scales);
 }
 
-/** Batched `ReplaySSM` commit: commits ONLY accepted tokens `0..accepted_rows-1` into GDN/PLE/Indexer persistent state. */
+/** accepted_rows bounds the mask. Shorter acceptances can leave holes before a later slot. */
 __attribute__((device, always_inline)) inline void run_gdn_replay_commit(GdnCommitParams const& params) {
 	auto& sh = prims::shared_layout<gdn_commit_budget, GdnRecurrentShared>();
 	unsigned const cta = prims::block(), tid = prims::thread_in_block(), warp = prims::warp_in_block(), lane = prims::lane();
@@ -313,7 +311,6 @@ __attribute__((device, always_inline)) inline void run_gdn_replay_commit(GdnComm
 		for (unsigned slot = 0U; slot < static_cast<unsigned>(model::slots); ++slot) {
 			if (((slot_mask >> slot) & 1U) == 0U) { continue; }
 			transfer_gdn_state_smem<StateTransfer::Load>(sh, params.gdn_states, slot, gdn_layer, vh, params.state_format, warp, lane);
-			prims::NamedBarrier<1, 8>::sync();
 			for (unsigned row = 0U; row < params.accepted_rows; ++row) {
 				if (!row_is_active(params.active_row_mask, row) || params.row_slots[row] != slot) { continue; }
 				GdnReplayEntry const& rec = replay_ring[row];

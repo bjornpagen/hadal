@@ -57,7 +57,7 @@ __attribute__((device, always_inline)) inline void nvlink_sync_and_hc_inject(uin
 		if (tid == 0U) {
 			[[maybe_unused]] prims::PeerDrained const drained = prims::nvlink::publish_ready(peer_flags + cta, phase);
 		}
-		return prims::nvlink::await_peer_cta(local_flags + cta, phase, tid, sync);
+		return prims::nvlink::await_peer_tiles_cta<1, 1>(local_flags + cta, phase, tid, sync);
 	};
 	auto const arrived = exchange(2U * generation);
 	for (uint32_t tok = cta; tok < count; tok += n_ctas) {
@@ -151,8 +151,8 @@ __attribute__((device, always_inline)) inline void run_hc_post_inject(PrefillHcI
 	auto const reused = prims::policy<prims::Eviction::Last>();
 	for (uint32_t tok = prims::block(); tok < params.chunk_tokens; tok += prims::grid_blocks()) {
 		model::Count const row_off = static_cast<model::Count>(tok) * model::hidden;
-		prims::PeerOutbox{.slots = qwen4::aligned_ptr<prims::Chunk>(params.peer_sub_out_dst + row_off), .flag = {.flag = nullptr}}.push(
-		    tid, prims::load(qwen4::aligned_ptr<prims::Chunk>(params.local_sub_out + row_off) + tid, reused));
+		prims::store_peer(qwen4::aligned_ptr<prims::Chunk>(params.peer_sub_out_dst + row_off) + tid,
+		                  prims::load(qwen4::aligned_ptr<prims::Chunk>(params.local_sub_out + row_off) + tid, reused));
 	}
 	organ_detail::nvlink_sync_and_hc_inject(params.chunk_tokens, params.tok_offset, params.nvlink_generation,
 	                                        params.local_sub_out, params.local_peer_rx, params.peer_flags, params.local_flags,
@@ -313,11 +313,8 @@ __attribute__((device, always_inline)) inline void run_moe_combine(PrefillMoeCom
 		    [&] __attribute__((always_inline)) (unsigned k) -> prims::Bf16 const* {
 			    return params.slot_out + (static_cast<model::Count>(tok) * model::top_k_experts + k) * model::hidden;
 		    });
-		auto* const loc_chunks = qwen4::aligned_ptr<prims::Chunk>(params.local_out + row_off);
-		prims::nvlink::PeerTilePush<4096U>{.local_tile = loc_chunks,
-		                                   .peer_tile = qwen4::aligned_ptr<prims::Chunk>(params.peer_out_dst + row_off),
-		                                   .peer_flag = params.peer_flags + cta}
-		    .store_local_and_peer_chunk(tid, out_c, reused);
+		prims::nvlink::store_both(qwen4::aligned_ptr<prims::Chunk>(params.local_out + row_off) + tid,
+		                          qwen4::aligned_ptr<prims::Chunk>(params.peer_out_dst + row_off) + tid, out_c, reused);
 	}
 	organ_detail::nvlink_sync_and_hc_inject(params.sub_tokens, params.tok_offset, params.nvlink_generation,
 	                                        params.local_out, params.local_peer_rx, params.peer_flags, params.local_flags,

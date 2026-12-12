@@ -52,13 +52,6 @@ inline constexpr model::Count l2_line_bytes = qwen4::l2_line_bytes;
 using model::nvlink_tiles, model::nvlink_slots;
 inline constexpr model::Count nvlink_tile_cols = model::hidden / nvlink_tiles;
 inline constexpr model::Count nvlink_tile_bytes_m1 = nvlink_tile_cols * sizeof(prims::Bf16);
-inline constexpr model::Count nvlink_tile_bytes_max = model::max_verify_rows * nvlink_tile_cols * sizeof(prims::Bf16);
-
-// @limitKind provisional
-// @guards L2 prefetch concurrency during NVLink4 transit without saturating the GDDR6X memory controller.
-// @measure Profile 8, 12, 16, and 24 spare prefetch CTAs on 2x RTX 3090 NVLink4 under M=1 and M=8 decode.
-inline constexpr model::Count nvlink_prefetch_ctas = 16;
-
 // @limitKind provisional
 // @guards Split-KV parallelism vs merge overhead for <= 2,051 selected tokens across 82 persistent CTAs.
 // @measure Sweep 4, 8, and 16 KV splits at 16K..1M context on 2x RTX 3090.
@@ -76,7 +69,7 @@ inline constexpr model::Count qsa_max_compressed_blocks = model::max_positions /
 inline constexpr model::Count mma_tile_n = 8;
 
 static_assert(persistent_ctas == 82 && nvlink_tile_cols == 256 && nvlink_tile_bytes_m1 == 512 &&
-              nvlink_tiles + nvlink_prefetch_ctas <= persistent_ctas &&
+              nvlink_tiles <= persistent_ctas &&
               lm_head_mask_words_u32 == 3'880 && qsa_max_compressed_blocks == 262'144);
 
 struct alignas(128) GdnRecurrentShared {
@@ -289,6 +282,8 @@ static_assert(mega_workspace.total_bytes <= model::prefill_workspace.reduction_f
               mega_workspace.gdn_replay_ring % l2_line_bytes == 0 && mega_workspace.nvlink_peer_inbox % l2_line_bytes == 0 &&
               mega_workspace.lm_head_peer_top64 % l2_line_bytes == 0);
 
+static_assert(model::slots <= 8 * sizeof(unsigned) && model::max_verify_rows <= persistent_ctas);
+
 struct MegaParams {
 	MegaWeights const* weights;
 	unsigned char *workspace, *peer_workspace;
@@ -299,8 +294,8 @@ struct MegaParams {
 	void* kv_pool;
 	prims::Bf16 *idx_k_pool, *idx_k_tail;
 	unsigned const *block_tables, *token_ids, *row_slots, *row_positions;
-	unsigned long long active_row_mask;
-	unsigned active_rows;
+	// Verification packs every proposal behind its anchor. Only the slot indices can have gaps.
+	unsigned active_rows, slot_mask;
 	unsigned const *grammar_mask, *presence_bitsets;
 	float const* presence_penalties;
 	sampling::Rule const* sampling_rules;
@@ -432,8 +427,8 @@ struct Reduction {
 			prims::EpochReader<prims::Scope::Gpu>{.flag = local}.await(exec.gpu_epoch, prims::block_backoff);
 		}
 		auto const* const peer = ws_ptr<unsigned>(workspace, model::decode_flags.nvlink_tile_flags + flags);
-		return prims::nvlink::await_peer_tiles_cta<producers>(peer, stride / sizeof(unsigned), static_cast<unsigned>(exec.gpu_epoch),
-		                                                     exec.warp, exec.lane, exec);
+		return prims::nvlink::await_peer_tiles_cta<producers, stride / sizeof(unsigned)>(
+		    peer, static_cast<unsigned>(exec.gpu_epoch), exec.tid, exec);
 	}
 };
 
@@ -666,11 +661,8 @@ warp_specialized_dense_gemm_and_nvlink_push(MegaExec& exec, MegaParams const& pa
 			                             [&] __attribute__((always_inline)) (unsigned tok, unsigned half_c, prims::Chunk out_c) {
 				                             model::Count const off =
 				                                 static_cast<model::Count>(tok) * model::hidden + out_row_base + model::Count{16} * cw;
-				                             prims::nvlink::PeerTilePush<32U>{
-				                                 .local_tile = aligned_ptr<prims::Chunk>(local_base + off),
-				                                 .peer_tile = aligned_ptr<prims::Chunk>(peer_base + off),
-				                                 .peer_flag = nullptr}
-				                                 .store_local_and_peer_chunk(half_c, out_c, reused);
+				                             prims::nvlink::store_both(aligned_ptr<prims::Chunk>(local_base + off) + half_c,
+				                                                       aligned_ptr<prims::Chunk>(peer_base + off) + half_c, out_c, reused);
 			                             });
 		    });
 	}

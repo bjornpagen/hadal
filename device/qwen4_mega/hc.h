@@ -25,7 +25,7 @@ __attribute__((device, always_inline)) inline void group_rmsnorm_4lane(MegaExec&
 	auto& sh = arena_as<NormShared>(*exec.smem);
 	auto const* const h_stream = ws_ptr<prims::Bf16>(workspace, mega_workspace.hc_stream);
 	auto* const hn_out = ws_ptr<prims::Bf16>(workspace, mega_workspace.hc_norm_scratch);
-	for (unsigned row = exec.cta; row < active_rows; row += static_cast<unsigned>(persistent_ctas)) {
+	if (unsigned const row = exec.cta; row < active_rows) {
 		model::Count const off = static_cast<model::Count>(row) * model::hc_hidden;
 		qwen4::hc_group_rmsnorm_4lane(h_stream + off, norm_weights, hn_out + off, nullptr, nullptr, sh.warp_scratch, exec.tid, exec);
 	}
@@ -143,10 +143,30 @@ __attribute__((device, always_inline)) inline void pre_mix(MegaExec& exec, unsig
 
 enum class PostInjectMode : unsigned char { InjectOnly = 0, InjectAndNorm = 1 };
 
-template<PostInjectMode Mode, Sublayer Layer>
+// Spare CTAs warm only the first ringful for each immediately runnable projection tile.
+// The remaining weights stream through cp.async as consumers return stages.
+template<prims::WeightTileDecoder Decoder, model::Count Rows, model::Count Cols>
+__attribute__((device, always_inline)) inline void
+prefetch_projection(prims::Chunk const* weights, unsigned spare_cta, unsigned tid) {
+	constexpr unsigned lines = prims::tile::unit_bytes / sizeof(prims::Line);
+	constexpr unsigned chunks = sizeof(prims::Line) / sizeof(prims::Chunk);
+	constexpr model::Count producers = ProducerRole::count, tile_rows = producers * prims::tile::mma_m;
+	constexpr model::Count row_tiles = Rows / tile_rows, running = row_tiles < persistent_ctas ? row_tiles : persistent_ctas;
+	constexpr unsigned per_tile = mma_ring_stages * lines;
+	constexpr model::Count hints = running * producers * per_tile;
+	static_assert(Rows % tile_rows == 0 && Cols % Decoder::tile_k_per_chunk == 0);
+	static_assert(mma_ring_stages <= prims::tile::k_chunks_of<Decoder>(Cols));
+	static_assert(hints <= (persistent_ctas - model::max_verify_rows) * mega_threads);
+	unsigned const id = spare_cta * mega_threads + tid;
+	if (id < hints) {
+		prims::prefetch_to_l2(weights + prims::tile::chunk_index<Decoder>(id / per_tile, (id % per_tile) / lines, (id % lines) * chunks, Cols));
+	}
+}
+
+template<PostInjectMode Mode, Sublayer Layer, prims::WeightTileDecoder Decoder>
 __attribute__((device, always_inline)) inline void
 nvlink_reduce_inject_and_prefetch(MegaExec& exec, unsigned char* workspace, prims::Bf16 const* next_norm,
-                                  unsigned active_rows, void const* prefetch_addr, model::Count prefetch_bytes) {
+                                  unsigned active_rows, prims::Chunk const* weights) {
 	struct NormShared { float warp_scratch[32]; };
 	using Tiles = Reduction<Layer>;
 	auto const* const local_part = ws_ptr<prims::Bf16>(workspace, mega_workspace.sublayer_local_partial);
@@ -154,10 +174,6 @@ nvlink_reduce_inject_and_prefetch(MegaExec& exec, unsigned char* workspace, prim
 	auto* const h_stream = ws_ptr<prims::Bf16>(workspace, mega_workspace.hc_stream);
 	auto const* const inj_buf = ws_ptr<float>(workspace, mega_workspace.hc_inj);
 
-	unsigned const prefetch_begin = active_rows < persistent_ctas ? active_rows : static_cast<unsigned>(persistent_ctas);
-	unsigned const prefetch_end = prefetch_begin + static_cast<unsigned>(nvlink_prefetch_ctas) <= static_cast<unsigned>(persistent_ctas)
-	                                  ? prefetch_begin + static_cast<unsigned>(nvlink_prefetch_ctas)
-	                                  : static_cast<unsigned>(persistent_ctas);
 	if (exec.cta < active_rows) {
 		prims::PeerArrived const arrived = Tiles::await(exec, workspace);
 		model::Count const y_off = static_cast<model::Count>(exec.cta) * model::hidden, h_off = static_cast<model::Count>(exec.cta) * model::hc_hidden;
@@ -170,32 +186,25 @@ nvlink_reduce_inject_and_prefetch(MegaExec& exec, unsigned char* workspace, prim
 			                                   h_stream + h_off, ws_ptr<prims::Bf16>(workspace, mega_workspace.hc_norm_scratch) + h_off,
 			                                   arena_as<NormShared>(*exec.smem).warp_scratch, exec.tid, exec);
 		}
-	} else if (exec.cta >= prefetch_begin && exec.cta < prefetch_end && prefetch_addr != nullptr) {
-		model::Count const slice = prefetch_bytes / (prefetch_end - prefetch_begin);
-		if (exec.tid == 0U && slice >= l2_line_bytes) {
-			/* SAFETY: caller guarantees [prefetch_addr, prefetch_addr + prefetch_bytes) is a valid weight tensor. */
-			prims::nvlink::staggered_l2_prefetch(
-			    static_cast<unsigned char const*>(prefetch_addr) + static_cast<model::Count>(exec.cta - prefetch_begin) * slice, slice);
-		}
+	} else if constexpr (Mode == PostInjectMode::InjectOnly) {
+		prefetch_projection<Decoder, model::hc_hidden, model::hidden>(weights, exec.cta - active_rows, exec.tid);
+	} else {
+		prefetch_projection<Decoder, model::hc_lowrank, model::hc_hidden>(weights, exec.cta - active_rows, exec.tid);
 	}
 	exec.sync_grid(workspace);
 }
 
-template<Sublayer Layer>
-__attribute__((device, always_inline)) inline void post_inject_only(MegaExec& exec, unsigned char* workspace,
-                                                                    unsigned active_rows, void const* prefetch_addr,
-                                                                    model::Count prefetch_bytes) {
-	nvlink_reduce_inject_and_prefetch<PostInjectMode::InjectOnly, Layer>(exec, workspace, nullptr, active_rows,
-	                                                                          prefetch_addr, prefetch_bytes);
+__attribute__((device, always_inline)) inline void post_inject_ple(MegaExec& exec, MegaParams const& params) {
+	nvlink_reduce_inject_and_prefetch<PostInjectMode::InjectOnly, Sublayer::Moe, prims::Bf16Tile>(
+	    exec, params.workspace, nullptr, params.active_rows, params.weights->ple.w_key);
 }
 
 template<prims::WeightTileDecoder DenseDecoder, DFlash2Tap TapMode, HcInjectMode InjectMode, Sublayer Layer>
 __attribute__((device, always_inline)) inline void fused_inject_and_pre_mix(MegaExec& exec, unsigned char* workspace,
                                                                             HcWeights const& next_hc,
                                                                             unsigned active_rows, int tap_slot, prims::Bf16* sub_in_out) {
-	constexpr model::Count w_down_bytes = model::hc_lowrank * model::hc_hidden * static_cast<model::Count>(DenseDecoder::bits_per_element) / 8;
-	nvlink_reduce_inject_and_prefetch<PostInjectMode::InjectAndNorm, Layer>(exec, workspace, next_hc.norm, active_rows,
-	                                                                             next_hc.w_down, w_down_bytes);
+	nvlink_reduce_inject_and_prefetch<PostInjectMode::InjectAndNorm, Layer, DenseDecoder>(
+	    exec, workspace, next_hc.norm, active_rows, next_hc.w_down);
 	mix_from_normalized<DenseDecoder, TapMode, InjectMode>(exec, workspace, next_hc, active_rows, tap_slot, sub_in_out);
 }
 
