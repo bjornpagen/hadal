@@ -192,7 +192,7 @@ ledger = {"schema_version": 1, "timestamp_utc": stamp, "status": overall, "tier"
 (out_dir / "ledger.json").write_text(json.dumps(ledger, indent=2) + "\n", encoding="utf-8")
 
 md = [f"# Qwen4-35B-A3B M5 World-Record Ledger ({stamp})", "", f"- **Verdict:** `{overall}` (failures={failures}, skipped={skipped})",
-      f"- **Tier:** Tier {tier}", f"- **Server:** `{server}` (`{model}`)", "", "| Stage | Status | Key Metric | PLAN.md Target |", "|---|---|---|---|"]
+      f"- **Tier:** Tier {tier}", f"- **Server:** `{server}` (`{model}`)", "", "| Stage | Status | Key Metric | Target |", "|---|---|---|---|"]
 for st in stages:
     name, status, data = st["stage"], st["status"], st["data"] or {}
     metric = "—"

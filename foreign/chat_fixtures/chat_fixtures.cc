@@ -6,7 +6,7 @@ import std;
 namespace engine::chat_fixtures {
 
 // Generated once from Hugging Face transformers and tokenizers over the checkpoint's chat template, response template
-// and tokenizer.json; data/chat/README.md records how and describes each file.
+// and tokenizer.json.
 constexpr char render_cases[] = {
 #embed "render.json"
 };

@@ -5,8 +5,7 @@ import std;
 
 namespace engine::tokenizer_fixtures {
 
-// Generated once from Hugging Face tokenizers over the checkpoint's tokenizer.json; data/tokenizer/README.md
-// records how and describes the layout.
+// Generated once from Hugging Face tokenizers over the checkpoint's tokenizer.json.
 constexpr unsigned char encode_cases[] = {
 #embed "encode.fix"
 };

@@ -7,7 +7,7 @@
 
 - **Zero Python. Zero PyTorch. Zero CUDA SDK headers at build time. Zero NCCL.**
 - **Pure C++26 named modules** (`import std`), **`-fno-exceptions -fno-rtti`**, **`stdexec`** sender/receiver orchestration, and **36 custom `sm_86` PTX 9.3 kernels** compiled directly by LLVM Clang 23 (`--cuda-device-only -nocudainc -nocudalib +ptx93`), `#embed`ded into the host binary, and JIT-loaded through `dlopen("libcuda.so.1")`.
-- **Zero runtime shape dispatch:** every tensor shape, TP2 split, MMA fragment bijection, 32-bank XOR swizzle, kernel schedule, and 24 GiB per-card VMM budget is proved at compile time (`consteval` / `static_assert`) and enforced across **683 unit/property/fuzz/exhaustive/compile-fail tests** + a **hard physical LOC cap (`82,545 / 83,500 LOC`)** wired into `ctest`.
+- **Zero runtime shape dispatch:** every tensor shape, TP2 split, MMA fragment bijection, 32-bank XOR swizzle, kernel schedule, and 24 GiB per-card VMM budget is proved at compile time (`consteval` / `static_assert`) and enforced across **683 unit/property/fuzz/exhaustive/compile-fail tests** + a **hard physical LOC cap (`82,544 / 83,500 LOC`)** wired into `ctest`.
 
 ---
 
@@ -296,20 +296,20 @@ Writing an engine on macOS without a GPU forces ruthless static proofs, PTX insp
 
 `hadal` draws a hard line between **dialect code** (pure C++26 named modules: zero `#include`, zero macros, zero raw pointers, zero exceptions/RTTI, zero inheritance, zero `NOLINT`, `Result<T, E>` with exhaustive `Retry`, `[[nodiscard]]` everywhere) and **quarantine zones** (confined strictly to hardware, OS, and vendor C ABI seams). See [`AGENTS.md`](AGENTS.md) (symlinked at [`CLAUDE.md`](CLAUDE.md)) for the full law and [`PINS.md`](PINS.md) for pinned toolchain/workaround records.
 
-An aggressive Elon-Algorithm + template monomorphization pass cut the repository from **115,220 → 82,545 physical LOC (-28.4% net, ~39K LOC of duplication removed while adding all of Phase 5, proofs, bounded `logprobs`, and shared primitives)**, locked permanently by [`cmake/loc_gate.cmake`](cmake/loc_gate.cmake) inside `ctest`:
+An aggressive Elon-Algorithm + template monomorphization pass cut the repository from **115,220 → 82,544 physical LOC (-28.4% net, ~39K LOC of duplication removed while adding all of Phase 5, proofs, bounded `logprobs`, and shared primitives)**, locked permanently by [`cmake/loc_gate.cmake`](cmake/loc_gate.cmake) inside `ctest`:
 
 | Zone | Kind | Current LOC | Hard Cap (`loc_gate`) | Role |
 |---|---|---:|---:|---|
 | `src/` | dialect | `29,576` | `30,000` | Core modules: `bake`, `chat`, `cli`, `core`, `engine`, `grammar`, `handle`, `http` (server + `:client`), `json`, `kv`, `openai`, `ple`, `prefix`, `regex`, `safetensors`, `sampling`, `sched`, `sha256`, `spec`, `store`, `tokenizer` |
 | `tests/` | dialect | `22,894` | `23,200` | 683 unit, property, fuzz, exhaustive, death, compile-fail, & Qwen4 checkpoint tests (`engine.testing`) |
 | `device/` | quarantine | `15,063` | `15,500` | Single-source `model.h`, `prims/` PTX 9.3 primitives + `consteval` proofs, shared `qwen4/`, `qwen4_{mega,prefill,draft}/` |
-| `foreign/` | quarantine | `5,107` | `5,250` | Typed module adapters: `driver` (`dlopen libcuda.so.1`), `driver_double` (sparse 4 KiB VMM simulator), `exec` (`stdexec`), `simdjson`, `gtest`, `ptx`, `qwen4_{mega,prefill,draft}` |
+| `foreign/` | quarantine | `5,106` | `5,250` | Typed module adapters: `driver` (`dlopen libcuda.so.1`), `driver_double` (sparse 4 KiB VMM simulator), `exec` (`stdexec`), `simdjson`, `gtest`, `ptx`, `qwen4_{mega,prefill,draft}` |
 | `unsafe/` | quarantine | `3,169` | `3,250` | `posix`, `net` (`io_uring` Linux / `kqueue` macOS), `hugepage` (1 GiB `hugetlbfs` + `mbind` + targeted `mlock`), `file`, `file_write`, `process`, `thread_pool` (incl. `DedicatedWorker`), `fail`, `sha256_block` |
 | `bench/` | dialect + py/sh | `2,687` | `2,750` | `hadal-bench` native HTTP/SSE benchmark harness + `dump_golden.py`, `verify_teacher.py`, `needle_1m.py`, `sweep_schedules.py`, `run_world_record_ledger.sh` |
 | `apps/` | dialect | `2,509` | `2,600` | Operator binaries: `hadal-bake`, `hadal-tune`, `hadal-server`, `hadal` |
 | `linux/` | kernel/sh | `826` | `860` | `setup_host.sh`, `hadal_bar0.c` (read-only BAR0 GDDR6X driver), `verify_oc_jitter.sh` |
 | `cmake/` | build | `714` | `750` | `CMakeLists.txt`, `engine.cmake`, `ptx_gate.cmake`, `loc_gate.cmake`, `expect_abort.cmake` |
-| **Total** | | **`82,545`** | **`83,500`** | Enforced automatically on every `ctest` run (`loc_gate`) |
+| **Total** | | **`82,544`** | **`83,500`** | Enforced automatically on every `ctest` run (`loc_gate`) |
 
 ---
 
@@ -421,7 +421,7 @@ bash bench/hadal/scripts/run_world_record_ledger.sh --server 127.0.0.1:8080 --ti
 
 **Verified today on macOS arm64 (LLVM Clang 23.1.6, libc++, CMake 4.5.1, Ninja 1.13.2):**
 - **683 / 683 tests passing (100%)** across `dev`, `release` (`-O3` + ThinLTO + `-fvisibility=hidden`), and `asan-ubsan`, with **0 warnings (`-Werror`)** and **0 ASan/UBSan/leak findings**.
-- **0 `clang-tidy` findings** across the entire `lint` build (zero `NOLINT` in dialect code) and **`loc_gate` passing (`82,545 / 83,500 LOC`)**.
+- **0 `clang-tidy` findings** across the entire `lint` build (zero `NOLINT` in dialect code) and **`loc_gate` passing (`82,544 / 83,500 LOC`)**.
 - **2 / 2 real `Qwen4-35B-A3B` checkpoint parity tests** (`tokenizer.checkpoint`, `chat.checkpoint`) verified 100% against official Hugging Face files.
 - **Real 41.76 GiB Tier A (`10.81 GiB` card0 + `10.81 GiB` card1 + `20.14 GiB` host) & Tier B 3-file `"QW4I"` v2 bundles** baked from official checkpoints and SHA-256 verified end-to-end via `hadal inspect`.
 - **All 36 PTX 9.3 (`sm_86`) kernels emitted with 0 `.local` spills** and 0 unhinted 1-byte global loads; dual-GPU VMM weight streaming, concurrent non-deadlocking enqueue, all 7 `kv::Command`s, linear PLE staging ring, bounded `/v1/chat/completions` `logprobs` / `top_logprobs` (`0..20`) with exact FP64 `log_softmax` (`verify_teacher.py` wire contract), and `DedicatedWorker` HTTP verified end-to-end against `driver_double`.
