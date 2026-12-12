@@ -79,15 +79,27 @@ static_assert(persistent_ctas == 82 && nvlink_tile_cols == 256 && nvlink_tile_by
               nvlink_tiles + nvlink_prefetch_ctas <= persistent_ctas &&
               lm_head_mask_words_u32 == 3'880 && qsa_max_compressed_blocks == 262'144);
 
+struct alignas(128) GdnRecurrentShared {
+	float state[model::gdn_head_dim][model::gdn_head_dim];
+	float q[model::gdn_head_dim], k[model::gdn_head_dim], v[model::gdn_head_dim], out[model::gdn_head_dim];
+};
+
+struct MegaShared {
+	prims::StageBarriers<mma_ring_stages> mma_barriers;
+	alignas(GdnRecurrentShared) unsigned char arena[sizeof(GdnRecurrentShared)];
+};
+
 // @limitKind provisional
 // @guards Persistent CTA thread geometry (256 vs 512 threads) and 99 KiB SMEM ceiling on sm_86.
 // @measure Compare 256-thread (8-warp) vs 512-thread (16-warp) step latency on 2x RTX 3090 under ptxas -v.
-inline constexpr int mega_threads = 256, mega_blocks_per_sm = 1, mega_smem_bytes = 80 * 1024, gdn_commit_smem_bytes = 68 * 1024;
+inline constexpr int mega_threads = 256, mega_blocks_per_sm = 1;
 inline constexpr prims::Budget mega_budget = {
-    .threads = mega_threads, .registers_per_thread = prims::sm86.max_registers_per_thread, .shared_bytes = mega_smem_bytes, .blocks_per_sm = mega_blocks_per_sm};
+    .threads = mega_threads, .registers_per_thread = prims::sm86.max_registers_per_thread,
+    .shared_bytes = sizeof(MegaShared), .blocks_per_sm = mega_blocks_per_sm};
 inline constexpr prims::Budget gdn_commit_budget = {
-    .threads = mega_threads, .registers_per_thread = 128, .shared_bytes = gdn_commit_smem_bytes, .blocks_per_sm = 1};
+    .threads = mega_threads, .registers_per_thread = 128, .shared_bytes = sizeof(GdnRecurrentShared), .blocks_per_sm = 1};
 static_assert(prims::fits(mega_budget) && prims::fits(gdn_commit_budget));
+static_assert(sizeof(GdnRecurrentShared) == sizeof(MegaShared::arena) && sizeof(GdnRecurrentShared) == gdn_commit_budget.shared_bytes);
 
 using ProducerRole = prims::Warps<0, 4>;
 using ConsumerRole = prims::Warps<4, 4>;
@@ -312,11 +324,6 @@ struct GdnCommitParams {
 
 static_assert(__is_trivially_copyable(MegaParams) && __is_standard_layout(MegaParams) && sizeof(MegaParams) <= 512 &&
               __is_trivially_copyable(GdnCommitParams) && __is_standard_layout(GdnCommitParams));
-
-struct alignas(128) MegaShared {
-	prims::StageBarriers<mma_ring_stages> mma_barriers;
-	alignas(128) unsigned char arena[76 * 1024];
-};
 
 struct MegaSchedule {
 	static constexpr prims::Budget budget = mega_budget;

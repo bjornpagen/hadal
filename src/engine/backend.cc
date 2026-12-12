@@ -176,6 +176,38 @@ export enum class StepConstraint : std::uint8_t {
 	Constrained,
 };
 
+// Masks are slot-relative even though the mapped verifier scores are packed across slots.
+[[nodiscard]] auto read_row(auto const& input, std::size_t local, std::span<sampling::Candidate const> table,
+                            std::size_t index, tokenizer::Id emitted) -> core::Result<std::optional<RowScores>, EngineError> {
+	static_assert(model::vocab_per_card == 32 * presence_card_words);
+	auto const open = input.constraint == StepConstraint::Unconstrained;
+	auto const offset = local * presence_card_words;
+	if (!open && std::ranges::any_of(input.grammar_masks, [&](auto const& card) { return card.size() < offset + presence_card_words; })) {
+		return refuse(EngineFault::RuntimeFailed, "missing grammar mask for sampled row");
+	}
+	auto const word = [&](std::size_t i) { return input.grammar_masks.at(i / presence_card_words)[offset + i % presence_card_words]; };
+	auto const allows = [&](tokenizer::Id id) { return id < model::sampled_vocabulary && (open || ((word(id / 32) >> (id % 32)) & 1U) != 0U); };
+	if (!allows(emitted)) { return refuse(EngineFault::RuntimeFailed, "settled token outside the active vocabulary"); }
+	if (input.logprobs == json::Logprobs::Off) { return std::nullopt; }
+
+	auto const row = table.subspan(index * sampling::top_k_bound).first<sampling::top_k_bound>();
+	if (!open && std::ranges::any_of(row, [&](auto c) {
+		    return c.id != qwen4_mega::padding.id && (c.id < 0 || !allows(core::narrow<tokenizer::Id>(c.id)));
+	    })) {
+		return refuse(EngineFault::RuntimeFailed, "merged candidate outside the grammar mask");
+	}
+	// Only a sparse mask can justify padding. Count through the last tokenizer bit, excluding unused LM-head rows.
+	if (row.back().id == qwen4_mega::padding.id) {
+		if (open) { return refuse(EngineFault::RuntimeFailed, "truncated unconstrained scores"); }
+		constexpr auto last = model::sampled_vocabulary - 1;
+		auto const first_pad = std::ranges::find(row, qwen4_mega::padding.id, &sampling::Candidate::id);
+		auto missing = (first_pad - row.begin()) - std::popcount(word(last / 32) & (~0U >> (31 - last % 32)));
+		for (auto i = 0UZ; i < last / 32 && missing >= 0; ++i) { missing -= std::popcount(word(i)); }
+		if (missing != 0) { return refuse(EngineFault::RuntimeFailed, "incomplete sparse token scores"); }
+	}
+	return score_row(row, emitted);
+}
+
 /** Owning descriptor of one prefill chunk handed to a `DeviceBackend`. */
 export struct PrefillStepInput {
 	ExpectedProfile profile;
@@ -1167,25 +1199,17 @@ export struct CudaBackend {
 	[[nodiscard]] auto complete_prefill(DeviceHardware& hw, PrefillStepInput const& input) const
 	    -> core::Result<PrefillStepOutput, EngineError> {
 		auto const start = std::chrono::steady_clock::now();
-		if (auto const waited = wait_streams(hw, hw.compute_streams, input.deadline, "prefill"); !waited) {
-			return std::unexpected(waited.error());
-		}
+		if (auto const waited = wait_streams(hw, hw.compute_streams, input.deadline, "prefill"); !waited) { return std::unexpected(waited.error()); }
 		auto sampled = std::optional<tokenizer::Id>{};
 		auto scores = std::optional<RowScores>{};
 		if (input.chunk.read == sched::Read::Last) {
 			auto const slot = core::narrow<std::size_t>(input.chunk.slot.index());
-			auto const token = hw.prefill_settled_out.host()[slot];
-			if (token < 0 || std::cmp_greater_equal(token, model::sampled_vocabulary)) {
-				return refuse(EngineFault::RuntimeFailed,
-				              std::format("device settled invalid prefill token id {} for slot {}", token, slot));
-			}
-			sampled = core::narrow<tokenizer::Id>(token);
-			if (input.logprobs == json::Logprobs::On) {
-				auto const row = hw.prefill_top64_out.host().subspan(slot * sampling::top_k_bound).first<sampling::top_k_bound>();
-				auto scored = score_row(row, *sampled);
-				if (!scored) { return std::unexpected(scored.error()); }
-				scores = *scored;
-			}
+			auto const token = core::try_narrow<tokenizer::Id>(hw.prefill_settled_out.host()[slot]);
+			if (!token) { return refuse(EngineFault::RuntimeFailed, "invalid prefill token"); }
+			auto const checked = read_row(input, 0, hw.prefill_top64_out.host(), slot, *token);
+			sampled = *token;
+			if (!checked) { return std::unexpected(checked.error()); }
+			scores = *checked;
 		}
 		auto const elapsed = std::max(std::chrono::nanoseconds{1}, std::chrono::steady_clock::now() - start);
 		return PrefillStepOutput{.done = sched::ChunkDone{.sampled = sampled, .took = elapsed}, .scores = scores};
@@ -1199,48 +1223,34 @@ export struct CudaBackend {
 	[[nodiscard]] auto complete_decode(DeviceHardware& hw, DecodeStepInput const& input) const
 	    -> core::Result<DecodeStepOutput, EngineError> {
 		auto const start = std::chrono::steady_clock::now();
-		if (auto const waited = wait_streams(hw, hw.compute_streams, input.deadline, "decode"); !waited) {
-			return std::unexpected(waited.error());
-		}
-
+		if (auto const waited = wait_streams(hw, hw.compute_streams, input.deadline, "decode"); !waited) { return std::unexpected(waited.error()); }
 		auto results = std::vector<DecodeRowResult>{};
 		results.reserve(input.rows.size());
-		auto const settled_span = hw.settled_out.host();
 		auto commit_mask = std::uint64_t{0};
-		auto row_cursor = std::size_t{0};
-		auto max_commit_rows = unsigned{0};
-
+		auto row_cursor = 0UZ;
 		for (auto const& row_in : input.rows) {
 			auto const slot = core::narrow<std::size_t>(row_in.row.slot.index());
-			auto const& settled = settled_span[slot];
-			auto const drafted = row_in.proposals.size();
-			auto const slot_rows = 1 + drafted;
-			if (settled.accepted < 0 || std::cmp_greater(settled.accepted, drafted) || settled.token < 0 ||
-			    std::cmp_greater_equal(settled.token, model::sampled_vocabulary)) {
-				return refuse(EngineFault::RuntimeFailed,
-				              std::format("device settled invalid decode outcome for slot {} (accepted={}, token={})", slot,
-				                          settled.accepted, settled.token));
+			auto const& settled = hw.settled_out.host()[slot];
+			auto const accepted = core::try_narrow<std::size_t>(settled.accepted);
+			auto const token = core::try_narrow<tokenizer::Id>(settled.token);
+			if (!accepted || *accepted > row_in.proposals.size() || !token) {
+				return refuse(EngineFault::RuntimeFailed, std::format("invalid verifier outcome for slot {}", slot));
 			}
-			auto const accepted_drafts = core::narrow<std::size_t>(settled.accepted);
-			auto const bonus_tok = core::narrow<tokenizer::Id>(settled.token);
 			auto committed = std::vector<tokenizer::Id>{};
-			committed.reserve(accepted_drafts + 1);
-
-			committed.append_range(std::span{row_in.proposals}.first(accepted_drafts));
+			committed.reserve(*accepted + 1);
+			committed.append_range(std::span{row_in.proposals}.first(*accepted));
 			auto const omit = !committed.empty() && sched::ends_turn(committed.back());
-			auto const bonus = omit ? spec::BonusToken::OmittedOnStop : spec::BonusToken::Included;
-			if (!omit) { committed.push_back(bonus_tok); }
+			if (!omit) { committed.push_back(*token); }
+			else if (committed.back() != *token) { return refuse(EngineFault::RuntimeFailed, "accepted stop disagrees with verifier"); }
 
 			auto scores = std::vector<RowScores>{};
-			if (row_in.logprobs == json::Logprobs::On) {
-				core::invariant(committed.size() <= slot_rows);
-				scores.reserve(committed.size());
-				for (auto const token : committed) {
-					auto const offset = (row_cursor + scores.size()) * sampling::top_k_bound;
-					auto scored = score_row(hw.mega_top64_out.host().subspan(offset).first<sampling::top_k_bound>(), token);
-					if (!scored) { return std::unexpected(scored.error()); }
-					scores.push_back(*scored);
-				}
+			if (row_in.logprobs == json::Logprobs::On) { scores.reserve(committed.size()); }
+			for (auto i = 0UZ; i < committed.size(); ++i) {
+				if (i + 1 < committed.size() && sched::ends_turn(committed[i])) { return refuse(EngineFault::RuntimeFailed, "tokens after stop"); }
+				auto const checked = read_row(row_in, i, hw.mega_top64_out.host(), row_cursor + i, committed[i]);
+				if (!checked) { return std::unexpected(checked.error()); }
+				if (*checked) { scores.push_back(**checked); }
+				commit_mask |= std::uint64_t{1} << (row_cursor + i);
 			}
 
 			// The snapshot excludes the final token. An accepted stop occupies that position instead of a bonus.
@@ -1264,30 +1274,19 @@ export struct CudaBackend {
 				});
 				if (!injected) { return std::unexpected(injected.error()); }
 			}
-			for (auto k = std::size_t{0}; k < committed_rows; ++k) {
-				commit_mask |= (std::uint64_t{1} << (row_cursor + k));
-			}
-			max_commit_rows = std::max(max_commit_rows, core::narrow<unsigned>(row_cursor + committed_rows));
-			row_cursor += slot_rows;
-
-			results.push_back(DecodeRowResult{
-			    .spec_outcome =
-			        spec::VerifiedOutcome{
-			            .accepted_drafts = accepted_drafts,
-			            .bonus = bonus,
-			            .committed_tokens = std::move(committed),
-			        },
+			row_cursor += 1 + row_in.proposals.size();
+			results.push_back({
+			    .spec_outcome = {.accepted_drafts = *accepted, .bonus = omit ? spec::BonusToken::OmittedOnStop : spec::BonusToken::Included,
+			                     .committed_tokens = std::move(committed)},
 			    .scores = std::move(scores),
 			});
 		}
 
-		// Commit accepted GDN recurrent/conv, PLE conv, and Indexer-K tail states on BOTH cards after verification settles.
-		if (commit_mask != 0ULL) {
-			if (auto const committed = launch_and_wait_gdn_commit(hw, commit_mask, max_commit_rows, input.deadline); !committed) {
-				return std::unexpected(committed.error());
-			}
+		// The highest committed bit includes any holes left by shorter acceptances in previous slots.
+		if (commit_mask != 0) {
+			auto const committed = launch_and_wait_gdn_commit(hw, commit_mask, core::narrow<unsigned>(std::bit_width(commit_mask)), input.deadline);
+			if (!committed) { return std::unexpected(committed.error()); }
 		}
-
 		auto const elapsed = std::max(std::chrono::nanoseconds{1}, std::chrono::steady_clock::now() - start);
 		return DecodeStepOutput{.rows = std::move(results), .took = elapsed};
 	}

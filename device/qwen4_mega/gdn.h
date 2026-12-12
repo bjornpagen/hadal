@@ -41,13 +41,6 @@ static_assert(model::gdn_k_heads_per_card == 8 && model::gdn_v_heads_per_card ==
 	return static_cast<unsigned short>(sign | ((exp << 10U) + ((mant + 0x0fffU + ((mant >> 13U) & 1U)) >> 13U)));
 }
 
-struct alignas(128) GdnRecurrentShared {
-	float state[model::gdn_head_dim][model::gdn_head_dim];
-	float q[model::gdn_head_dim], k[model::gdn_head_dim], v[model::gdn_head_dim], out[model::gdn_head_dim];
-};
-static_assert(sizeof(GdnRecurrentShared) <= sizeof(MegaShared::arena) &&
-              sizeof(GdnRecurrentShared) <= static_cast<decltype(sizeof(0))>(gdn_commit_budget.shared_bytes));
-
 enum class StateTransfer : unsigned char { Load = 0, Store = 1 };
 enum class GdnStepMode : unsigned char { StateOnly = 0, StateAndOutput = 1 };
 

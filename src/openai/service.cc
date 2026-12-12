@@ -311,7 +311,26 @@ private:
 		}
 		auto const index = find(item.exchange);
 		core::invariant(index.has_value() && live_[*index].producer != Producer::Done);
-		if (terminal(item.output)) { outstanding_ -= 1; }
+		auto& live = live_[*index];
+		if (terminal(item.output)) {
+			outstanding_ -= 1;
+			auto const previous = std::exchange(live.producer, Producer::Done);
+			// A grammar fault can follow the stop text in the same batch, before cancellation reaches the engine.
+			if (auto const overran = core::alternative<Overran>(item.output)) {
+				emit_error_or_respond(*index, overrun_error(*overran), port);
+				return;
+			}
+			if (previous == Producer::Cancelling) {
+				// Only a live chat reply can emit stop text. Both possible acknowledgements carry its usage.
+				auto const finished = core::alternative<Finished>(item.output);
+				auto const cancelled = core::alternative<Cancelled>(item.output);
+				core::invariant(finished || (cancelled && cancelled->usage));
+				finish_chat(*index, json::FinishReason::Stop, finished ? finished->usage : cancelled->usage.value(), port);
+				return;
+			}
+		} else if (live.producer == Producer::Cancelling) {
+			return;
+		}
 		if (auto const response = core::alternative<ResponseLive>(live_[*index].session)) {
 			if (auto const waiting = core::alternative<Waiting>(response->phase)) {
 				start_session<ResponsesWire>(*index, response->phase, waiting->delivery, response->assembly.response().max_output_tokens,
@@ -342,7 +361,6 @@ private:
 	                   std::string_view param, Output const& verdict, Port& port, InitStream&& init_stream) -> void {
 		auto& live = live_[index];
 		if (auto const refused = core::alternative<PromptTooLong>(verdict)) {
-			live.producer = Producer::Done;
 			respond_and_forget(index, error_response(too_long(*refused, budget, param)), port);
 			return;
 		}
@@ -374,14 +392,8 @@ private:
 	auto produce_response(std::size_t index, Output const& output, Port& port) -> void {
 		auto& live = live_[index];
 		auto& response = std::get<ResponseLive>(live.session);
-		if (auto const overran = core::alternative<Overran>(output)) {
-			live.producer = Producer::Done;
-			emit_error_or_respond(index, overrun_error(*overran), port);
-			return;
-		}
 		auto made = response.assembly.take(output, sources_);
 		if (auto const finished = core::alternative<Finished>(output)) {
-			live.producer = Producer::Done;
 			keep(response, finished->ending);
 		}
 		if (auto const stream = core::alternative<ResponseStream>(response.phase)) {
@@ -419,24 +431,6 @@ private:
 			if (auto const stream = core::alternative<ChatStream>(chat.phase)) { stream->push(std::move(piece)); }
 			else { chat.content.append(std::move(piece)); }
 		};
-
-		// After a stop-sequence match cancels the engine, discard any late tokens and finalize with the engine's exact usage.
-		if (live.producer == Producer::Cancelling) {
-			if (!terminal(output)) { return; }
-			live.producer = Producer::Done;
-			auto const usage = core::match(
-			    output, [](Finished const& f) { return f.usage; },
-			    [](Cancelled const& c) { return c.usage.value_or(json::Usage{}); },
-			    [](auto const&) { return json::Usage{}; });
-			finish_chat(index, json::FinishReason::Stop, usage, port);
-			return;
-		}
-
-		if (auto const overran = core::alternative<Overran>(output)) {
-			live.producer = Producer::Done;
-			emit_error_or_respond(index, overrun_error(*overran), port);
-			return;
-		}
 
 		auto finished_now = false;
 		core::match(
@@ -476,7 +470,6 @@ private:
 		    },
 		    [&](Finished const& f) {
 			    finished_now = true;
-			    live.producer = Producer::Done;
 			    accept_content(std::exchange(chat.pending, {}));
 			    auto const reason = std::holds_alternative<sched::Truncated>(f.ending) ? json::FinishReason::Length
 			                        : !chat.calls.empty()                              ? json::FinishReason::ToolCalls
