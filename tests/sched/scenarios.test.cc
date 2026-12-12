@@ -244,7 +244,7 @@ auto solo_wide64_and_adaptive_draft_depths(t::Context& ctx) -> void {
 	while (run.plan()) {
 		if (auto const& f = run.in_flight(); f) {
 			if (auto const b = core::alternative<sched::Batch>(*f)) {
-				ctx.expect(b->rows.size() == 1 && b->verify_rows == 64 && b->max_depth == 63 && b->rows[0].draft_depth == 63, "Solo Wide-64");
+				ctx.expect(b->rows.size() == 1 && b->verify_rows == 64 && b->rows[0].draft_depth == 63, "Solo Wide-64");
 				run.settle();
 				break;
 			}
@@ -256,7 +256,7 @@ auto solo_wide64_and_adaptive_draft_depths(t::Context& ctx) -> void {
 		if (!ctx.expect(run.plan(), "plan")) { return; }
 		if (auto const& f = run.in_flight(); f) {
 			auto const b = core::alternative<sched::Batch>(*f);
-			ctx.expect(b && b->rows[0].draft_depth == want && b->verify_rows == 1 + want && b->max_depth == want, "adaptive depth honored");
+			ctx.expect(b && b->rows.size() == 1 && b->rows[0].draft_depth == want && b->verify_rows == 1 + want, "adaptive depth honored");
 		}
 		run.settle();
 	}

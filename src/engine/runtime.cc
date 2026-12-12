@@ -764,10 +764,9 @@ private:
 				else { grammar_masks.emplace(*matcher, packed, batch.verify_rows); }
 				grammar_view.emplace(spec::ActiveGrammarView{.matcher = *matcher, .vocabulary = grammar_vocab_});
 			}
-			auto const budget_rows = std::min<std::size_t>(1 + row.draft_depth, row.most);
 			auto const step_ctx = spec::StepContext{
 			    .active_streams = batch.rows.size(),
-			    .verify_row_budget = std::clamp<std::size_t>(budget_rows, 1, model::max_verify_rows),
+			    .verify_row_budget = row.verify_rows(),
 			    .dflash2 = spec::Dflash2Availability::Available,
 			};
 			// The first decode context includes the token sampled by prefill. Queued requests need no drafter.
@@ -788,14 +787,10 @@ private:
 				planned_spec = spec::NoDraftPlan{};
 			}
 			auto const count = spec::draft_count(*planned_spec);
-			auto source = spec::draft_source(*planned_spec);
-			auto proposals = core::match(
-			    *planned_spec,
+			auto proposals = core::match(*planned_spec,
 			    [&](spec::Dflash2Plan plan) { return draft_tokens(*hardware_, row, plan, grammar_masks, deadline); },
 			    [](spec::NoDraftPlan) -> core::Result<std::vector<tokenizer::Id>, EngineError> { return std::vector<tokenizer::Id>{}; },
-			    [](auto& plan) -> core::Result<std::vector<tokenizer::Id>, EngineError>
-			        requires requires { plan.tokens; }
-			    { return std::move(plan.tokens); });
+			    [](auto& plan) -> core::Result<std::vector<tokenizer::Id>, EngineError> { return std::move(plan.tokens); });
 			if (!proposals) { return std::unexpected(proposals.error()); }
 			core::invariant(proposals->size() == count && count < step_ctx.verify_row_budget);
 			if (grammar_view && count > 0) {
@@ -806,12 +801,15 @@ private:
 					overrun(row.request, slot.grammar, expanded.error());
 				}
 				proposals->resize(expanded.value_or(0UZ));
-				if (proposals->empty()) { source = spec::DraftSource::None; }
+			} else if (auto const visible = sched::before_stop(*proposals); visible < proposals->size()) {
+				// The verifier must score the stop itself. Acceptance and rejection both end this step.
+				proposals->resize(visible + 1);
 			}
 			auto const width = proposals->size() + 1;
 			if (grammar_masks && std::holds_alternative<std::monostate>(slot.grammar)) { grammar_masks->append_open(width); }
 			packed += width;
 			core::invariant(packed <= batch.verify_rows && (!grammar_masks || grammar_masks->size() == packed));
+			auto const source = proposals->empty() ? spec::DraftSource::None : spec::draft_source(*planned_spec);
 			record_spec_source(source);
 			rows.push_back(DecodeRowInput{
 			    .row = row,

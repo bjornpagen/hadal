@@ -138,6 +138,10 @@ export [[nodiscard]] constexpr auto ends_turn(Token token) -> bool {
 	return token == tokenizer::id(tokenizer::Added::im_end) || token == tokenizer::id(tokenizer::Added::endoftext);
 }
 
+export [[nodiscard]] constexpr auto before_stop(std::span<Token const> tokens) -> Count {
+	return core::narrow<Count>(std::ranges::find_if(tokens, ends_turn) - tokens.begin());
+}
+
 export struct Vacant {
 	[[nodiscard]] constexpr auto operator==(Vacant const&) const -> bool = default;
 };
@@ -201,11 +205,6 @@ export [[nodiscard]] constexpr auto max_drafts_per_slot(Count live, Count verify
 	return (verify_budget / live) - 1;
 }
 
-export [[nodiscard]] constexpr auto verify_extent(Count position, Count draft_depth) -> Count {
-	core::invariant(draft_depth <= max_draft_depth);
-	return position + 1 + draft_depth;
-}
-
 export struct Tuning {
 	Count chunk_tokens;
 	model::Share share;
@@ -228,12 +227,12 @@ export struct Row {
 	Token token;
 	sampling::Rule rule;
 	Count draft_depth;
-	Count most;
+
+	[[nodiscard]] constexpr auto verify_rows() const -> Count { return 1 + draft_depth; }
 };
 
 export struct Batch {
 	Count verify_rows;
-	Count max_depth;
 	std::vector<Row> rows;
 };
 

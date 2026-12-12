@@ -338,10 +338,10 @@ struct DoubleBackend {
 			auto bonus = spec::BonusToken::Included;
 
 			auto const accept_host_draft = [&](std::span<spec::Token const> toks) {
-				auto const accept_n = std::min(toks.size(), r.row.most);
+				auto const accept_n = std::min(toks.size(), r.row.verify_rows());
 				committed.assign(toks.begin(), toks.begin() + core::narrow<std::ptrdiff_t>(accept_n));
 				accepted_drafts = accept_n;
-				if (accept_n < r.row.most && (committed.empty() || !sched::ends_turn(committed.back()))) {
+				if (accept_n < r.row.verify_rows() && (committed.empty() || !sched::ends_turn(committed.back()))) {
 					committed.push_back(next_token(r.row.request.bits, input.grammar_masks, row_cursor + accepted_drafts));
 				} else {
 					bonus = spec::BonusToken::OmittedOnStop;
@@ -350,7 +350,7 @@ struct DoubleBackend {
 			if (source == spec::DraftSource::GrammarJumpForward || source == spec::DraftSource::SuffixWide) {
 				accept_host_draft(r.proposals);
 			} else if (drafted > 0 && open) {
-				auto const desired = std::min<std::size_t>({drafted, r.row.most - 1, std::size_t{2}});
+				auto const desired = std::min<std::size_t>({drafted, r.row.draft_depth, std::size_t{2}});
 				for (auto i = std::size_t{0}; i < desired; ++i) {
 					auto const next = next_token(r.row.request.bits, input.grammar_masks, row_cursor + accepted_drafts);
 					committed.push_back(next);
@@ -612,7 +612,7 @@ auto dual_gpu_non_deadlocking_enqueue_and_settled_slot_abi(t::Context& ctx) -> v
 			auto const slot5 = kv::Slot::at(5);
 			auto const greedy_rule = sampling::rule(sampling::Params{sampling::Greedy{}}, 0);
 			auto const sched_row = sched::Row{
-			    .slot = slot5, .request = {1}, .position = 10, .token = 42, .rule = greedy_rule, .draft_depth = 3, .most = 8,
+			    .slot = slot5, .request = {1}, .position = 10, .token = 42, .rule = greedy_rule, .draft_depth = 3,
 			};
 			auto decode_in = eng::DecodeStepInput{
 			    .rows = {{

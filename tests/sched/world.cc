@@ -234,7 +234,6 @@ private:
 			    std::ranges::count_if(facts.slots, [](sched::SlotFacts const& s) { return std::holds_alternative<sched::Decoding>(s); }));
 			expect(rows >= 1 && batch.verify_rows <= VerifyRows && decoding == rows, "batch covers decoding slots within budget");
 			auto sum_rows = Count{0};
-			auto seen_max = Count{0};
 			auto prev = std::optional<Count>{};
 			for (auto const& row : batch.rows) {
 				auto const state = core::alternative<sched::Decoding>(facts.slots[row.slot.index()]);
@@ -244,9 +243,8 @@ private:
 				       "row matches decoding slot, order, draft cap, and token");
 				prev = row.slot.index();
 				sum_rows += 1 + row.draft_depth;
-				seen_max = std::max(seen_max, row.draft_depth);
 			}
-			expect(sum_rows == batch.verify_rows && seen_max == batch.max_depth, "batch totals match rows");
+			expect(sum_rows == batch.verify_rows, "batch totals match rows");
 		};
 		auto const check_chunk = [&](sched::Chunk const& chunk) {
 			auto const state = core::alternative<sched::Prefilling>(facts.slots[chunk.slot.index()]);
@@ -291,13 +289,12 @@ private:
 		for (auto const& row : batch.rows) {
 			auto const& e = tracked(row.request);
 			expect(device_->state(row.slot) == kv_fake::chain_of(expected_prefix(row.request, row.position)) &&
-			           row.most >= 1 && row.most <= 1 + row.draft_depth &&
-			           row.most == std::min(1 + row.draft_depth, e.limit - (row.position + 1 - e.prompt_tokens)),
-			       "decoding state and row.most match");
+			           row.verify_rows() == 1 + row.draft_depth && row.verify_rows() <= e.limit - (row.position + 1 - e.prompt_tokens),
+			       "verification fits the remaining tokens");
 			auto const drawn = 1 + core::narrow<Count>(rng_() % (1 + std::min(row.draft_depth, sched::max_draft_depth)));
 			auto res = sched::Accepted{.tokens = {}, .drafted_count = row.draft_depth, .accepted_drafts = 0};
 			auto read = std::vector<Token>{row.token};
-			while (res.tokens.size() < std::min(drawn, row.most)) {
+			while (res.tokens.size() < std::min(drawn, row.verify_rows())) {
 				auto const tok = generated(e.script, row.position + 1 + res.tokens.size() - e.prompt_tokens);
 				res.tokens.push_back(tok);
 				if (sched::ends_turn(tok)) { break; }
@@ -305,7 +302,7 @@ private:
 			res.accepted_drafts = std::min(drawn - 1, res.tokens.size());
 			read.append_range(std::span{res.tokens}.first(res.tokens.size() - 1));
 			auto const chain = device_->write_chain(row.slot, row.position, read, device_->state(row.slot));
-			device_->scribble_drafts(row.slot, row.position + res.tokens.size(), sched::verify_extent(row.position, row.draft_depth), chain);
+			device_->scribble_drafts(row.slot, row.position + res.tokens.size(), row.position + row.verify_rows(), chain);
 			device_->set_state(row.slot, chain);
 			done.rows.push_back(std::move(res));
 		}

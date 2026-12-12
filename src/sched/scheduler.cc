@@ -456,7 +456,6 @@ private:
 				auto rows = std::vector<Row>{};
 				auto extends = std::vector<kv::Extend>{};
 				auto total_verify_rows = Count{0};
-				auto max_depth = Count{0};
 				if (!decoding.empty()) {
 					auto const fair = std::min(max_drafts_per_slot(decoding.size(), VerifyRows), depth_cap);
 					rows.reserve(decoding.size());
@@ -467,11 +466,13 @@ private:
 						auto const pos = req.context.size() - 1;
 						auto const rem = req.limit - generated(req);
 						core::invariant(rem >= 1);
-						auto const depth = std::min({req.draft_depth, fair, rem - 1, kv::table_positions(G) - (pos + 1)});
-						rows.push_back({.slot = slot, .request = handle, .position = pos, .token = req.context.back(), .rule = req.rule, .draft_depth = depth, .most = std::min(rem, 1 + depth)});
-						extends.push_back({.slot = slot, .length = pos, .until = verify_extent(pos, depth)});
-						total_verify_rows += 1 + depth;
-						max_depth = std::max(max_depth, depth);
+						// Admission already bounded the remaining tokens by the table. Leave one for the verifier.
+						auto const depth = std::min({req.draft_depth, fair, rem - 1});
+						rows.push_back({.slot = slot, .request = handle, .position = pos, .token = req.context.back(), .rule = req.rule, .draft_depth = depth});
+						core::invariant(depth <= max_draft_depth);
+						auto const count = rows.back().verify_rows();
+						extends.push_back({.slot = slot, .length = pos, .until = pos + count});
+						total_verify_rows += count;
 					}
 				}
 				if (chunk) {
@@ -484,7 +485,7 @@ private:
 					return Cycle{*chunk};
 				}
 				core::invariant(total_verify_rows <= VerifyRows);
-				auto batch = Batch{.verify_rows = total_verify_rows, .max_depth = max_depth, .rows = std::move(rows)};
+				auto batch = Batch{.verify_rows = total_verify_rows, .rows = std::move(rows)};
 				return chunk ? Cycle{Both{.batch = std::move(batch), .chunk = *chunk}} : Cycle{std::move(batch)};
 			};
 			if (auto planned = try_plan(max_draft_depth)) {
@@ -507,13 +508,13 @@ private:
 	template<kv::Device D>
 	auto commit(D& device, kv::Slot slot, RequestHandle handle, std::span<Token const> tokens, std::vector<Event>& events) -> void {
 		auto const& req = requests_.get(handle);
-		core::invariant(generated(req) <= req.limit && std::ranges::none_of(tokens.first(tokens.size() - 1), ends_turn));
-		auto const stops = ends_turn(tokens.back());
-		if (auto reported = std::vector<Token>{tokens.begin(), tokens.end() - (stops ? 1 : 0)}; !reported.empty()) {
-			events.emplace_back(Generated{.request = handle, .tokens = std::move(reported)});
+		auto const visible = before_stop(tokens);
+		core::invariant(generated(req) <= req.limit && !tokens.empty() && tokens.size() - visible <= 1);
+		if (visible != 0) {
+			events.emplace_back(Generated{.request = handle, .tokens = tokens.first(visible) | std::ranges::to<std::vector>()});
 		}
-		auto const reason = stops ? std::optional{Reason::Stop}
-		                          : (generated(req) == req.limit ? std::optional{Reason::Length} : std::nullopt);
+		auto const reason = visible < tokens.size() ? std::optional{Reason::Stop}
+		                                           : (generated(req) == req.limit ? std::optional{Reason::Length} : std::nullopt);
 		if (std::holds_alternative<Leaving>(slots_[slot.index()])) {
 			finish(device, slot, reason.value_or(Reason::Cancelled), events);
 		} else if (reason) {
@@ -526,7 +527,7 @@ private:
 		core::invariant(done.rows.size() == batch.rows.size());
 		counters_.cycles += 1;
 		for (auto const [row, accepted] : std::views::zip(batch.rows, done.rows)) {
-			core::invariant(!accepted.tokens.empty() && accepted.tokens.size() <= row.most);
+			core::invariant(!accepted.tokens.empty() && accepted.tokens.size() <= row.verify_rows());
 			core::invariant(accepted.accepted_drafts <= accepted.drafted_count && accepted.drafted_count <= row.draft_depth);
 			// The scheduler reserves headroom. Only the verifier knows the proposal count and whether EOS omitted the bonus.
 			counters_.drafted_tokens += accepted.drafted_count;
