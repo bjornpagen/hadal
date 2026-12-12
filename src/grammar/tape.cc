@@ -235,9 +235,10 @@ auto append_le32(std::vector<std::uint8_t>& out, std::uint32_t value) -> void {
 }
 
 [[nodiscard]] auto extract_derivation_tape(Parser& parser, Grammar const& grammar, Position const& at,
-                                           std::string_view input, std::span<std::uint8_t const, 32> sha256)
+                                           std::string_view input, std::span<std::uint32_t const> controls,
+                                           std::span<std::uint8_t const, 32> sha256)
     -> std::optional<std::vector<std::uint8_t>> {
-	auto const final_row = parser.finalize(grammar, at);
+	auto const final_row = parser.finalize(grammar, at, input);
 	if (!final_row) { return std::nullopt; }
 	auto const events = DerivationExtractor{grammar, parser}.trace(*final_row);
 	auto const count = events ? core::narrow<std::uint32_t>(events->size()) : std::uint32_t{0};
@@ -253,7 +254,9 @@ auto append_le32(std::vector<std::uint8_t>& out, std::uint32_t value) -> void {
 			append_le32(tape, e.word0); append_le32(tape, e.word1); append_le32(tape, e.word2); append_le32(tape, e.word3);
 		}
 	}
+	auto const start = tape.size();
 	for (auto const ch : input) { tape.push_back(std::bit_cast<std::uint8_t>(ch)); }
+	for (auto const offset : controls) { tape[start + offset] = '<'; }
 	return tape;
 }
 
@@ -262,11 +265,11 @@ export [[nodiscard]] auto extract_derivation_tape(Grammar const& grammar, std::s
 	auto parser = Parser{grammar};
 	auto pos = parser.begin(grammar);
 	for (auto const letter : input) {
-		auto const next = parser.advance(grammar, pos, std::bit_cast<std::uint8_t>(letter));
+		auto const next = parser.advance(grammar, pos, std::bit_cast<std::uint8_t>(letter), input);
 		if (!next || parser.health() != Health::Within || parser.lexer().exhaustion() != Exhaustion::Within) { return std::nullopt; }
 		pos = *next;
 	}
-	return extract_derivation_tape(parser, grammar, pos, input, sha256);
+	return extract_derivation_tape(parser, grammar, pos, input, {}, sha256);
 }
 
 }

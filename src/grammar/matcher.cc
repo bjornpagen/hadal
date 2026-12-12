@@ -80,7 +80,7 @@ public:
 	[[nodiscard]] auto advance(Vocabulary const& vocabulary, Token token) -> core::Result<void, MatchError> {
 		if (phase_ == Phase::Ended) { return std::unexpected(MatchError{.fault = MatchFault::Ended}); }
 		if (vocabulary.ends_with(token)) {
-			if (!parser_.accepting(grammar_, committed_)) { return std::unexpected(MatchError{.fault = MatchFault::Refused}); }
+			if (!parser_.accepting(grammar_, committed_, committed_bytes_)) { return std::unexpected(MatchError{.fault = MatchFault::Refused}); }
 			history_.push_back(committed_);
 			phase_ = Phase::Ended;
 			mask_state_ = MaskState::Stale;
@@ -89,16 +89,18 @@ public:
 		auto const bytes = vocabulary.bytes(token);
 		if (!bytes) { return std::unexpected(MatchError{.fault = MatchFault::UnknownToken}); }
 		if (!accepts_prefix(vocabulary, bytes->front())) { return std::unexpected(MatchError{.fault = MatchFault::Refused}); }
+		auto const input = std::views::concat(std::string_view{committed_bytes_}, *bytes);
 		auto position = committed_;
 		for (auto const letter : *bytes) {
-			auto const next = parser_.advance(grammar_, position, std::bit_cast<std::uint8_t>(letter));
+			auto const next = parser_.advance(grammar_, position, std::bit_cast<std::uint8_t>(letter), input);
 			if (auto const fault = health()) { return std::unexpected(*fault); }
 			if (!next) { return std::unexpected(MatchError{.fault = MatchFault::Refused}); }
 			position = *next;
 		}
 		history_.push_back(committed_);
 		committed_bytes_.append(*bytes);
-		if (vocabulary.is_control(bytes->front())) { committed_bytes_[committed_.byte_offset] = '<'; }
+		// Replay needs the original parser bytes. Restore only private markers when writing the tape.
+		if (vocabulary.is_control(bytes->front())) { controls_.push_back(committed_.byte_offset); }
 		committed_ = position;
 		mask_state_ = MaskState::Stale;
 		return {};
@@ -110,13 +112,14 @@ public:
 		committed_ = history_[history_.size() - tokens];
 		history_.resize(history_.size() - tokens);
 		committed_bytes_.resize(committed_.byte_offset);
+		while (!controls_.empty() && controls_.back() >= committed_.byte_offset) { controls_.pop_back(); }
 		phase_ = Phase::Open;
 		mask_state_ = MaskState::Stale;
 		parser_.truncate(committed_.top);
 	}
 
 	[[nodiscard]] auto committed() const -> std::size_t { return history_.size(); }
-	[[nodiscard]] auto accepting() -> bool { return phase_ == Phase::Open && parser_.accepting(grammar_, committed_); }
+	[[nodiscard]] auto accepting() -> bool { return phase_ == Phase::Open && parser_.accepting(grammar_, committed_, committed_bytes_); }
 	[[nodiscard]] auto ended() const -> bool { return phase_ == Phase::Ended; }
 	[[nodiscard]] auto footprint() const -> std::pair<std::size_t, std::size_t> { return {parser_.lexer_states(), parser_.rows()}; }
 	[[nodiscard]] auto peak_row_items() const -> std::size_t { return parser_.peak_row_items(); }
@@ -132,7 +135,7 @@ public:
 		auto chain = std::vector<Token>{};
 		auto error = std::optional<MatchError>{};
 		while (chain.size() < max_tokens && phase_ == Phase::Open) {
-			auto const done = parser_.accepting(grammar_, committed_);
+			auto const done = parser_.accepting(grammar_, committed_, committed_bytes_);
 			error = health();
 			if (error || done) { break; }
 			if (!chain.empty()) {
@@ -176,7 +179,7 @@ public:
 	}
 
 	[[nodiscard]] auto extract_derivation_tape(std::span<std::uint8_t const, 32> sha256) -> std::optional<std::vector<std::uint8_t>> {
-		return grammar::extract_derivation_tape(parser_, grammar_, committed_, committed_bytes_, sha256);
+		return grammar::extract_derivation_tape(parser_, grammar_, committed_, committed_bytes_, controls_, sha256);
 	}
 
 private:
@@ -204,7 +207,7 @@ private:
 		}
 		bits_.words.assign(vocabulary.mask_words(), 0);
 		if (phase_ == Phase::Open) {
-			if (parser_.accepting(grammar_, committed_)) {
+			if (parser_.accepting(grammar_, committed_, committed_bytes_)) {
 				for (auto const bit : vocabulary.end_bits()) { bits_.set(bit); }
 			}
 			for (auto const [i, one] : std::views::enumerate(vocabulary.slices())) { slice(one, core::narrow<std::size_t>(i)); }
@@ -219,7 +222,7 @@ private:
 	[[nodiscard]] auto first_byte(std::uint8_t byte) -> FirstByte const& {
 		auto& slot = first_byte_.at(byte);
 		if (slot.gen == mask_gen_) [[likely]] { return slot; }
-		auto const next = parser_.advance(grammar_, committed_, byte);
+		auto const next = parser_.advance(grammar_, committed_, byte, std::string_view{committed_bytes_});
 		slot.gen = mask_gen_;
 		if (!next) {
 			slot.kind = FirstByteKind::Refused;
@@ -233,18 +236,16 @@ private:
 		return slot;
 	}
 
-	auto walk(Trie const& trie, std::uint32_t begin, std::uint32_t end, Position const& from) -> void {
+	auto walk(Trie const& trie, std::uint32_t begin, std::uint32_t end) -> void {
 		auto& lexer = parser_.lexer();
 		frames_.clear();
-		if (from.rollback.length > 0) {
-			if (frame_tails_.empty()) { frame_tails_.resize(1); }
-			frame_tails_[0] = from.rollback.bytes;
-		}
-		frames_.push_back(frame_of(end, from));
+		frames_.push_back(frame_of(end, committed_, {}));
+		// A traversed spelling contributes one byte per non-root frame, including partial UTF-8 sequences.
+		auto const path = frames_ | std::views::drop(1) | std::views::transform(&Frame::byte);
+		auto const input = std::views::concat(std::string_view{committed_bytes_}, path);
 		for (auto at = begin; at < end;) {
 			while (at >= frames_.back().end) { frames_.pop_back(); }
-			auto const depth = frames_.size() - 1;
-			auto const& f = frames_[depth];
+			auto const& f = frames_.back();
 			auto const& node = trie.nodes[at];
 			auto const [next, tick] = lexer.step_tick(grammar_, f.lexer, node.byte);
 			if (next == dead_lexer && f.boundary == Boundary::Between) { at += node.subtree; continue; }
@@ -260,41 +261,28 @@ private:
 					if (node.subtree == 1) { ++at; continue; }
 					auto const top = f.top;
 					auto const next_offset = f.byte_offset + 1;
+					auto const byte = std::bit_cast<char>(node.byte);
 					if (parser_.greedy_accepts(grammar_, next, units)) {
 						frames_.push_back({.end = at + node.subtree, .lexer = next, .top = top, .units = units, .byte_offset = next_offset,
-						                   .accept = AcceptPoint{.lexer = next, .units = units}, .boundary = Boundary::Inside, .tail_len = 0});
+						                   .accept = AcceptPoint{.lexer = next, .units = units}, .boundary = Boundary::Inside, .tail_len = 0, .byte = byte});
 					} else if (f.boundary == Boundary::Between || !f.accept || f.tail_len >= max_rollback_bytes) {
 						frames_.push_back({.end = at + node.subtree, .lexer = next, .top = top, .units = units, .byte_offset = next_offset,
-						                   .accept = std::nullopt, .boundary = Boundary::Inside, .tail_len = 0});
+						                   .accept = std::nullopt, .boundary = Boundary::Inside, .tail_len = 0, .byte = byte});
 					} else {
-						auto const child = frames_.size();
-						auto const next_len = f.tail_len;
-						auto const accept = f.accept;
-						if (frame_tails_.size() <= child) { frame_tails_.resize(child + 1); }
-						if (next_len > 0) { frame_tails_[child] = frame_tails_[depth]; }
-						frame_tails_[child].at(next_len) = node.byte;
 						frames_.push_back({.end = at + node.subtree, .lexer = next, .top = top, .units = units, .byte_offset = next_offset,
-						                   .accept = accept, .boundary = Boundary::Inside,
-						                   .tail_len = static_cast<std::uint8_t>(std::uint32_t{next_len} + 1U)});
+						                   .accept = f.accept, .boundary = Boundary::Inside,
+						                   .tail_len = static_cast<std::uint8_t>(std::uint32_t{f.tail_len} + 1U), .byte = byte});
 					}
 					++at;
 					continue;
 				}
 			}
-			auto pos = Position{.lexer = f.lexer, .top = f.top, .boundary = f.boundary, .units = f.units, .byte_offset = f.byte_offset,
-			                    .rollback = {.accept = f.accept, .length = f.tail_len, .bytes = {}}};
-			if (f.tail_len > 0) { pos.rollback.bytes = frame_tails_[depth]; }
-			auto const advanced = parser_.advance(grammar_, pos, node.byte);
+			auto const pos = Position{.lexer = f.lexer, .top = f.top, .boundary = f.boundary, .units = f.units, .byte_offset = f.byte_offset,
+			                    .rollback = {.accept = f.accept, .length = f.tail_len}};
+			auto const advanced = parser_.advance(grammar_, pos, node.byte, input);
 			if (!advanced) { at += node.subtree; continue; }
 			for (auto leaf = node.leaves_begin; leaf < node.leaves_end; ++leaf) { bits_.set(trie.leaves[leaf]); }
-			if (node.subtree > 1) {
-				auto const child = frames_.size();
-				if (advanced->rollback.length > 0) {
-					if (frame_tails_.size() <= child) { frame_tails_.resize(child + 1); }
-					frame_tails_[child] = advanced->rollback.bytes;
-				}
-				frames_.push_back(frame_of(at + node.subtree, *advanced));
-			}
+			if (node.subtree > 1) { frames_.push_back(frame_of(at + node.subtree, *advanced, std::bit_cast<char>(node.byte))); }
 			++at;
 		}
 	}
@@ -307,7 +295,7 @@ private:
 			auto const sub_end = at + node.subtree;
 			auto const& cached = first_byte_.at(node.byte);
 			if ((cached.gen != mask_gen_ || cached.kind != FirstByteKind::Refused) && accepts_prefix(vocabulary, std::bit_cast<char>(node.byte))) {
-				walk(trie, at, sub_end, committed_);
+				walk(trie, at, sub_end);
 			}
 			at = sub_end;
 		}
@@ -338,7 +326,7 @@ private:
 			    contained(slice, index, next.lexer, chars) == Containment::Contained) {
 				for (auto const bit : std::span{band.trie.leaves}.subspan(branch.first, branch.count)) { bits_.set(bit); }
 			} else {
-				walk(band.trie, branch.node, branch.end, committed_);
+				walk(band.trie, branch.node, branch.end);
 			}
 		}
 	}
@@ -400,10 +388,11 @@ private:
 		std::optional<AcceptPoint> accept;
 		Boundary boundary;
 		std::uint8_t tail_len;
+		char byte;
 	};
-	[[nodiscard]] static constexpr auto frame_of(std::uint32_t end, Position const& pos) noexcept -> Frame {
+	[[nodiscard]] static constexpr auto frame_of(std::uint32_t end, Position const& pos, char byte) noexcept -> Frame {
 		return {.end = end, .lexer = pos.lexer, .top = pos.top, .units = pos.units, .byte_offset = pos.byte_offset,
-		        .accept = pos.rollback.accept, .boundary = pos.boundary, .tail_len = pos.rollback.length};
+		        .accept = pos.rollback.accept, .boundary = pos.boundary, .tail_len = pos.rollback.length, .byte = byte};
 	}
 
 	Grammar grammar_;
@@ -411,6 +400,7 @@ private:
 	Position committed_{};
 	std::vector<Position> history_;
 	std::string committed_bytes_;
+	std::vector<std::uint32_t> controls_;
 	Phase phase_ = Phase::Open;
 	MaskState mask_state_ = MaskState::Stale;
 	Bits bits_;
@@ -418,7 +408,6 @@ private:
 	std::size_t row_words_;
 	std::vector<std::uint32_t> probe_;
 	std::vector<Frame> frames_;
-	std::vector<std::array<std::uint8_t, max_rollback_bytes>> frame_tails_;
 	std::array<FirstByte, 256> first_byte_{};
 	std::uint64_t mask_gen_ = 0;
 	std::array<std::vector<Containment>, slice_count> containment_;
@@ -436,19 +425,20 @@ export [[nodiscard]] auto card_rows_u32(MaskView const& mask, model::Card card) 
 }
 
 export [[nodiscard]] auto engine_vocabulary(tokenizer::Tokenizer const& tokenizer) -> Vocabulary {
-	auto tokens = std::vector<TokenBytes>{};
-	tokens.reserve(tokenizer::vocabulary);
-	for (auto id = tokenizer::Id{0}; id < tokenizer::vocabulary; ++id) {
-		if (auto const added = tokenizer::added(id); added && tokenizer::entry(*added).role == tokenizer::Role::Special) { continue; }
-		auto const text = tokenizer.token(id).value();
-		if (!text.contains(control_prefix)) { tokens.push_back({.token = id, .bytes = std::string{text}, .row = id}); }
-	}
-	tokens.insert(tokens.end(), {call_start, call_end, think_end});
 	auto const ends = std::array{
 	    EndToken{.token = tokenizer::id(tokenizer::Added::im_end), .row = tokenizer::id(tokenizer::Added::im_end)},
 	    EndToken{.token = tokenizer::id(tokenizer::Added::endoftext), .row = tokenizer::id(tokenizer::Added::endoftext)},
 	};
-	auto out = Vocabulary::make(tokens, ends, engine_layout);
+	auto out = Vocabulary{ends, engine_layout, 0, [&tokenizer](auto add) {
+		for (auto id = tokenizer::Id{0}; id < tokenizer::vocabulary; ++id) {
+			if (auto const added = tokenizer::added(id); added && tokenizer::entry(*added).role == tokenizer::Role::Special) { continue; }
+			auto const text = tokenizer.token(id).value();
+			if (!text.contains(control_prefix)) { add(MemberView{.bytes = text, .token = id, .row = id}); }
+		}
+		add(call_start);
+		add(call_end);
+		add(think_end);
+	}};
 	out.control_ = control_prefix;
 	return out;
 }

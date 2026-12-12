@@ -121,73 +121,9 @@ auto append_bits(std::vector<std::size_t>& bits, auto const& leaf, std::size_t r
 export class Vocabulary {
 public:
 	[[nodiscard]] static auto make(std::span<TokenBytes const> tokens, std::span<EndToken const> ends, Layout layout) -> Vocabulary {
-		auto out = Vocabulary{};
-		out.layout_ = layout;
 		auto const identity = [](auto const& entry) { return entry.token == entry.row; };
 		auto const shared = layout.tokens <= layout.rows && std::ranges::all_of(ends, identity) && std::ranges::all_of(tokens, identity);
-		auto const row_base = shared ? 0UZ : words_for(layout.tokens) * 32;
-		out.words_ = row_base / 32 + words_for(layout.rows);
-		for (auto const end : ends) {
-			core::invariant(end.token < layout.tokens && end.row < layout.rows);
-			append_bits(out.ends_, end, row_base);
-		}
-		out.bytes_.resize(layout.tokens);
-		auto store = regex::Store{std::size_t{1} << 16U};
-		auto const json_cls = regex::CharClass::all().minus(regex::CharClass::of(std::to_array<regex::Range>({
-		    {.low = 0, .high = 0x1f}, {.low = '"', .high = '"'}, {.low = '<', .high = '<'}, {.low = '\\', .high = '\\'}, {.low = 0x7f, .high = 0x7f},
-		})));
-		auto automata = std::vector<regex::Automaton>{};
-		for (auto const& set : {json_cls, regex::CharClass::all().minus(regex::CharClass::single('<'))}) {
-			auto built = regex::Automaton::build(store, store.repeat(regex::characters(store, set), 1, regex::unbounded), 4096);
-			core::invariant(built.has_value());
-			automata.push_back(std::move(*built));
-		}
-		auto parts = std::array<std::vector<MemberView>, 3>{};
-		for (auto const& token : tokens) {
-			core::invariant(!token.bytes.empty() && token.token < layout.tokens && token.row < layout.rows);
-			auto const slice = std::ranges::find_if(automata, [&token](regex::Automaton const& a) { return a.matches(token.bytes); });
-			parts.at(core::narrow<std::size_t>(slice - automata.begin())).push_back({.bytes = token.bytes, .token = token.token, .row = token.row});
-			out.bytes_[token.token] = token.bytes;
-		}
-		auto units = std::vector<regex::Automaton>{};
-		for (auto const unit : {Unit::Character, Unit::JsonCharacter}) {
-			core::invariant(std::to_underlying(unit) == units.size());
-			auto built = regex::Automaton::build(store, unit_language(store, unit), 4096);
-			core::invariant(built.has_value());
-			units.push_back(std::move(*built));
-		}
-		for (auto const index : {std::size_t{0}, std::size_t{1}}) {
-			auto banded = std::array<std::vector<MemberView>, band_ends.size() + 1>{};
-			for (auto const& entry : parts.at(index)) {
-				auto const length = characters_of(entry.bytes);
-				auto const band = std::ranges::find_if(band_ends, [length](std::uint32_t end) { return length <= end; });
-				banded.at(core::narrow<std::size_t>(band - band_ends.begin())).push_back(entry);
-			}
-			auto slice = Slice{.characters = std::move(automata.at(index)), .bands = {}};
-			auto through = Bits{.words = std::vector<std::uint32_t>(out.words_)};
-			for (auto& members : banded) {
-				auto min_units = std::array<std::uint32_t, unit_count>{};
-				min_units.fill(no_units);
-				auto max_chars = std::uint32_t{0};
-				for (auto const& entry : members) {
-					max_chars = std::max(max_chars, characters_of(entry.bytes));
-					for (auto const [unit, automaton] : std::views::enumerate(units)) {
-						if (auto const read = units_of(automaton, entry.bytes)) {
-							auto& least = min_units.at(core::narrow<std::size_t>(unit));
-							least = std::min(least, *read);
-						}
-					}
-				}
-				auto trie = make_trie(std::move(members), row_base);
-				for (auto const bit : trie.leaves) { through.set(bit); }
-				auto branches = branches_of(trie);
-				slice.bands.push_back({.trie = std::move(trie), .through = through, .branches = std::move(branches),
-				                       .max_characters = max_chars, .min_units = min_units});
-			}
-			out.slices_.push_back(std::move(slice));
-		}
-		out.rest_ = make_trie(std::move(parts.at(2)), row_base);
-		return out;
+		return Vocabulary{ends, layout, shared ? 0UZ : words_for(layout.tokens) * 32, [tokens](auto add) { std::ranges::for_each(tokens, add); }};
 	}
 
 	[[nodiscard]] auto layout() const -> Layout { return layout_; }
@@ -204,7 +140,64 @@ public:
 
 private:
 	friend auto engine_vocabulary(tokenizer::Tokenizer const&) -> Vocabulary;
-	Vocabulary() = default;
+	Vocabulary(std::span<EndToken const> ends, Layout layout, std::size_t row_base, auto read)
+	    : layout_{layout}, words_{row_base / 32 + words_for(layout.rows)}, bytes_(layout.tokens) {
+		for (auto const end : ends) {
+			core::invariant(end.token < layout.tokens && end.row < layout.rows);
+			append_bits(ends_, end, row_base);
+		}
+		auto store = regex::Store{std::size_t{1} << 16U};
+		auto const json_cls = regex::CharClass::all().minus(regex::CharClass::of(std::to_array<regex::Range>({
+		    {.low = 0, .high = 0x1f}, {.low = '"', .high = '"'}, {.low = '<', .high = '<'}, {.low = '\\', .high = '\\'}, {.low = 0x7f, .high = 0x7f},
+		})));
+		auto automata = std::vector<regex::Automaton>{};
+		for (auto const& set : {json_cls, regex::CharClass::all().minus(regex::CharClass::single('<'))}) {
+			auto built = regex::Automaton::build(store, store.repeat(regex::characters(store, set), 1, regex::unbounded), 4096);
+			core::invariant(built.has_value());
+			automata.push_back(std::move(*built));
+		}
+		auto const json = regex::Automaton::build(store, unit_language(store, Unit::JsonCharacter), 4096);
+		core::invariant(json.has_value());
+		struct Bucket {
+			std::vector<MemberView> members;
+			std::uint32_t max_characters = 0;
+			std::array<std::uint32_t, unit_count> min_units{no_units, no_units};
+		};
+		auto bands = std::array<std::array<Bucket, band_ends.size() + 1>, slice_count>{};
+		auto rest = std::vector<MemberView>{};
+		read([&](auto const& token) {
+			core::invariant(!token.bytes.empty() && token.token < layout.tokens && token.row < layout.rows);
+			bytes_[token.token] = token.bytes;
+			auto const entry = MemberView{.bytes = token.bytes, .token = token.token, .row = token.row};
+			auto const slice = std::ranges::find_if(automata, [&](regex::Automaton const& a) { return a.matches(entry.bytes); });
+			if (slice == automata.end()) { rest.push_back(entry); return; }
+			// Both slice DFAs accept whole scalars. Only JSON escapes can change the number of counted units.
+			auto const length = characters_of(entry.bytes);
+			auto const band = std::ranges::lower_bound(band_ends, length);
+			auto& bucket = bands.at(core::narrow<std::size_t>(slice - automata.begin())).at(core::narrow<std::size_t>(band - band_ends.begin()));
+			bucket.members.push_back(entry);
+			bucket.max_characters = std::max(bucket.max_characters, length);
+			auto& chars = bucket.min_units.at(std::to_underlying(Unit::Character));
+			auto& escaped = bucket.min_units.at(std::to_underlying(Unit::JsonCharacter));
+			chars = std::min(chars, length);
+			escaped = std::min(escaped, entry.bytes.contains('\\') ? units_of(*json, entry.bytes).value_or(no_units) : length);
+		});
+		for (auto index = 0UZ; index < bands.size(); ++index) {
+			auto slice = Slice{.characters = std::move(automata.at(index)), .bands = {}};
+			auto through = Bits{.words = std::vector<std::uint32_t>(words_)};
+			for (auto& bucket : bands.at(index)) {
+				if (bucket.members.empty()) { continue; }
+				auto trie = make_trie(std::move(bucket.members), row_base);
+				for (auto const bit : trie.leaves) { through.set(bit); }
+				auto branches = branches_of(trie);
+				slice.bands.push_back({.trie = std::move(trie), .through = through, .branches = std::move(branches),
+				                       .max_characters = bucket.max_characters, .min_units = bucket.min_units});
+			}
+			slices_.push_back(std::move(slice));
+		}
+		rest_ = make_trie(std::move(rest), row_base);
+	}
+
 	std::optional<char> control_;
 
 	Layout layout_{};

@@ -308,10 +308,7 @@ struct AcceptPoint { LexerState lexer; std::uint32_t units; [[nodiscard]] conste
 struct RollbackTail {
 	std::optional<AcceptPoint> accept;
 	std::uint8_t length;
-	std::array<std::uint8_t, max_rollback_bytes> bytes;
-
-	[[nodiscard]] constexpr auto span() const -> std::span<std::uint8_t const> { return std::span<std::uint8_t const>{bytes}.first(length); }
-	[[nodiscard]] constexpr auto operator==(RollbackTail const& o) const -> bool { return accept == o.accept && length == o.length && std::ranges::equal(span(), o.span()); }
+	[[nodiscard]] constexpr auto operator==(RollbackTail const&) const -> bool = default;
 };
 
 export struct Position {
@@ -337,7 +334,8 @@ public:
 		return between(compute(grammar, std::nullopt, {.lexer = dead_lexer, .scan = Scan::Greedy}, {}, std::nullopt, 0), 0);
 	}
 
-	[[nodiscard]] auto advance(Grammar const& grammar, Position const& from, std::uint8_t byte) -> std::optional<Position> {
+	[[nodiscard]] auto advance(Grammar const& grammar, Position const& from, std::uint8_t byte,
+	                           std::ranges::random_access_range auto const& input) -> std::optional<Position> {
 		auto [next, tick] = lexer_.step_tick(grammar, from.lexer, byte);
 		if (next == dead_lexer && from.boundary == Boundary::Between) { return std::nullopt; }
 		auto top = from.top;
@@ -346,7 +344,7 @@ public:
 		if (next == dead_lexer) {
 			auto const& info = lexer_.info(from.lexer);
 			auto const ending = greedy_ending(grammar, from.lexer, from.units);
-			if (ending.empty()) { return from.rollback.accept ? rollback_and_replay(grammar, from, *from.rollback.accept, byte) : std::nullopt; }
+			if (ending.empty()) { return from.rollback.accept ? rollback_and_replay(grammar, from, *from.rollback.accept, byte, input) : std::nullopt; }
 			top = push(grammar, top, {.lexer = from.lexer, .scan = Scan::Greedy}, ending, info.guard, from.byte_offset) + 1;
 			auto const start = rows_[top - 1].lexer_start;
 			auto const stepped = lexer_.step_tick(grammar, start, byte);
@@ -390,26 +388,28 @@ public:
 			rollback.accept = {.lexer = next, .units = units};
 		} else if (source == Boundary::Inside && from.rollback.accept && from.rollback.length < max_rollback_bytes) {
 			rollback = from.rollback;
-			rollback.bytes.at(rollback.length++) = byte;
+			++rollback.length;
 		}
 		return Position{.lexer = next, .top = top, .boundary = Boundary::Inside, .units = units, .byte_offset = next_offset, .rollback = rollback};
 	}
 
-	[[nodiscard]] auto finalize(Grammar const& grammar, Position const& at) -> std::optional<std::uint32_t> {
+	[[nodiscard]] auto finalize(Grammar const& grammar, Position const& at, std::string_view input) -> std::optional<std::uint32_t> {
 		if (at.boundary == Boundary::Between) {
 			return rows_[at.top - 1].completion == Completion::Complete ? std::optional{at.top - 1} : std::nullopt;
 		}
 		auto const& info = lexer_.info(at.lexer);
 		auto const ending = greedy_ending(grammar, at.lexer, at.units);
 		if (ending.empty()) {
-			auto const replayed = at.rollback.accept ? rollback_and_replay(grammar, at, *at.rollback.accept, std::nullopt) : std::nullopt;
-			return replayed ? finalize(grammar, *replayed) : std::nullopt;
+			auto const replayed = at.rollback.accept ? rollback_and_replay(grammar, at, *at.rollback.accept, std::nullopt, input) : std::nullopt;
+			return replayed ? finalize(grammar, *replayed, input) : std::nullopt;
 		}
 		auto const index = push(grammar, at.top, {.lexer = at.lexer, .scan = Scan::Greedy}, ending, info.guard, at.byte_offset);
 		return rows_[index].completion == Completion::Complete ? std::optional{index} : std::nullopt;
 	}
 
-	[[nodiscard]] auto accepting(Grammar const& grammar, Position const& at) -> bool { return finalize(grammar, at).has_value(); }
+	[[nodiscard]] auto accepting(Grammar const& grammar, Position const& at, std::string_view input) -> bool {
+		return finalize(grammar, at, input).has_value();
+	}
 
 	[[nodiscard]] auto greedy_accepts(Grammar const& grammar, LexerState state, std::uint32_t units) const -> bool {
 		auto const flags = lexer_.flags(state);
@@ -480,10 +480,11 @@ private:
 	}
 
 	[[nodiscard]] auto rollback_and_replay(Grammar const& grammar, Position const& from, AcceptPoint accept,
-	                                       std::optional<std::uint8_t> extra_byte) -> std::optional<Position> {
+	                                       std::optional<std::uint8_t> extra_byte, std::ranges::random_access_range auto const& input)
+	    -> std::optional<Position> {
 		auto const tail_length = from.rollback.length;
-		core::invariant(tail_length > 0 && tail_length <= max_rollback_bytes);
-		auto const tail_bytes = from.rollback.bytes;
+		core::invariant(tail_length > 0 && tail_length <= max_rollback_bytes && tail_length <= from.byte_offset && from.byte_offset <= std::ranges::size(input));
+		// Each successful step consumes exactly one input byte, even when an earlier delimiter is replayed.
 		auto const accept_end = from.byte_offset - std::uint32_t{tail_length};
 		auto const& accept_info = lexer_.info(accept.lexer);
 		auto const accept_ending = greedy_ending(grammar, accept.lexer, accept.units);
@@ -492,12 +493,12 @@ private:
 		                         accept_ending, accept_info.guard, accept_end);
 		if (empty(pushed)) { return std::nullopt; }
 		auto pos = between(pushed, accept_end);
-		for (auto i = std::uint8_t{0}; i < tail_length; ++i) {
-			auto const replayed = advance(grammar, pos, tail_bytes.at(i));
+		for (auto const b : input | std::views::drop(accept_end) | std::views::take(tail_length)) {
+			auto const replayed = advance(grammar, pos, std::bit_cast<std::uint8_t>(b), input);
 			if (!replayed) { return std::nullopt; }
 			pos = *replayed;
 		}
-		return extra_byte ? advance(grammar, pos, *extra_byte) : std::optional{pos};
+		return extra_byte ? advance(grammar, pos, *extra_byte, input) : std::optional{pos};
 	}
 
 	[[nodiscard]] auto push(Grammar const& grammar, std::uint32_t top, ScanKey key, std::span<Lexeme const> lexemes,
