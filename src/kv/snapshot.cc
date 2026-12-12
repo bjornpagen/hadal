@@ -71,15 +71,20 @@ export struct SnapshotState {
 	[[nodiscard]] constexpr auto indexer_blocks() const -> Count { return positions / model::idx_compress_ratio; }
 	[[nodiscard]] constexpr auto indexer_tail_tokens() const -> Count { return positions % model::idx_compress_ratio; }
 	[[nodiscard]] constexpr auto qsa_bytes_per_card() const -> Count {
-		return positions * (model::kv_bytes_per_token_per_card(kv_format) + model::indexer_k_bytes_per_token_per_card());
+		return positions * model::kv_bytes_per_token_per_card(kv_format) +
+		       indexer_blocks() * model::idx_compress_ratio * model::indexer_k_bytes_per_token_per_card();
 	}
 	[[nodiscard]] constexpr auto gdn_state_bytes_per_card() const -> Count { return model::gdn_state_bytes_per_slot(gdn_format); }
 	[[nodiscard]] constexpr auto gdn_conv_bytes_per_card() const -> Count { return model::gdn_conv_bytes_per_slot(); }
 	[[nodiscard]] constexpr auto ple_conv_bytes_per_card() const -> Count { return model::ple_conv_bytes_per_slot(); }
 	[[nodiscard]] constexpr auto dflash2_window_tokens() const -> Count { return std::min(positions, model::df2_window); }
 	[[nodiscard]] constexpr auto dflash2_write_pos() const -> Count { return positions % model::df2_window; }
-	[[nodiscard]] constexpr auto dflash2_bytes_per_card() const -> Count { return model::df2_ring_bytes_per_slot(); }
-	[[nodiscard]] constexpr auto state_bytes_per_card() const -> Count { return model::snapshot_state_bytes_per_slot(gdn_format); }
+	[[nodiscard]] constexpr auto dflash2_bytes_per_card() const -> Count {
+		return dflash2_window_tokens() * (model::df2_ring_bytes_per_slot() / model::df2_window);
+	}
+	[[nodiscard]] constexpr auto state_bytes_per_card() const -> Count {
+		return model::snapshot_state_bytes_per_slot(gdn_format) - model::df2_ring_bytes_per_slot() + dflash2_bytes_per_card();
+	}
 	[[nodiscard]] constexpr auto total_bytes_per_card() const -> Count { return qsa_bytes_per_card() + state_bytes_per_card(); }
 
 	[[nodiscard]] constexpr auto operator==(SnapshotState const&) const -> bool = default;

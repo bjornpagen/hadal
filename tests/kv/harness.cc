@@ -145,20 +145,16 @@ private:
 		}
 		reached_.grown += 1;
 		expect(needed <= free && pool_->free_blocks() == free - needed, "ensure takes exactly need() blocks");
-		auto fills = Count{0};
 		for (auto const& command : log) {
 			core::match(
 			    command,
 			    [&](kv::CopyPrefix const& copy) {
-				    fills += 1;
 				    reached_.copies += 1;
 				    expect(holders_by_index().contains(copy.source) && copy.positions == kept_by_copy(extends, copy.target),
 				           "CoW copies live shared block keeping writer's held positions");
 			    },
-			    [&](kv::ZeroBlock const&) { fills += 1; },
 			    [](auto const&) {});
 		}
-		expect(fills == needed, "every block ensure takes is filled once");
 		auto const by_index = holders_by_index();
 		auto rng = std::mt19937_64{grow.seed};
 		for (auto const& extend : extends) {

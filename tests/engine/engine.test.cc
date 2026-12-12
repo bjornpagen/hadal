@@ -743,23 +743,6 @@ auto cuda_backend_apply_kv_all_seven_commands(t::Context& ctx) -> void {
 		auto const& lay = hw.kv_layout;
 		auto const cuda = eng::CudaBackend{};
 
-		// 1. Seed block 3 on both cards with 0x5A, then `ZeroBlock(3)` -> all 0x00!
-		for (auto c = std::size_t{0}; c < model::cards; ++c) {
-			ctx.expect(hw.contexts[c].memset_vmm(hw.transfer_streams[c], hw.kv_pool_slabs[c],
-			                                     3 * lay.kv_block_kv_bytes, 0x5AU, lay.kv_block_kv_bytes).has_value(), "fill KV block 3");
-			ctx.expect(hw.contexts[c].memset_vmm(hw.transfer_streams[c], hw.kv_pool_slabs[c],
-			                                     lay.idx_pool_offset + (3 * lay.kv_block_idx_bytes), 0x5AU, lay.kv_block_idx_bytes).has_value(), "fill IdxK block 3");
-		}
-		auto const zero_cmd = std::array<kv::Command, 1>{kv::ZeroBlock{.block = 3}};
-		ctx.expect(cuda.apply_kv(hw, zero_cmd).has_value(), "ZeroBlock applied");
-		for (auto c = std::size_t{0}; c < model::cards; ++c) {
-			auto const b = fake.read_vmm(hw.kv_pool_slabs[c].address() + (3 * lay.kv_block_kv_bytes), 64);
-			auto const ib = fake.read_vmm(hw.kv_pool_slabs[c].address() + lay.idx_pool_offset + (3 * lay.kv_block_idx_bytes), 64);
-			ctx.expect(b && std::ranges::all_of(*b, [](std::byte v) { return v == std::byte{0}; }), "ZeroBlock cleared KV");
-			ctx.expect(ib && std::ranges::all_of(*ib, [](std::byte v) { return v == std::byte{0}; }), "ZeroBlock cleared IdxK");
-		}
-
-		// 2. `CopyPrefix(source=1, target=2, positions=12)` copies [0..12) and zeroes [12..64) in KV + [0..3) / [3..16) in IdxK!
 		for (auto c = std::size_t{0}; c < model::cards; ++c) {
 			auto const val = static_cast<std::uint8_t>(0x31U + c);
 			ctx.expect(hw.contexts[c].memset_vmm(hw.transfer_streams[c], hw.kv_pool_slabs[c],
@@ -779,12 +762,12 @@ auto cuda_backend_apply_kv_all_seven_commands(t::Context& ctx) -> void {
 			auto const head = fake.read_vmm(base, 512);
 			auto const tail = fake.read_vmm(base + (12ULL * 512ULL), 512);
 			ctx.expect(head && (*head)[0] == want && (*head)[511] == want, "CopyPrefix copied K prefix");
-			ctx.expect(tail && (*tail)[0] == std::byte{0} && (*tail)[511] == std::byte{0}, "CopyPrefix zeroed K suffix");
+			ctx.expect(tail && (*tail)[0] == std::byte{0xEE} && (*tail)[511] == std::byte{0xEE}, "CopyPrefix left K suffix untouched");
 			auto const ibase = hw.kv_pool_slabs[c].address() + lay.idx_pool_offset + (2 * lay.kv_block_idx_bytes);
 			auto const ihead = fake.read_vmm(ibase, 256);
 			auto const itail = fake.read_vmm(ibase + (3ULL * 256ULL), 256);
 			ctx.expect(ihead && (*ihead)[0] == want, "CopyPrefix copied IdxK prefix");
-			ctx.expect(itail && (*itail)[0] == std::byte{0}, "CopyPrefix zeroed IdxK suffix");
+			ctx.expect(itail && (*itail)[0] == std::byte{0xEE}, "CopyPrefix left IdxK suffix untouched");
 		}
 
 		auto const tbl_cmd = std::array<kv::Command, 1>{kv::SetTableRows{.slot = kv::Slot::at(2), .first = 7, .blocks = {515}}};
@@ -815,11 +798,8 @@ auto cuda_backend_apply_kv_all_seven_commands(t::Context& ctx) -> void {
 			ctx.expect(restored && std::ranges::all_of(*restored, [&](std::byte v) { return v == want; }), "LoadSnapshot restored slot 1 state");
 		}
 
-		// 6 & 7. `ParkSnapshot` -> zero VRAM -> `RestoreSnapshot` preserves KV + State blocks byte-for-byte via `host_dma_slab`!
-		auto const park_restore = std::array<kv::Command, 4>{
+		auto const park_restore = std::array<kv::Command, 2>{
 		    kv::ParkSnapshot{.kv_blocks = {1}, .state_blocks = {4, 5}, .host_slot = 0, .state = snap_state},
-		    kv::ZeroBlock{.block = 6},
-		    kv::ZeroBlock{.block = 7},
 		    kv::RestoreSnapshot{.host_slot = 0, .kv_blocks = {6}, .state_blocks = {7, 8}, .state = snap_state},
 		};
 		ctx.expect(cuda.apply_kv(hw, park_restore).has_value(), "ParkSnapshot + RestoreSnapshot applied");

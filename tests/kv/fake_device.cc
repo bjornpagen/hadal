@@ -52,9 +52,8 @@ export template<Geometry G>
 }
 
 export struct Garbage { [[nodiscard]] constexpr auto operator==(Garbage const&) const -> bool = default; };
-export struct Zero { [[nodiscard]] constexpr auto operator==(Zero const&) const -> bool = default; };
 export struct Kv { std::uint64_t chain; [[nodiscard]] constexpr auto operator==(Kv const&) const -> bool = default; };
-export using Cell = std::variant<Garbage, Zero, Kv>;
+export using Cell = std::variant<Garbage, Kv>;
 
 export struct Part {
 	std::uint64_t state;
@@ -78,13 +77,12 @@ public:
 		log_.push_back(command);
 		core::match(
 		    command,
-		    [&](kv::ZeroBlock const& zero) { block(zero.block) = std::vector<Cell>(G.block_tokens, Cell{Zero{}}); },
 		    [&](kv::CopyPrefix const& copy) {
 			    auto const source = core::alternative<std::vector<Cell>>(block(copy.source));
 			    if (!source || copy.positions > G.block_tokens || copy.source == copy.target) {
 				    return violation(std::format("copy of block {} into {} is not a kv prefix copy", copy.source, copy.target));
 			    }
-			    auto cells = std::vector<Cell>(G.block_tokens, Cell{Zero{}});
+			    auto cells = std::vector<Cell>(G.block_tokens, Cell{Garbage{}});
 			    std::ranges::copy(std::span{*source}.first(copy.positions), cells.begin());
 			    block(copy.target) = std::move(cells);
 		    },
@@ -92,6 +90,8 @@ public:
 			    auto row = set.first;
 			    for (auto const id : set.blocks) {
 				    if (row >= G.table_blocks || id >= G.pool_blocks) { return violation(std::format("table entry {} names block {}", row, id)); }
+				    // A recycled snapshot part becomes an unwritten page on publication.
+				    if (std::holds_alternative<Part>(block(id))) { block(id) = std::vector<Cell>(G.block_tokens, Cell{Garbage{}}); }
 				    tables_[set.slot.index()][row++] = id;
 			    }
 		    },

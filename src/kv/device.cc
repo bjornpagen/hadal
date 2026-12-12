@@ -7,12 +7,7 @@ import :snapshot;
 
 namespace engine::kv {
 
-/** Zeroes every position of `block` on both cards so masked attention rows never multiply by NaN. */
-export struct ZeroBlock {
-	BlockIndex block;
-};
-
-/** Copies positions `[0, positions)` of `source` into `target` and zeroes the remainder (copy-on-write). */
+/** Copies only committed positions and complete index groups. The next writer owns the suffix. */
 export struct CopyPrefix {
 	BlockIndex source;
 	BlockIndex target;
@@ -57,7 +52,7 @@ export struct RestoreSnapshot {
 };
 
 /** Geometry-independent pool command sequence applied in order before any kernel reads touched blocks or tables. */
-export using Command = std::variant<ZeroBlock, CopyPrefix, SetTableRows, SaveSnapshot, LoadSnapshot, ParkSnapshot, RestoreSnapshot>;
+export using Command = std::variant<CopyPrefix, SetTableRows, SaveSnapshot, LoadSnapshot, ParkSnapshot, RestoreSnapshot>;
 
 /** A device the pool can drive: it accepts the pool's commands in order. */
 export template<class D>

@@ -202,11 +202,8 @@ public:
 				blocks.entries[idx] = copy;
 				first = std::min(first, idx);
 			}
-			for (auto idx = blocks.size; idx < want; ++idx) {
-				auto const fresh = allocate_kv({.tables = 1, .held = 0});
-				device.apply(Command{ZeroBlock{.block = index_of(fresh)}});
-				blocks.entries[idx] = fresh;
-			}
+			// Both attention schedules publish every new row before reading it, even on a partial page.
+			for (auto idx = blocks.size; idx < want; ++idx) { blocks.entries[idx] = allocate_kv({.tables = 1, .held = 0}); }
 			blocks.size = std::max(blocks.size, want);
 			publish(device, extend.slot, first, want);
 		}
