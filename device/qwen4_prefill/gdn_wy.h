@@ -23,7 +23,7 @@ namespace engine::device::qwen4_prefill {
 
 namespace gdn_detail {
 
-inline constexpr int chunk = wy_chunk_size, head_dim = static_cast<int>(model::gdn_head_dim), conv_k = static_cast<int>(model::gdn_conv_k);
+inline constexpr int chunk = wy_chunk_size, last = chunk - 1, head_dim = static_cast<int>(model::gdn_head_dim), conv_k = static_cast<int>(model::gdn_conv_k);
 inline constexpr int conv_hist_len = conv_k - 1, v_heads_per_cta = static_cast<int>(model::gdn_v_heads_per_card / model::gdn_k_heads_per_card);
 inline constexpr int warps_per_v_head = 4, total_warps = v_heads_per_cta * warps_per_v_head, p_stride = chunk + 8;
 inline constexpr uint32_t u_chunk = static_cast<uint32_t>(chunk), u_hd = static_cast<uint32_t>(head_dim), u_wpv = static_cast<uint32_t>(warps_per_v_head);
@@ -307,7 +307,8 @@ __attribute__((device, always_inline)) inline void fill_p_from_t(GdnWyShared& sm
                                                                  ScaleFn&& col_scale) {
 	for (uint32_t idx = w_in_vh * 32U + lane_id; idx < static_cast<uint32_t>(chunk * chunk); idx += 128U) {
 		int const i = static_cast<int>(idx / static_cast<uint32_t>(chunk)), j = static_cast<int>(idx % static_cast<uint32_t>(chunk));
-		smem.p_tile[vh_local][i][j] = prims::round_to_bf16(smem.t_fp32[vh_local][i][j] * col_scale(j));
+		float const inverse = i >= j ? smem.t_fp32[vh_local][last - i][last - j] : 0.0F;
+		smem.p_tile[vh_local][i][j] = prims::round_to_bf16(inverse * col_scale(j));
 	}
 	sync_vhead(vh_local);
 }
@@ -386,24 +387,21 @@ __attribute__((device, always_inline)) inline void run_gdn_wy_prefill(GdnWyParam
 		prims::SharedAddress const q_addr = prims::shared_address(smem.q_stage[cur].bytes), k_addr = prims::shared_address(smem.k_stage[cur].bytes);
 		prims::SharedAddress const v_addr = prims::shared_address(smem.v_stage[cur][vh_local].bytes), w_addr = prims::shared_address(smem.w_tile[vh_local].bytes);
 
+		// Reflect the inverse into the unused upper triangle. Lane j reads immutable coefficients and its own inverse column.
+		auto& triangles = smem.t_fp32[vh_local];
 		mma_chunk_dot_32x32(k_addr, k_addr, w_in_vh, lane_id, lane_g, lane_t, [&] __attribute__((always_inline)) (int ri, int cj, float dot_val) {
-			smem.t_fp32[vh_local][ri][cj] = (ri > cj && static_cast<uint32_t>(ri) < valid_len)
+			if (ri <= cj) { return; }
+			triangles[ri][cj] = static_cast<uint32_t>(ri) < valid_len
 			    ? (smem.beta[vh_local][ri] * prims::sfu::fast_exp(smem.g_cum[vh_local][ri] - smem.g_cum[vh_local][cj]) * dot_val) : 0.0F;
 		});
 		sync_vhead(vh_local);
-
 		if (w_in_vh == 0U) {
 			int const j = static_cast<int>(lane_id);
-			smem.t_fp32[vh_local][0][j] = (j == 0) ? 1.0F : 0.0F;
-			prims::sync_warp();
-			for (int i = 1; i < chunk; ++i) {
+			triangles[last - j][last - j] = 1.0F;
+			for (int i = j + 1; i < chunk; ++i) {
 				float sum = 0.0F;
-				if (j < i) {
-					for (int m = j; m < i; ++m) { sum = __builtin_fmaf(-smem.t_fp32[vh_local][i][m], smem.t_fp32[vh_local][m][j], sum); }
-				}
-				prims::sync_warp();
-				smem.t_fp32[vh_local][i][j] = (j < i) ? sum : ((j == i) ? 1.0F : 0.0F);
-				prims::sync_warp();
+				for (int m = j; m < i; ++m) { sum = __builtin_fmaf(-triangles[i][m], triangles[last - m][last - j], sum); }
+				triangles[last - i][last - j] = sum;
 			}
 		}
 		sync_vhead(vh_local);
@@ -426,7 +424,6 @@ __attribute__((device, always_inline)) inline void run_gdn_wy_prefill(GdnWyParam
 			sync_vhead(vh_local);
 			scatter_2x4_swiz<ScatterOp::Diff>(smem.v_stage[cur][vh_local], d_warp_base, lane_g, lane_t, u_acc, ws_acc);
 		}
-		sync_vhead(vh_local);
 
 		mma_chunk_dot_32x32(q_addr, k_addr, w_in_vh, lane_id, lane_g, lane_t, [&] __attribute__((always_inline)) (int ri, int cj, float dot_val) {
 			smem.p_tile[vh_local][ri][cj] = prims::round_to_bf16((ri >= cj && static_cast<uint32_t>(ri) < valid_len)
