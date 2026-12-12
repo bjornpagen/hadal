@@ -241,14 +241,15 @@ private:
 	std::size_t capacity_;
 };
 
-/** Writes into a string reserved to the exact byte length `write` produces. */
+/** A deterministic writer runs once to measure and once to fill the exact reservation. */
 export template<class W>
     requires std::invocable<W const&, Measure&> && std::invocable<W const&, Buffer&>
 [[nodiscard]] auto encode(W const& write) -> std::string {
 	auto measure = Measure{};
 	write(measure);
 	auto buffer = Buffer{measure.bytes()};
-	core::invariant(buffer.append(write).has_value());
+	write(buffer);
+	core::invariant(buffer.available() == 0);
 	return std::move(buffer).take();
 }
 
@@ -256,7 +257,7 @@ template<class Fill>
 [[nodiscard]] auto append_object(Buffer& buffer, Fill const& fill) -> core::Result<void, Overflow> {
 	return buffer.append([&fill](auto& out) { write_object(out, fill); });
 }
-template<class Fill>
+export template<class Fill>
 [[nodiscard]] auto encode_object(Fill const& fill) -> std::string {
 	return encode([&fill](auto& out) { write_object(out, fill); });
 }

@@ -82,38 +82,35 @@ export [[nodiscard]] constexpr auto options_of(json::Effort effort) -> Options {
 
 /** Renders a Responses tool as a chat-format function; custom tools become a single-string `input` function. */
 export [[nodiscard]] auto definition(json::Tool const& tool) -> std::string {
-	return json::encode([&](auto& out) {
-		json::write_object(out, [&]<class O>(json::Members<O>& element) {
-			element.string("type", "function");
-			element.object("function", [&](json::Members<O>& written) {
-				written.string("name", tool.name);
-				if (tool.description) {
-					written.string("description", *tool.description);
-				}
-				core::match(
-				    tool.input,
-				    [&](json::CustomTool const&) {
-					    written.object("parameters", [](json::Members<O>& schema) {
-						    schema.string("type", "object");
-						    schema.object("properties", [](json::Members<O>& props) {
-							    props.object("input", [](json::Members<O>& input) { input.string("type", "string"); });
-						    });
-						    schema.array("required", [](json::Elements<O>& req) { req.string("input"); });
+	return json::encode_object([&tool]<class O>(json::Members<O>& element) {
+		element.string("type", "function");
+		element.object("function", [&](json::Members<O>& written) {
+			written.string("name", tool.name);
+			if (tool.description) {
+				written.string("description", *tool.description);
+			}
+			core::match(
+			    tool.input,
+			    [&](json::CustomTool const&) {
+				    written.object("parameters", [](json::Members<O>& schema) {
+					    schema.string("type", "object");
+					    schema.object("properties", [](json::Members<O>& props) {
+						    props.object("input", [](json::Members<O>& input) { input.string("type", "string"); });
 					    });
-				    },
-				    [&](json::FunctionTool const& fn) {
-					    if (fn.parameters) {
-						    written.json("parameters", *fn.parameters);
-					    }
+					    schema.array("required", [](json::Elements<O>& req) { req.string("input"); });
 				    });
-			});
+			    },
+			    [&](json::FunctionTool const& fn) {
+				    if (fn.parameters) {
+					    written.json("parameters", *fn.parameters);
+				    }
+			    });
 		});
 	});
 }
 
 [[nodiscard]] auto tool_definitions(std::span<json::Tool const> tools) -> std::vector<std::string> {
-	return tools | std::views::transform([](json::Tool const& tool) { return definition(tool); }) |
-	       std::ranges::to<std::vector<std::string>>();
+	return tools | std::views::transform(definition) | std::ranges::to<std::vector<std::string>>();
 }
 
 enum class Stage : std::uint8_t { Reasoning, Content, Calls };

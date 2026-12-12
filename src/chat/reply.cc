@@ -54,8 +54,8 @@ enum class ObjectBrace : std::uint8_t { Unopened, Opened };
 enum class Feed : std::uint8_t { Open, Ended };
 enum class HeaderMatch : std::uint8_t { Complete, Partial, Invalid };
 
-struct InText { Field field; Segment segment; };
-struct OpeningCall { std::string before; Segment origin_segment; std::string header; };
+struct InText { Field field; Segment segment = Segment::Fresh; std::string pending; };
+struct OpeningCall { std::string before; std::string header; };
 struct SeekingParameter {};
 struct StreamingString {};
 struct BufferingCast { std::string name; std::string value; };
@@ -79,9 +79,9 @@ using Region = std::variant<InText, OpeningCall, InCall>;
 struct ParsedHeader { HeaderMatch match; std::size_t end; std::string_view name; };
 
 /** Checks `\r?\n<function=(?P<name>.*?)>` at the front of `text` after `Added::tool_call`. */
-[[nodiscard]] auto match_function_header(std::string_view text, Feed input) -> ParsedHeader {
+[[nodiscard]] auto match_function_header(std::string_view text) -> ParsedHeader {
 	auto const invalid = ParsedHeader{.match = HeaderMatch::Invalid, .end = 0, .name = {}};
-	auto const partial = ParsedHeader{.match = input == Feed::Open ? HeaderMatch::Partial : HeaderMatch::Invalid, .end = 0, .name = {}};
+	auto const partial = ParsedHeader{.match = HeaderMatch::Partial, .end = 0, .name = {}};
 	auto const nl = text.starts_with("\r\n") ? std::optional<std::size_t>{2}
 	                : text.starts_with('\n') ? std::optional<std::size_t>{1}
 	                                         : std::nullopt;
@@ -193,7 +193,7 @@ auto emit_delta(std::vector<Event>& events, std::size_t index, std::string delta
 export class Parser {
 public:
 	[[nodiscard]] static auto make(std::span<json::Tool const> tools, Thinking thinking) -> core::Result<Parser, json::ReadError> {
-		auto const region = InText{.field = opening_field(thinking), .segment = Segment::Fresh};
+		auto const region = InText{.field = opening_field(thinking), .pending = {}};
 		if (tools.empty()) {
 			return Parser{region, std::nullopt};
 		}
@@ -218,9 +218,6 @@ public:
 	[[nodiscard]] auto push(tokenizer::Tokenizer const& tokenizer, tokenizer::Id token)
 	    -> core::Result<std::vector<Event>, tokenizer::DecodeError> {
 		core::invariant(stream_ == Feed::Open);
-		if (!tokenizer.token(token)) {
-			return std::unexpected(tokenizer::DecodeError{.id = token});
-		}
 		auto events = std::vector<Event>{};
 		if (auto const special = tokenizer::added(token); special && handle_special(*special, events)) {
 			return events;
@@ -230,7 +227,7 @@ public:
 			return std::unexpected(piece.error());
 		}
 		if (!piece->empty()) {
-			feed_text(events, *piece, Feed::Open);
+			feed_text(events, *piece);
 		}
 		return events;
 	}
@@ -240,15 +237,8 @@ public:
 		core::invariant(stream_ == Feed::Open);
 		stream_ = Feed::Ended;
 		auto events = std::vector<Event>{};
-		flush_utf8(events);
-		if (std::holds_alternative<OpeningCall>(region_)) {
-			step_opening(events, Feed::Ended);
-		}
-		core::match(
-		    region_,
-		    [&](InText const&) { end_text_segment(events); },
-		    [&](InCall const&) { close_call(events); },
-		    [](OpeningCall const&) {});
+		finish_header(events);
+		if (std::holds_alternative<InCall>(region_)) { close_call(events); }
 		return events;
 	}
 
@@ -257,36 +247,26 @@ private:
 
 	[[nodiscard]] auto handle_special(tokenizer::Added special, std::vector<Event>& events) -> bool {
 		auto const is_eos = special == tokenizer::Added::im_end || special == tokenizer::Added::endoftext;
-		// Resolve an unconfirmed `<tool_call>` header before acting on a new control token.
 		if (std::holds_alternative<OpeningCall>(region_) &&
 		    (special == tokenizer::Added::think || special == tokenizer::Added::tool_call || is_eos)) {
-			flush_utf8(events);
-			step_opening(events, Feed::Ended);
+			finish_header(events);
 		}
 		return core::match(
 		    region_,
-		    [&](InText const& in) -> bool {
+		    [&](InText& in) -> bool {
 			    if (is_eos || (in.field == Field::Reasoning && special == tokenizer::Added::think_end)) {
 				    flush_utf8(events);
-				    end_text_segment(events);
-				    region_ = InText{.field = Field::Content, .segment = Segment::Fresh};
+				    region_ = InText{.field = Field::Content, .pending = {}};
 				    return true;
 			    }
 			    if (in.field == Field::Content && special == tokenizer::Added::think) {
 				    flush_utf8(events);
-				    end_text_segment(events);
-				    region_ = InText{.field = Field::Reasoning, .segment = Segment::Fresh};
+				    region_ = InText{.field = Field::Reasoning, .pending = {}};
 				    return true;
 			    }
 			    if (special == tokenizer::Added::tool_call) {
 				    flush_utf8(events);
-				    if (in.field == Field::Reasoning) {
-					    end_text_segment(events);
-					    region_ = OpeningCall{.before = {}, .origin_segment = Segment::Fresh, .header = {}};
-				    } else {
-					    auto const seg = in.segment;
-					    region_ = OpeningCall{.before = std::exchange(pending_, {}), .origin_segment = seg, .header = {}};
-				    }
+				    region_ = OpeningCall{.before = in.field == Field::Content ? std::move(in.pending) : std::string{}, .header = {}};
 				    return true;
 			    }
 			    return false;
@@ -298,7 +278,7 @@ private:
 			    flush_utf8(events);
 			    close_call(events);
 			    if (special == tokenizer::Added::tool_call) {
-				    region_ = OpeningCall{.before = {}, .origin_segment = Segment::Fresh, .header = {}};
+				    region_ = OpeningCall{};
 			    }
 			    return true;
 		    },
@@ -307,80 +287,56 @@ private:
 
 	auto flush_utf8(std::vector<Event>& events) -> void {
 		if (auto const tail = detokenizer_.finish(); !tail.empty()) {
-			feed_text(events, tail, Feed::Open);
+			feed_text(events, tail);
 		}
 	}
 
-	auto feed_text(std::vector<Event>& events, std::string_view text, Feed input) -> void {
+	auto finish_header(std::vector<Event>& events) -> void {
+		// Draining an incomplete UTF-8 scalar can itself reject the tentative opener.
+		flush_utf8(events);
+		if (auto const opening = core::alternative<OpeningCall>(region_)) { restore(events, *opening); }
+	}
+
+	auto feed_text(std::vector<Event>& events, std::string_view text) -> void {
 		core::match(
 		    region_,
 		    [&](OpeningCall& opening) {
 			    opening.header.append(text);
-			    step_opening(events, input);
+			    step_opening(events, opening);
 		    },
 		    [&](InCall& call) {
 			    call.body.append(text);
 			    call.tail.append(text);
 			    stream_call(events);
 		    },
-		    [&](InText&) {
-			    pending_.append(text);
-			    pending_.erase(0, deliver_text(events, pending_, input));
-		    });
+		    [&](InText& in) { deliver_text(events, in, text); });
 	}
 
-	auto end_text_segment(std::vector<Event>& events) -> void {
-		core::invariant(deliver_text(events, pending_, Feed::Ended) == pending_.size());
-		pending_.clear();
+	// The detokenizer emits complete scalars. Keep trailing space with its segment until another visible byte arrives.
+	static auto deliver_text(std::vector<Event>& events, InText& in, std::string_view text) -> void {
+		auto begin = 0UZ, end = 0UZ;
+		for (auto at = 0UZ; at < text.size();) {
+			auto const c = std::get<core::utf8::Scalar>(core::utf8::step(text.substr(at)));
+			at += c.length;
+			if (!python_space(c.value)) { end = at; }
+			else if (end == 0 && in.segment == Segment::Fresh) { begin = at; }
+		}
+		if (end == 0) {
+			if (in.segment == Segment::Started) { in.pending.append(text); }
+			return;
+		}
+		auto delta = std::exchange(in.pending, std::string{text.substr(end)});
+		delta.append(text.substr(begin, end - begin));
+		if (in.field == Field::Reasoning) {
+			events.emplace_back(ReasoningDelta{.text = std::move(delta)});
+		} else {
+			events.emplace_back(ContentDelta{.text = std::move(delta)});
+		}
+		in.segment = Segment::Started;
 	}
 
-	[[nodiscard]] auto deliver_text(std::vector<Event>& events, std::string_view text, Feed input) -> std::size_t {
-		auto& in = std::get<InText>(region_);
-		auto begin = std::size_t{0};
-		if (in.segment == Segment::Fresh) {
-			while (begin < text.size()) {
-				auto const c = front(text.substr(begin));
-				if (!c) {
-					if (input == Feed::Open) {
-						return begin;
-					}
-					break;
-				}
-				if (!python_space(c->value)) {
-					break;
-				}
-				begin += c->length;
-			}
-		}
-		auto end = begin;
-		for (auto at = begin; at < text.size();) {
-			auto const c = front(text.substr(at));
-			if (!c) {
-				if (input == Feed::Ended) {
-					end = text.size();
-				}
-				break;
-			}
-			at += c->length;
-			if (!python_space(c->value)) {
-				end = at;
-			}
-		}
-		if (end > begin) {
-			auto delta = std::string{text.substr(begin, end - begin)};
-			if (in.field == Field::Reasoning) {
-				events.emplace_back(ReasoningDelta{.text = std::move(delta)});
-			} else {
-				events.emplace_back(ContentDelta{.text = std::move(delta)});
-			}
-			in.segment = Segment::Started;
-		}
-		return input == Feed::Open ? end : text.size();
-	}
-
-	auto step_opening(std::vector<Event>& events, Feed input) -> void {
-		auto& opening = std::get<OpeningCall>(region_);
-		auto const parsed = match_function_header(opening.header, input);
+	auto step_opening(std::vector<Event>& events, OpeningCall& opening) -> void {
+		auto const parsed = match_function_header(opening.header);
 		if (parsed.match == HeaderMatch::Partial) {
 			return;
 		}
@@ -399,13 +355,15 @@ private:
 			}
 			return;
 		}
-		// The bytes after `<tool_call>` did not open `<function=NAME>`: restore as ordinary content.
+		restore(events, opening);
+	}
+
+	auto restore(std::vector<Event>& events, OpeningCall& opening) -> void {
+		// A failed opener makes any preceding whitespace internal, even between two failed openers.
 		auto restored = std::move(opening.before);
 		restored.append(tokenizer::entry(tokenizer::Added::tool_call).spelling).append(opening.header);
-		auto const seg = opening.origin_segment;
-		region_ = InText{.field = Field::Content, .segment = seg};
-		pending_ = std::move(restored);
-		pending_.erase(0, deliver_text(events, pending_, input));
+		auto& in = region_.emplace<InText>(InText{.field = Field::Content, .segment = Segment::Started, .pending = {}});
+		deliver_text(events, in, restored);
 	}
 
 	auto append_value(std::string& out, std::string_view tool, std::string_view param, std::string_view raw) -> void {
@@ -524,7 +482,7 @@ private:
 			call.stream = ClosedBody{};
 		}
 		events.emplace_back(ToolCallEnd{.index = call.index, .arguments = arguments(call.name, call.body)});
-		region_ = InText{.field = Field::Content, .segment = Segment::Fresh};
+		region_ = InText{.field = Field::Content, .pending = {}};
 	}
 
 	[[nodiscard]] auto arguments(std::string_view name, std::string_view body) -> std::string {
@@ -542,7 +500,6 @@ private:
 	std::optional<Casting> casting_;
 	tokenizer::Detokenizer detokenizer_;
 	Region region_;
-	std::string pending_;
 	std::size_t calls_ = 0;
 	Feed stream_ = Feed::Open;
 };

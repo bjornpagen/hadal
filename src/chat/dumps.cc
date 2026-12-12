@@ -91,20 +91,16 @@ namespace engine::chat {
 	auto const point = std::min(mantissa.find('.'), mantissa.size());
 	auto const first = mantissa.find_first_of("123456789");
 	core::invariant(first != std::string_view::npos);
-	auto place = first < point ? core::narrow<std::int64_t>(point - first) - 1 : -core::narrow<std::int64_t>(first - point);
-	if (e != std::string_view::npos) {
-		auto exp_text = decimal.substr(e + 1);
-		auto const negative = exp_text.starts_with('-');
-		if (exp_text.starts_with('-') || exp_text.starts_with('+')) {
-			exp_text.remove_prefix(1);
-		}
-		auto magnitude = std::int64_t{0};
-		if (std::from_chars(exp_text.data(), std::to_address(exp_text.end()), magnitude).ec == std::errc::result_out_of_range) {
-			return !negative;
-		}
-		place += negative ? -magnitude : magnitude;
+	if (e == std::string_view::npos) { return first < point; }
+	auto exp_text = decimal.substr(e + 1);
+	auto const negative = exp_text.starts_with('-');
+	if (negative || exp_text.starts_with('+')) { exp_text.remove_prefix(1); }
+	auto magnitude = std::size_t{0};
+	if (std::from_chars(exp_text.data(), std::to_address(exp_text.end()), magnitude).ec == std::errc::result_out_of_range) {
+		return !negative;
 	}
-	return place >= 0;
+	// Comparing distances avoids adding the exponent to a possibly out-of-range signed position.
+	return first < point ? (!negative || magnitude < point - first) : (!negative && magnitude >= first - point);
 }
 
 enum class DecimalStyle : std::uint8_t { Json, Python };
