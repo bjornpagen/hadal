@@ -17,9 +17,9 @@ inline constexpr unsigned lm_head_top_k_bound = static_cast<unsigned>(sampling::
 inline constexpr unsigned nvlink_top64_bytes = lm_head_top_k_bound * static_cast<unsigned>(sizeof(sampling::Candidate));
 static_assert(nvlink_top64_bytes == 512U && model::vocab_per_card == 124'160 && model::vocab_per_card % 32 == 0);
 
-// A partial seed list already contains every legal token. At a finite cutoff a tie can still win by ID.
+// Masked and seeded rows have no upper bound left to check. Ties can still win by ID.
 [[nodiscard]] constexpr auto can_rescore(float upper, float cutoff) -> bool {
-	return cutoff > padding.logit && upper >= cutoff;
+	return upper > padding.logit && upper >= cutoff;
 }
 
 static_assert(!can_rescore(padding.logit, padding.logit) && !can_rescore(padding.logit, 0.0F) && can_rescore(0.0F, 0.0F));
@@ -33,38 +33,10 @@ struct LmHeadPlanes {
 
 #if defined(__CUDA_ARCH__)
 
-/** Structural candidate accessors unifying `sampling::Candidate` (`.logit`/`.id`) and `DraftCandidate` (`.score`/`.token_id`). */
-template<class Cand>
-[[nodiscard]] __attribute__((device, always_inline)) inline auto cand_score(Cand c) -> float {
-	if constexpr (requires { c.logit; }) { return c.logit; } else { return c.score; }
-}
-template<class Cand>
-[[nodiscard]] __attribute__((device, always_inline)) inline auto cand_id(Cand c) -> unsigned {
-	if constexpr (requires { c.id; }) { return static_cast<unsigned>(c.id); } else { return c.token_id; }
-}
-template<class Cand>
-[[nodiscard]] __attribute__((device, always_inline)) inline auto make_cand(float sc, unsigned id) -> Cand {
-	if constexpr (requires { Cand{.logit = sc, .id = static_cast<int>(id)}; }) {
-		return {.logit = sc, .id = static_cast<int>(id)};
-	} else {
-		return {.score = sc, .token_id = id};
-	}
-}
-template<class Cand>
-[[nodiscard]] __attribute__((device, always_inline)) inline auto cand_ranks_before(Cand a, Cand b) -> bool {
-	if constexpr (requires { sampling::ranks_before(a, b); }) {
-		return sampling::ranks_before(a, b);
-	} else {
-		return cand_score(a) > cand_score(b) || (cand_score(a) == cand_score(b) && cand_id(a) < cand_id(b));
-	}
-}
-
 [[nodiscard]] __attribute__((device, always_inline)) inline auto warp_sum_f64(double val) -> double {
 	for (unsigned dist = 16U; dist != 0U; dist /= 2U) {
-		unsigned long long const bits = __builtin_bit_cast(unsigned long long, val);
-		unsigned const lo = prims::exchange(static_cast<unsigned>(bits & 0xffffffffULL), dist);
-		unsigned const hi = prims::exchange(static_cast<unsigned>(bits >> 32U), dist);
-		val += __builtin_bit_cast(double, (static_cast<unsigned long long>(hi) << 32U) | lo);
+		auto const bits = __builtin_bit_cast(prims::Word2, val);
+		val += __builtin_bit_cast(double, prims::Word2{.word = {prims::exchange(bits.word[0], dist), prims::exchange(bits.word[1], dist)}});
 	}
 	return val;
 }
@@ -235,57 +207,54 @@ compute_sound_screen_bounds(float total_qsum, LmHeadRowMeta const& meta, double 
 	if (!__builtin_isfinite(out_approx) || !__builtin_isfinite(out_upper)) { out_approx = out_upper = __builtin_inff(); }
 }
 
-template<unsigned TopK, class Cand, class RanksBefore>
-__attribute__((device, always_inline)) inline void insert_topk_sorted(Cand* top, Cand cand, RanksBefore&& ranks_before) {
-	if (!ranks_before(cand, top[TopK - 1U])) { return; }
+template<unsigned TopK>
+__attribute__((device, always_inline)) inline void insert_topk_sorted(sampling::Candidate* top, sampling::Candidate cand) {
+	if (!sampling::ranks_before(cand, top[TopK - 1U])) { return; }
 	unsigned pos = TopK - 1U;
-	while (pos > 0U && ranks_before(cand, top[pos - 1U])) { top[pos] = top[pos - 1U]; --pos; }
+	while (pos > 0U && sampling::ranks_before(cand, top[pos - 1U])) { top[pos] = top[pos - 1U]; --pos; }
 	top[pos] = cand;
 }
 
-template<unsigned TopK, class Cand, class RanksBefore>
-__attribute__((device, always_inline)) inline void sort_topk_in_place(Cand* top, RanksBefore&& ranks_before) {
+template<unsigned TopK>
+__attribute__((device, always_inline)) inline void sort_topk_in_place(sampling::Candidate* top) {
 	for (unsigned i = 1U; i < TopK; ++i) {
-		Cand const key = top[i];
+		sampling::Candidate const key = top[i];
 		unsigned j = i;
-		while (j > 0U && ranks_before(key, top[j - 1U])) { top[j] = top[j - 1U]; --j; }
+		while (j > 0U && sampling::ranks_before(key, top[j - 1U])) { top[j] = top[j - 1U]; --j; }
 		top[j] = key;
 	}
 }
 
-template<unsigned TopK, class Cand, class RanksBefore>
-__attribute__((device, always_inline)) inline void merge_sorted_topk(Cand* dst, Cand const* a, Cand const* b,
-                                                                     RanksBefore&& ranks_before) {
+template<unsigned TopK>
+__attribute__((device, always_inline)) inline void merge_sorted_topk(sampling::Candidate* dst, sampling::Candidate const* a, sampling::Candidate const* b) {
 	unsigned ia = 0U, ib = 0U;
 	for (unsigned out = 0U; out < TopK; ++out) {
-		dst[out] = ranks_before(a[ia], b[ib]) ? a[ia++] : b[ib++];
+		dst[out] = sampling::ranks_before(a[ia], b[ib]) ? a[ia++] : b[ib++];
 	}
 }
 
-template<unsigned TopK, class Cand, class RanksBefore>
-__attribute__((device, always_inline)) inline void reduce_cta_topk_strided(Cand* acc, Cand* tmp, Cand const* base, unsigned count,
-                                                                           Count elem_stride, RanksBefore&& ranks_before) {
+template<unsigned TopK>
+__attribute__((device, always_inline)) inline void reduce_cta_topk_strided(sampling::Candidate* acc, sampling::Candidate* tmp, sampling::Candidate const* base, unsigned count,
+                                                                           Count elem_stride) {
 	for (unsigned i = 0U; i < TopK; ++i) { acc[i] = base[i]; }
 	for (unsigned c = 1U; c < count; ++c) {
-		merge_sorted_topk<TopK>(tmp, acc, base + static_cast<Count>(c) * elem_stride, ranks_before);
+		merge_sorted_topk<TopK>(tmp, acc, base + static_cast<Count>(c) * elem_stride);
 		for (unsigned i = 0U; i < TopK; ++i) { acc[i] = tmp[i]; }
 	}
 }
 
-template<unsigned TopK, class Cand, class RanksBefore>
-__attribute__((device, always_inline)) inline void reduce_cta_topk(Cand* acc, Cand* tmp, Cand const* cta_topk, unsigned num_ctas,
-                                                                   RanksBefore&& ranks_before) {
-	reduce_cta_topk_strided<TopK>(acc, tmp, cta_topk, num_ctas, TopK, ranks_before);
+template<unsigned TopK>
+__attribute__((device, always_inline)) inline void reduce_cta_topk(sampling::Candidate* acc, sampling::Candidate* tmp, sampling::Candidate const* cta_topk, unsigned num_ctas) {
+	reduce_cta_topk_strided<TopK>(acc, tmp, cta_topk, num_ctas, TopK);
 }
 
 /** 3-stage screened exact `lm_head` CTA pass for `[row_begin, row_end)` (`8` warps / `256` threads, FP64-sound bounds). */
-template<unsigned TopK, class Cand, class ActElem, SyncPolicy Sync, class RowAllowedFn, class PenaltyFn>
+template<unsigned TopK, class ActElem, SyncPolicy Sync, class RowAllowedFn, class PenaltyFn>
 __attribute__((device, always_inline)) inline void
 screen_and_rescore_cta(LmHeadPlanes const& planes, ActElem const* h_smem, unsigned row_begin, unsigned row_end, float* approx_buf,
-                       float* upper_buf, Cand* smem_topk, Cand* cta_topk_out, double* warp_l1, double* warp_l2,
+                       float* upper_buf, sampling::Candidate* smem_topk, sampling::Candidate* cta_topk_out, double* warp_l1, double* warp_l2,
                        unsigned tid, unsigned warp, unsigned lane, Sync& sync,
                        RowAllowedFn&& row_allowed, PenaltyFn&& penalty_fn) {
-	auto cmp = [] __attribute__((always_inline)) (Cand a, Cand b) -> bool { return cand_ranks_before(a, b); };
 	double norm_l1 = 0.0, norm_l2 = 0.0;
 	compute_act_norms_f64(h_smem, warp_l1, warp_l2, tid, warp, lane, sync, norm_l1, norm_l2);
 	/* SAFETY: `h_smem` points to a contiguous `model::hidden`-element row in shared memory. */
@@ -310,27 +279,27 @@ screen_and_rescore_cta(LmHeadPlanes const& planes, ActElem const* h_smem, unsign
 	sync.sync();
 
 	if (tid == 0U) {
-		for (unsigned i = 0U; i < TopK; ++i) { smem_topk[i] = make_cand<Cand>(padding.logit, static_cast<unsigned>(padding.id)); }
+		for (unsigned i = 0U; i < TopK; ++i) { smem_topk[i] = padding; }
 		for (unsigned lr = row_begin; lr < row_end; ++lr) {
-			if (approx_buf[lr] > padding.logit) { insert_topk_sorted<TopK>(smem_topk, make_cand<Cand>(approx_buf[lr], lr), cmp); }
+			if (approx_buf[lr] > padding.logit) { insert_topk_sorted<TopK>(smem_topk, {.logit = approx_buf[lr], .id = static_cast<int>(lr)}); }
 		}
 	}
 	sync.sync();
 
 	for (unsigned idx = warp; idx < TopK; idx += 8U) {
-		unsigned const lr = cand_id(smem_topk[idx]);
+		unsigned const lr = static_cast<unsigned>(smem_topk[idx].id);
 		if (lr < static_cast<unsigned>(model::vocab_per_card)) {
 			unsigned const gr = planes.row_offset + lr;
 			float const exact = exact_row_dot_warp(planes, h_smem, lr, lane) - penalty_fn(lr, gr);
-			if (lane == 0U) { smem_topk[idx] = make_cand<Cand>(exact, gr); upper_buf[lr] = padding.logit; }
+			if (lane == 0U) { smem_topk[idx] = {.logit = exact, .id = static_cast<int>(gr)}; upper_buf[lr] = padding.logit; }
 		}
 	}
 	sync.sync();
 	if (tid == 0U) {
-		sort_topk_in_place<TopK>(smem_topk, cmp);
+		sort_topk_in_place<TopK>(smem_topk);
 	}
 	sync.sync();
-	float const tau = cand_score(smem_topk[TopK - 1U]);
+	float const tau = smem_topk[TopK - 1U].logit;
 
 	for (unsigned lr = row_begin + warp; lr < row_end; lr += 8U) {
 		if (can_rescore(upper_buf[lr], tau)) {
@@ -342,7 +311,7 @@ screen_and_rescore_cta(LmHeadPlanes const& planes, ActElem const* h_smem, unsign
 	sync.sync();
 	if (tid == 0U) {
 		for (unsigned lr = row_begin; lr < row_end; ++lr) {
-			if (can_rescore(upper_buf[lr], tau)) { insert_topk_sorted<TopK>(smem_topk, make_cand<Cand>(approx_buf[lr], planes.row_offset + lr), cmp); }
+			if (can_rescore(upper_buf[lr], tau)) { insert_topk_sorted<TopK>(smem_topk, {.logit = approx_buf[lr], .id = static_cast<int>(planes.row_offset + lr)}); }
 		}
 		for (unsigned i = 0U; i < TopK; ++i) { cta_topk_out[i] = smem_topk[i]; }
 	}
@@ -350,46 +319,45 @@ screen_and_rescore_cta(LmHeadPlanes const& planes, ActElem const* h_smem, unsign
 }
 
 /** Cooperative CTA-0 NVLink4 top-K candidate exchange and deterministic merge across `num_slots` slots. */
-template<unsigned TopK, unsigned PushBytes, class Cand>
+template<unsigned TopK, unsigned PushBytes>
 __attribute__((device, always_inline)) inline void
-nvlink_exchange_and_merge_topk_coop(Cand* local_top, Cand const* peer_top, Cand* global_top, prims::Chunk* remote_peer,
+nvlink_exchange_and_merge_topk_coop(sampling::Candidate* local_top, sampling::Candidate const* peer_top, sampling::Candidate* global_top, prims::Chunk* remote_peer,
                                     unsigned* peer_flag, unsigned const* local_flag, unsigned gen, unsigned num_slots, unsigned tid) {
-	auto cmp = [] __attribute__((always_inline)) (Cand a, Cand b) -> bool { return cand_ranks_before(a, b); };
-	if (remote_peer != nullptr && peer_flag != nullptr && local_flag != nullptr) {
-		auto* const loc_chunks = aligned_ptr<prims::Chunk>(local_top);
-		prims::nvlink::PeerTilePush<PushBytes> const pusher = {.local_tile = loc_chunks, .peer_tile = remote_peer, .peer_flag = peer_flag};
-		if (tid < prims::nvlink::PeerTilePush<PushBytes>::chunks) {
-			pusher.store_peer_only_chunk(tid, prims::load(loc_chunks + tid, prims::policy<prims::Eviction::Last>()));
+	constexpr unsigned slot_chunks = static_cast<unsigned>(TopK * sizeof(sampling::Candidate) / sizeof(prims::Chunk));
+	static_assert(TopK * sizeof(sampling::Candidate) % sizeof(prims::Chunk) == 0U);
+	auto* const loc_chunks = aligned_ptr<prims::Chunk>(local_top);
+	prims::nvlink::PeerTilePush<PushBytes> const pusher = {.local_tile = loc_chunks, .peer_tile = remote_peer, .peer_flag = peer_flag};
+	// Only proposed positions have candidates to send.
+	if (tid < num_slots * slot_chunks) {
+		pusher.store_peer_only_chunk(tid, prims::load(loc_chunks + tid, prims::policy<prims::Eviction::Last>()));
+	}
+	prims::sync_block();
+	if (tid == 0U) {
+		[[maybe_unused]] prims::PeerDrained const sent = pusher.publish(gen);
+		[[maybe_unused]] prims::PeerArrived const arrived = prims::nvlink::poll_local_sentinel(local_flag, gen);
+		for (unsigned s = 0U; s < num_slots; ++s) {
+			Count const off = static_cast<Count>(s) * TopK;
+			merge_sorted_topk<TopK>(global_top + off, local_top + off, peer_top + off);
 		}
-		prims::sync_block();
-		if (tid == 0U) {
-			[[maybe_unused]] prims::PeerDrained const sent = pusher.publish(gen);
-			[[maybe_unused]] prims::PeerArrived const arrived = prims::nvlink::poll_local_sentinel(local_flag, gen);
-			for (unsigned s = 0U; s < num_slots; ++s) {
-				merge_sorted_topk<TopK>(global_top + static_cast<Count>(s) * TopK, local_top + static_cast<Count>(s) * TopK,
-				                        peer_top + static_cast<Count>(s) * TopK, cmp);
-			}
-		}
-	} else if (tid == 0U) {
-		for (unsigned i = 0U; i < num_slots * TopK; ++i) { global_top[i] = local_top[i]; }
 	}
 	prims::sync_block();
 }
 
-/** Exchanges 512 B local top-64 candidates over NVLink4 (single-thread CTA-0) and merges local + peer into `merged_out`. */
+// Only rank zero samples. Warp zero sends one chunk per lane directly from shared memory to that rank's inbox.
 __attribute__((device, always_inline)) inline void
-nvlink_exchange_and_merge_top64(sampling::Candidate const* local_src, sampling::Candidate* local_tile, sampling::Candidate* peer_dst,
-                                sampling::Candidate const* local_peer_rx, unsigned* peer_flag, unsigned const* local_flag,
-                                unsigned generation, sampling::Candidate* merged_out) {
-	[[maybe_unused]] prims::PeerDrained const sent =
-	    prims::nvlink::PeerTilePush<nvlink_top64_bytes>{
-	        .local_tile = aligned_ptr<prims::Chunk>(local_tile), .peer_tile = aligned_ptr<prims::Chunk>(peer_dst), .peer_flag = peer_flag}
-	        .push(aligned_ptr<prims::Chunk>(local_src), generation);
-	[[maybe_unused]] prims::PeerArrived const arrived = prims::nvlink::poll_local_sentinel(local_flag, generation);
-	merge_sorted_topk<lm_head_top_k_bound>(merged_out, local_src, local_peer_rx,
-	                                       [] __attribute__((always_inline)) (sampling::Candidate a, sampling::Candidate b) -> bool {
-		                                       return sampling::ranks_before(a, b);
-	                                       });
+merge_top64_on_sampler(model::Card card, unsigned lane, sampling::Candidate const* local_smem, sampling::Candidate* inbox,
+                       unsigned* flag, unsigned generation, sampling::Candidate* merged) {
+	static_assert(nvlink_top64_bytes == 32U * sizeof(prims::Chunk));
+	if (card == model::Card::One) {
+		prims::nvlink::PeerTilePush<nvlink_top64_bytes> const push{
+		    .local_tile = nullptr, .peer_tile = aligned_ptr<prims::Chunk>(inbox), .peer_flag = flag};
+		push.store_peer_only_chunk(lane, aligned_ptr<prims::Chunk>(local_smem)[lane]);
+		prims::sync_warp();
+		if (lane == 0U) { [[maybe_unused]] auto const sent = push.publish(generation); }
+	} else if (lane == 0U) {
+		[[maybe_unused]] auto const arrived = prims::nvlink::poll_local_sentinel(flag, generation);
+		merge_sorted_topk<lm_head_top_k_bound>(merged, local_smem, inbox);
+	}
 }
 
 /** Samples one token from `top64` using SMEM `rule` and `surv` (zero `.local` stack spill). */

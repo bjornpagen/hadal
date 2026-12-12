@@ -43,9 +43,11 @@ __attribute__((device, always_inline)) void run_mega_step(mega::MegaParams const
 	}
 	prims::sync_block();
 
+	// The first grid barrier cannot advance this CTA's word until its whole block has resumed the prior decode epoch.
+	auto const* const epochs = mega::ws_ptr<unsigned long long>(params.workspace, model::decode_flags.cta_phase_epochs);
 	mega::MegaExec exec = {.smem = &smem, .cta = prims::block(), .tid = tid, .warp = prims::warp_in_block(), .lane = prims::lane(),
 	                       .prod_cursor = mega::MmaStageRing::Producer::start(), .cons_cursor = mega::MmaStageRing::Consumer::start(),
-	                       .gpu_epoch = static_cast<unsigned long long>(params.step_epoch) << 16ULL, .nvlink_gen = params.step_epoch * 256U + 1U};
+	                       .gpu_epoch = prims::load_acquire<prims::Scope::Gpu>(epochs + prims::block())};
 	auto* const sub_in = mega::ws_ptr<prims::Bf16>(params.workspace, mega::mega_workspace.hc_sub_in);
 
 	load_embeddings_to_hc(exec, params);
@@ -56,39 +58,34 @@ __attribute__((device, always_inline)) void run_mega_step(mega::MegaParams const
 			mega::ple::run_ple_engram(exec, params);
 			mega::hc::pre_mix<DenseDecoder, mega::DFlash2Tap::None>(exec, params.workspace, params.weights->attn_hc[layer], params.active_rows, -1);
 		}
-		unsigned const attn_gen = exec.nvlink_gen++;
 		if (model::is_qsa_layer(static_cast<int>(layer))) {
-			mega::qsa::run_qsa_layer<DenseDecoder, KvFmt>(exec, params, mega::qsa_layer_index(layer), 0U, attn_gen);
+			mega::qsa::run_qsa_layer<DenseDecoder, KvFmt>(exec, params, mega::qsa_layer_index(layer));
 		} else {
-			mega::gdn::run_gdn_layer<DenseDecoder>(exec, params, mega::gdn_layer_index(layer), 0U, attn_gen);
+			mega::gdn::run_gdn_layer<DenseDecoder>(exec, params, mega::gdn_layer_index(layer));
 		}
-		mega::hc::fused_inject_and_pre_mix<DenseDecoder, mega::DFlash2Tap::None, mega::HcInjectMode::Enabled, 0U>(
-		    exec, params.workspace, params.weights->moe_hc[layer], attn_gen, params.active_rows, -1, sub_in);
+		mega::hc::fused_inject_and_pre_mix<DenseDecoder, mega::DFlash2Tap::None, mega::HcInjectMode::Enabled, mega::Sublayer::Attention>(
+		    exec, params.workspace, params.weights->moe_hc[layer], params.active_rows, -1, sub_in);
 
-		unsigned const moe_gen = exec.nvlink_gen++;
-		mega::moe::run_moe_layer<ExpertDecoder, DenseDecoder>(exec, params, layer, 1U, moe_gen);
+		mega::moe::run_moe_layer<ExpertDecoder, DenseDecoder>(exec, params, layer);
 
 		if (layer == 0U) {
-			mega::hc::post_inject_only<1U>(exec, params.workspace, moe_gen, params.active_rows, params.weights->ple.w_key,
+			mega::hc::post_inject_only<mega::Sublayer::Moe>(exec, params.workspace, params.active_rows, params.weights->ple.w_key,
 			                               model::hc_hidden * model::hidden * sizeof(prims::Bf16));
 		} else if (layer + 1U < static_cast<unsigned>(model::layers)) {
 			int const next_tap = mega::df2_tap_slot(layer + 1U);
 			if (next_tap >= 0) {
-				mega::hc::fused_inject_and_pre_mix<DenseDecoder, mega::DFlash2Tap::Capture, mega::HcInjectMode::Enabled, 1U>(
-				    exec, params.workspace, params.weights->attn_hc[layer + 1U], moe_gen, params.active_rows, next_tap, sub_in);
+				mega::hc::fused_inject_and_pre_mix<DenseDecoder, mega::DFlash2Tap::Capture, mega::HcInjectMode::Enabled, mega::Sublayer::Moe>(
+				    exec, params.workspace, params.weights->attn_hc[layer + 1U], params.active_rows, next_tap, sub_in);
 			} else {
-				mega::hc::fused_inject_and_pre_mix<DenseDecoder, mega::DFlash2Tap::None, mega::HcInjectMode::Enabled, 1U>(
-				    exec, params.workspace, params.weights->attn_hc[layer + 1U], moe_gen, params.active_rows, -1, sub_in);
+				mega::hc::fused_inject_and_pre_mix<DenseDecoder, mega::DFlash2Tap::None, mega::HcInjectMode::Enabled, mega::Sublayer::Moe>(
+				    exec, params.workspace, params.weights->attn_hc[layer + 1U], params.active_rows, -1, sub_in);
 			}
 		} else {
-			mega::hc::fused_inject_and_final_mix<DenseDecoder, 1U>(exec, params.workspace, params.weights->final_hc, moe_gen, params.active_rows);
+			mega::hc::fused_inject_and_final_mix<DenseDecoder, mega::Sublayer::Moe>(exec, params.workspace, params.weights->final_hc, params.active_rows);
 		}
 	}
 
-	mega::lm_head::run_lm_head_and_sample(exec, params, exec.nvlink_gen++);
-	if (exec.cta == 0U && exec.tid == 0U && params.completion_flag != nullptr) {
-		prims::store_release<prims::Scope::System>(params.completion_flag, static_cast<unsigned long long>(params.step_epoch));
-	}
+	mega::lm_head::run_lm_head_and_sample(exec, params);
 
 	prims::sync_block();
 	if (tid == 0U) {

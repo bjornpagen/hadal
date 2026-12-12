@@ -17,8 +17,8 @@ export using Token = std::uint32_t;
  * so each assistant reply owns a fresh instance and cross-turn / post-tool presence leakage is unrepresentable.
  */
 export class PresenceSet {
-	// @limitKind derived: exact 64-bit words covering `model::vocab` (248,320 / 64 = 3,880 words = 31,040 B).
-	static constexpr std::size_t vocab_words = model::divide_up(model::vocab, 64);
+	// Each rank uploads its contiguous half directly in the device's 32-bit mask order.
+	static constexpr std::size_t vocab_words = model::divide_up(model::vocab, 32);
 
 public:
 	constexpr PresenceSet() = default;
@@ -31,9 +31,9 @@ public:
 	/** Marks `token` as emitted in this assistant reply; idempotent on repeated occurrences. */
 	constexpr auto record(Token token) -> void {
 		core::invariant(std::size_t{token} < model::vocab);
-		auto const mask = std::uint64_t{1} << (token % 64U);
-		auto& word = bits_[std::size_t{token} / 64];
-		if ((word & mask) == 0ULL) {
+		auto const mask = std::uint32_t{1} << (token % 32U);
+		auto& word = bits_[std::size_t{token} / 32];
+		if ((word & mask) == 0) {
 			word |= mask;
 			count_ += 1;
 		}
@@ -41,11 +41,12 @@ public:
 
 	/** Whether `token` has been emitted at least once in this assistant reply. */
 	[[nodiscard]] constexpr auto contains(Token token) const noexcept -> bool {
-		return std::size_t{token} < model::vocab && ((bits_[std::size_t{token} / 64] >> (token % 64U)) & 1ULL) != 0ULL;
+		return std::size_t{token} < model::vocab && ((bits_[std::size_t{token} / 32] >> (token % 32U)) & 1U) != 0;
 	}
 
 	[[nodiscard]] constexpr auto count() const noexcept -> std::size_t { return count_; }
 	[[nodiscard]] constexpr auto empty() const noexcept -> bool { return count_ == 0; }
+	[[nodiscard]] constexpr auto words() const noexcept -> std::span<std::uint32_t const, vocab_words> { return bits_; }
 
 	/** Subtracts `penalty` once from each seen candidate and restores `ranks_before` order; zero-cost if empty or 0. */
 	auto apply_penalty(std::span<sampling_device::Candidate> candidates, float penalty) const -> void {
@@ -60,7 +61,7 @@ public:
 	}
 
 private:
-	std::array<std::uint64_t, vocab_words> bits_{};
+	std::array<std::uint32_t, vocab_words> bits_{};
 	std::size_t count_ = 0;
 };
 

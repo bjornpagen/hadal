@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //
 // RadixArk/Qwen4-35B-A3B-Dflash2 sm_86 PTX 9.3 device implementation:
-// Target `mix` tap fusion -> W=2,048 sliding-window KV ring, strictly BF16 5-layer body (`Dflash2BodyDecoder`),
+// Target `mix` tap fusion -> W=2,048 sliding-window KV ring, strictly BF16 5-layer body,
 // exact 2-tap `GroupedDynamicCausalConv`, Split-K Block Attention, screened exact 248K `lm_head`, and Rank-256 Markov walk.
 #pragma once
 
@@ -16,11 +16,6 @@
 #include "qwen4_draft/layout.h"
 
 namespace engine::device::qwen4_draft {
-
-template<class Decoder>
-concept Dflash2BodyDecoder = prims::WeightTileDecoder<Decoder> && (Decoder::bits_per_element == 16);
-static_assert(Dflash2BodyDecoder<prims::Bf16Tile> && !Dflash2BodyDecoder<prims::Int8PerChanTile> &&
-              !Dflash2BodyDecoder<prims::NvFp4Tile> && !Dflash2BodyDecoder<prims::Fp8E4m3Tile>);
 
 enum class ConvSide : unsigned char { Input = 0, Output = 1 };
 enum class TapInputMode : unsigned char { Contiguous = 0, SplitTap = 1 };
@@ -58,9 +53,10 @@ struct alignas(128) Dflash2DraftShared {
 	unsigned char k_stage[2][Df2KvSwizzle::bytes], v_stage[2][Df2KvSwizzle::bytes];
 	prims::Bf16 act_vec[model::hidden];
 	unsigned char act_stage[3][Df2ActSwizzle::bytes];
-	float acc_merge[32 * 8], markov_E[df2_sel_topk], rms_partials[16];
-	DraftCandidate top_buf[64];
-	double markov_w[df2_sel_topk];
+	float acc_merge[32 * 8], rms_partials[16];
+	unsigned chosen_token;
+	sampling::Candidate top_buf[df2_sel_topk];
+	double warp_l1[8], warp_l2[8];
 	Df2GemmRing::Storage gemm_barriers;
 	Df2AttnRing::Storage attn_barriers;
 };
@@ -88,7 +84,7 @@ static_assert(prims::WarpSpecializedSchedule<Dflash2InjectSchedule> && prims::Wa
 #if defined(__CUDA_ARCH__)
 
 /** Warp-specialized strictly-BF16 block-8 GEMM (`[32 rows, K] @ [K, 8] -> [32, 8]`) over hoisted linear `Df2GemmRing` cursors. */
-template<Dflash2BodyDecoder Decoder, unsigned KDim, unsigned OutStride, TapInputMode InputMode, Df2Epilogue Epilogue>
+template<unsigned KDim, unsigned OutStride, TapInputMode InputMode, Df2Epilogue Epilogue>
 __attribute__((device, always_inline)) inline void
 df2_bf16_gemm_block8_32rows(prims::Chunk const* weight_base, prims::Bf16 const* act_in, unsigned row_base, prims::Bf16* out_bf16,
                             prims::Bf16* gate_smem, unsigned valid_tokens, unsigned char (&act_stage)[3][Df2ActSwizzle::bytes],
@@ -109,7 +105,7 @@ df2_bf16_gemm_block8_32rows(prims::Chunk const* weight_base, prims::Bf16 const* 
 				unsigned const cid = ptid + pass * 128U;
 				prims::copy_async<prims::Prefetch::Chunk256>(
 				    w_dst.plus(cid * 16U),
-				    weight_base + prims::tile::chunk_index<Decoder>((row_base >> 4U) + (cid >> 7U), ks * 4U + ((cid >> 5U) & 3U), cid & 31U, KDim),
+				    weight_base + prims::tile::chunk_index<prims::Bf16Tile>((row_base >> 4U) + (cid >> 7U), ks * 4U + ((cid >> 5U) & 3U), cid & 31U, KDim),
 				    once);
 			}
 			if (ptid < 64U) {
@@ -140,7 +136,7 @@ df2_bf16_gemm_block8_32rows(prims::Chunk const* weight_base, prims::Bf16 const* 
 			prims::Matrices4 const b_mats = prims::ldmatrix_x4<prims::fragment::Transpose::Plain>(a_base.plus(a_off));
 			prims::double_buffered<2>(
 			    [&] __attribute__((always_inline)) (int step) -> prims::AFragment {
-				    return Decoder::decode(
+				    return prims::Bf16Tile::decode(
 				               prims::load_shared(w_base.plus(((rt_local * 4U + k_half * 2U + static_cast<unsigned>(step)) * 32U + ln) * 16U)))
 				        .step[0];
 			    },
@@ -207,7 +203,6 @@ __attribute__((device, always_inline)) inline void df2_grouped_conv2_cta(prims::
 }
 
 /** SM86 Tensor-Core Split-K Block Attention (`16 Q / 2 KV x 128`, `W = 2,048` sliding-window ring), 64 CTAs. */
-template<BlockMask Mask>
 __attribute__((device, always_inline)) inline void
 df2_splitk_block_attention(Dflash2DraftShared& smem, prims::Bf16 const* q_global, prims::Bf16 const* k_blk_global,
                            prims::Bf16 const* v_blk_global, prims::Bf16 const* kv_ring_k_layer, prims::Bf16 const* kv_ring_v_layer,
@@ -277,7 +272,7 @@ df2_splitk_block_attention(Dflash2DraftShared& smem, prims::Bf16 const* q_global
 				prims::mma(s_acc, qf, km);
 			}
 			auto mask_score = [&] __attribute__((always_inline)) (float raw, unsigned q_tok, unsigned k_col) -> float {
-				if (is_block_tile) { return (Mask == BlockMask::Bidirectional || k_col <= q_tok) ? (raw * attn_scale_log2) : neg_inf_score; }
+				if (is_block_tile) { return (k_col <= q_tok) ? (raw * attn_scale_log2) : neg_inf_score; }
 				return (split_key_start + tile * 8U + k_col) < valid_ring ? (raw * attn_scale_log2) : neg_inf_score;
 			};
 			unsigned const tok_top = (q_row_base + g) & 7U, tok_bot = (q_row_base + g + 8U) & 7U;
@@ -342,61 +337,44 @@ __attribute__((device, always_inline)) inline void df2_splitk_reduce_cta(float c
 }
 
 /** Target `mix` tap fusion and W=2,048 sliding-window KV ring injection across all 5 DFlash2 layers. */
-__attribute__((device, always_inline)) inline void hadal_dflash2_inject_taps_impl(Dflash2Params const& params) {
-	static_assert(TargetMixTap::source == TapSource::AttnHyperConnectionMix && Dflash2Weights::body_format == Dflash2BodyFormat::Bf16Only);
-	unsigned const effective_count = SlidingWindowRing::inject_window_count(params.inject_count);
-	if (effective_count == 0U) {
-		return;
-	}
+__attribute__((device, always_inline)) inline void hadal_dflash2_inject_taps_impl(Dflash2InjectParams const& params) {
 	auto& smem = prims::shared_layout<df2_inject_budget, Dflash2InjectShared>();
 	unsigned const cta = prims::block(), tid = prims::thread_in_block(), warp = prims::warp_in_block(), ln = prims::lane();
-	unsigned long long epoch = params.epoch_base;
 	qwen4::BlockSync sync{};
-	unsigned const src_offset = SlidingWindowRing::inject_window_start(params.inject_count);
 	Dflash2Weights const* const w = params.weights;
 	auto* const tap_proj = ws_ptr<prims::Bf16>(params.workspace, df2_workspace.tap_proj_scratch);
-	auto* const kv_ring_k = ws_ptr<prims::Bf16>(params.workspace, df2_workspace.kv_ring_k);
-	auto* const kv_ring_v = ws_ptr<prims::Bf16>(params.workspace, df2_workspace.kv_ring_v);
-	auto* const kv_ring_pos = ws_ptr<unsigned>(params.workspace, df2_workspace.kv_ring_pos);
 	auto* const cta_epochs = ws_ptr<unsigned long long>(params.workspace, df2_workspace.cta_epochs);
+	// Both launches publish once per CTA at every handoff. The previous stream-ordered launch supplies the next base.
+	auto epoch = prims::load_acquire<prims::Scope::Gpu>(cta_epochs + cta);
 
-	unsigned const tap_stride = params.target_taps.tap_stride_rows > 0U ? params.target_taps.tap_stride_rows : effective_count;
 	Df2GemmRing const gemm_ring = Df2GemmRing::at(smem.gemm_barriers);
 	qwen4::scoped_ring(gemm_ring, [&] __attribute__((always_inline)) () {
 		auto gp_cur = Df2GemmRing::Producer::start();
 		auto gc_cur = Df2GemmRing::Consumer::start();
-		for (unsigned tok_base = 0U; tok_base < effective_count; tok_base += static_cast<unsigned>(model::df2_block_size)) {
-			unsigned const rem = effective_count - tok_base;
-			df2_bf16_gemm_block8_32rows<prims::Bf16Tile, static_cast<unsigned>(df2_tap_dim), static_cast<unsigned>(model::hidden),
+		for (unsigned tok_base = 0U; tok_base < params.inject_count; tok_base += static_cast<unsigned>(model::df2_block_size)) {
+			unsigned const rem = params.inject_count - tok_base;
+			df2_bf16_gemm_block8_32rows<static_cast<unsigned>(df2_tap_dim), static_cast<unsigned>(model::hidden),
 			                            TapInputMode::SplitTap, Df2Epilogue::StoreGlobal>(
 			    w->tap_fc, params.target_taps.mix_hidden, cta * 32U, tap_proj + static_cast<Count>(tok_base) * model::hidden, nullptr,
 			    rem < static_cast<unsigned>(model::df2_block_size) ? rem : static_cast<unsigned>(model::df2_block_size), smem.act_stage,
-			    smem.weight_stage, smem.acc_merge, gemm_ring, gp_cur, gc_cur, {.stride_rows = tap_stride, .tok_offset = src_offset + tok_base});
+			    smem.weight_stage, smem.acc_merge, gemm_ring, gp_cur, gc_cur, {.stride_rows = params.target_taps.tap_stride_rows, .tok_offset = tok_base});
 		}
 		if (Df2Producers::holds(warp)) { prims::wait_all_copies(); }
 	});
 	qwen4::cluster_handoff<df2_grid_blocks>(cta_epochs, cta, epoch);
 
-	for (unsigned tok = cta; tok < effective_count; tok += df2_grid_blocks) {
-		prims::Bf16* const row = tap_proj + static_cast<Count>(tok) * model::hidden;
-		qwen4::rmsnorm_block256<static_cast<unsigned>(model::hidden), model::NormScale::Weight, qwen4::NormDst::Global>(
-		    row, w->hidden_norm, row, smem.rms_partials, sync);
-	}
-	qwen4::cluster_handoff<df2_grid_blocks>(cta_epochs, cta, epoch);
-
-	for (unsigned tok = cta; tok < effective_count; tok += df2_grid_blocks) {
-		unsigned const abs_pos = params.inject_start_pos + src_offset + tok;
-		unsigned const ring_slot = SlidingWindowRing::slot_of(params.ring_write_pos + src_offset + tok);
-		load_bf16_vec_256(smem.tap_smem, tap_proj + static_cast<Count>(tok) * model::hidden, static_cast<unsigned>(model::hidden), tid);
-		if (tid == 0U) {
-			kv_ring_pos[ring_slot] = abs_pos;
-		}
+	for (unsigned tok = cta; tok < params.inject_count; tok += df2_grid_blocks) {
+		unsigned const abs_pos = params.inject_start_pos + tok;
+		unsigned const ring_slot = SlidingWindowRing::slot_of(abs_pos);
+		// The same CTA projects every layer from this normalized token.
+		qwen4::rmsnorm_block256<static_cast<unsigned>(model::hidden), model::NormScale::Weight, qwen4::NormDst::Shared>(
+		    tap_proj + static_cast<Count>(tok) * model::hidden, w->hidden_norm, smem.tap_smem, smem.rms_partials, sync);
 		for (unsigned layer = 0U; layer < static_cast<unsigned>(model::df2_layers); ++layer) {
 			Dflash2LayerWeights const& lw = w->layers[layer];
 			Count const ring_off = (static_cast<Count>(layer) * model::df2_window + ring_slot) * df2_kv_dim;
 			for (unsigned proj = 0U; proj < 2U; ++proj) {
 				prims::Chunk const* const wm = proj == 0U ? lw.k_proj : lw.v_proj;
-				prims::Bf16* const dst = (proj == 0U ? kv_ring_k : kv_ring_v) + ring_off;
+				prims::Bf16* const dst = (proj == 0U ? params.ring->k : params.ring->v) + ring_off;
 				for (unsigned pass = 0U; pass < 2U; ++pass) {
 					unsigned const rt = warp * 2U + pass;
 					qwen4::emit_m16_vec(
@@ -417,11 +395,9 @@ __attribute__((device, always_inline)) inline void hadal_dflash2_inject_taps_imp
 }
 
 /** RadixArk/Qwen4-35B-A3B-Dflash2 5-layer BF16 block-8 draft forward, screened exact 248K `lm_head`, and Rank-256 Markov walk. */
-__attribute__((device, always_inline)) inline void hadal_dflash2_draft_block8_impl(Dflash2Params const& params) {
-	static_assert(Dflash2Weights::body_format == Dflash2BodyFormat::Bf16Only);
+__attribute__((device, always_inline)) inline void hadal_dflash2_draft_block8_impl(Dflash2DraftParams const& params) {
 	auto& smem = prims::shared_layout<df2_draft_budget, Dflash2DraftShared>();
 	unsigned const cta = prims::block(), tid = prims::thread_in_block(), warp = prims::warp_in_block(), ln = prims::lane();
-	unsigned long long epoch = params.epoch_base;
 	qwen4::BlockSync sync{};
 	constexpr TapSlice no_tap = {.stride_rows = 0U, .tok_offset = 0U};
 
@@ -436,6 +412,7 @@ __attribute__((device, always_inline)) inline void hadal_dflash2_draft_block8_im
 	auto* const block_v = ws.template operator()<prims::Bf16>(df2_workspace.block_v);
 	auto* const mlp_gate_up = ws.template operator()<prims::Bf16>(df2_workspace.mlp_gate_up);
 	auto* const cta_epochs = ws.template operator()<unsigned long long>(df2_workspace.cta_epochs);
+	auto epoch = prims::load_acquire<prims::Scope::Gpu>(cta_epochs + cta);
 
 	Df2GemmRing const gemm_ring = Df2GemmRing::at(smem.gemm_barriers);
 	Df2AttnRing const attn_ring = Df2AttnRing::at(smem.attn_barriers);
@@ -449,7 +426,7 @@ __attribute__((device, always_inline)) inline void hadal_dflash2_draft_block8_im
 	auto handoff = [&] __attribute__((always_inline)) () { qwen4::cluster_handoff<df2_grid_blocks>(cta_epochs, cta, epoch); };
 	auto run_gemm = [&] __attribute__((always_inline)) <unsigned KDim, unsigned OutStride, Df2Epilogue Epilogue>(
 	                    prims::Chunk const* wt, prims::Bf16 const* in, unsigned row_base, prims::Bf16* out) {
-		df2_bf16_gemm_block8_32rows<prims::Bf16Tile, KDim, OutStride, TapInputMode::Contiguous, Epilogue>(
+		df2_bf16_gemm_block8_32rows<KDim, OutStride, TapInputMode::Contiguous, Epilogue>(
 		    wt, in, row_base, out, smem.act_vec, static_cast<unsigned>(model::df2_block_size), smem.act_stage, smem.weight_stage,
 		    smem.acc_merge, gemm_ring, gp_cur, gc_cur, no_tap);
 	};
@@ -470,10 +447,10 @@ __attribute__((device, always_inline)) inline void hadal_dflash2_draft_block8_im
 		handoff();
 	};
 
-	unsigned const draft_k =
-	    params.draft_k == 0U ? 1U : (params.draft_k > static_cast<unsigned>(df2_mask_slots) ? static_cast<unsigned>(df2_mask_slots) : params.draft_k);
-	unsigned const valid_ring = SlidingWindowRing::valid_len(params.ring_len);
-	unsigned const ring_base = SlidingWindowRing::slot_of(params.ring_write_pos - valid_ring);
+	unsigned const draft_k = params.draft_k;
+	// The anchor belongs to the new causal block. The ring holds only its committed prefix.
+	unsigned const valid_ring = SlidingWindowRing::valid_len(params.anchor_pos);
+	unsigned const ring_base = SlidingWindowRing::slot_of(params.anchor_pos - valid_ring);
 
 	if (tid == 0U) {
 		gemm_ring.init();
@@ -515,9 +492,9 @@ __attribute__((device, always_inline)) inline void hadal_dflash2_draft_block8_im
 		Count const ring_off = static_cast<Count>(layer) * model::df2_window * df2_kv_dim;
 		auto* const split_out = ws.template operator()<float>(df2_workspace.attn_split_out);
 		auto* const split_lse = ws.template operator()<float>(df2_workspace.attn_split_lse);
-		df2_splitk_block_attention<BlockMask::Causal>(
-		    smem, block_q, block_k, block_v, ws.template operator()<prims::Bf16>(df2_workspace.kv_ring_k) + ring_off,
-		    ws.template operator()<prims::Bf16>(df2_workspace.kv_ring_v) + ring_off, split_out, split_lse, valid_ring, ring_base, cta,
+		df2_splitk_block_attention(
+		    smem, block_q, block_k, block_v, params.ring->k + ring_off,
+		    params.ring->v + ring_off, split_out, split_lse, valid_ring, ring_base, cta,
 		    attn_ring, ap_cur, ac_cur);
 		++epoch;
 		qwen4::cluster_publish(cta_epochs, cta, epoch);
@@ -552,20 +529,25 @@ __attribute__((device, always_inline)) inline void hadal_dflash2_draft_block8_im
 
 	run_norm_rows(w->final_norm, 1U, draft_k);
 
-	auto* const cta_top16 = ws.template operator()<DraftCandidate>(df2_workspace.cta_top16);
-	qwen4::LmHeadPlanes const planes = make_lm_head_planes(w->screened_head);
+	auto* const cta_top16 = ws.template operator()<sampling::Candidate>(df2_workspace.cta_top16);
+	constexpr unsigned rows_per_cta = static_cast<unsigned>(model::vocab_per_card / df2_grid_blocks);
+	static_assert(model::hidden * sizeof(prims::Bf16) == df2_draft_budget.threads * sizeof(prims::Chunk));
 	for (unsigned slot = 0U; slot < draft_k; ++slot) {
-		load_bf16_vec_256(smem.act_vec, block_norm + static_cast<Count>(slot + 1U) * model::hidden, H, tid);
-		unsigned const* const slot_mask =
-		    params.grammar_mask == nullptr ? nullptr : (params.grammar_mask + static_cast<Count>(slot) * vocab_mask_words_32);
-		screen_draft_slot<static_cast<unsigned>(df2_sel_topk)>(
-		    planes, smem.act_vec, cta, slot_mask,
-		    ws.template operator()<float>(df2_workspace.screen_approx) + static_cast<Count>(slot) * model::vocab_per_card,
-		    ws.template operator()<float>(df2_workspace.screen_upper) + static_cast<Count>(slot) * model::vocab_per_card, smem.top_buf,
-		    cta_top16 + (static_cast<Count>(slot) * 64U + cta) * df2_sel_topk, smem.markov_w, smem.markov_w + 8U, tid, warp, ln, sync);
+		auto const* const row = aligned_ptr<prims::Chunk>(block_norm + static_cast<Count>(slot + 1U) * model::hidden);
+		prims::store_shared(prims::shared_address(smem.act_vec).plus(tid * sizeof(prims::Chunk)),
+		                    prims::load(row + tid, prims::policy<prims::Eviction::Last>()));
+		prims::sync_block();
+		// Constrained launches contain exactly one draft row.
+		qwen4::screen_and_rescore_cta<static_cast<unsigned>(df2_sel_topk)>(
+		    w->screened_head, smem.act_vec, cta * rows_per_cta, (cta + 1U) * rows_per_cta,
+		    ws.template operator()<float>(df2_workspace.screen_approx), ws.template operator()<float>(df2_workspace.screen_upper),
+		    smem.top_buf, cta_top16 + (static_cast<Count>(slot) * df2_grid_blocks + cta) * df2_sel_topk,
+		    smem.warp_l1, smem.warp_l2, tid, warp, ln, sync,
+		    [&] __attribute__((always_inline)) (unsigned lr, unsigned gr) -> bool { return qwen4::warp_token_allowed(params.grammar_mask, lr, gr, ln); },
+		    [] __attribute__((always_inline)) (unsigned, unsigned) -> float { return 0.0F; });
 	}
-	handoff();
 
+	// Screening and selector projection read the same normalized block. Only their consumer needs a handoff.
 	auto* const selector_g = ws.template operator()<float>(df2_workspace.selector_g);
 	if (cta < 16U && warp == 0U) {
 		auto const once = prims::policy<prims::Eviction::First>();
@@ -597,40 +579,41 @@ __attribute__((device, always_inline)) inline void hadal_dflash2_draft_block8_im
 	handoff();
 
 	if (cta == 0U) {
-		auto* const local_top16 = ws.template operator()<DraftCandidate>(df2_workspace.local_top16);
-		auto* const global_top16 = ws.template operator()<DraftCandidate>(df2_workspace.global_top16);
+		auto* const local_top16 = ws.template operator()<sampling::Candidate>(df2_workspace.local_top16);
+		auto* const global_top16 = ws.template operator()<sampling::Candidate>(df2_workspace.global_top16);
 		auto* const local_bilinear = ws.template operator()<float>(df2_workspace.local_bilinear);
 		auto* const peer_bilinear = ws.template operator()<float>(df2_workspace.peer_bilinear);
-		auto* const proposed_tokens = ws.template operator()<unsigned>(df2_workspace.proposed_tokens);
 		if (tid == 0U) {
-			auto cmp = [] __attribute__((always_inline)) (DraftCandidate a, DraftCandidate b) -> bool { return ranks_before(a, b); };
 			for (unsigned slot = 0U; slot < draft_k; ++slot) {
 				qwen4::reduce_cta_topk<static_cast<unsigned>(df2_sel_topk)>(
 				    local_top16 + static_cast<Count>(slot) * df2_sel_topk, smem.top_buf,
-				    cta_top16 + static_cast<Count>(slot) * 64U * df2_sel_topk, 64U, cmp);
+				    cta_top16 + static_cast<Count>(slot) * df2_grid_blocks * df2_sel_topk, df2_grid_blocks);
 			}
 		}
 		prims::sync_block();
-		prims::Chunk* const remote_top16 =
-		    params.peer_workspace != nullptr ? ws_ptr<prims::Chunk>(params.peer_workspace, df2_workspace.peer_top16) : nullptr;
-		qwen4::nvlink_exchange_and_merge_topk_coop<static_cast<unsigned>(df2_sel_topk), 896U>(
-		    local_top16, ws.template operator()<DraftCandidate>(df2_workspace.peer_top16), global_top16, remote_top16, params.peer_sentinel,
-		    params.local_sentinel, params.nvlink_generation, draft_k, tid);
+		auto* const remote_top16 = ws_ptr<prims::Chunk>(params.peer_workspace, df2_workspace.peer_top16);
+		auto* const remote_flag = ws_ptr<unsigned>(params.peer_workspace, df2_workspace.peer_flag);
+		auto const* const local_flag = ws.template operator()<unsigned>(df2_workspace.peer_flag);
+		// The top-16 merge and each dependent selector slot publish to the same monotonic sentinel.
+		unsigned const first = params.nvlink_generation * static_cast<unsigned>(1U + df2_mask_slots);
+		constexpr unsigned top_bytes = static_cast<unsigned>(df2_mask_slots * df2_sel_topk * sizeof(sampling::Candidate));
+		qwen4::nvlink_exchange_and_merge_topk_coop<static_cast<unsigned>(df2_sel_topk), top_bytes>(
+		    local_top16, ws.template operator()<sampling::Candidate>(df2_workspace.peer_top16), global_top16, remote_top16, remote_flag,
+		    local_flag, first, draft_k, tid);
 
-		bool const has_peer = remote_top16 != nullptr && params.peer_sentinel != nullptr && params.local_sentinel != nullptr;
-		unsigned const succ_begin = w->selector_succ_row_offset, succ_end = succ_begin + static_cast<unsigned>(model::vocab_per_card);
+		unsigned const succ_begin = w->screened_head.row_offset, succ_end = succ_begin + static_cast<unsigned>(model::vocab_per_card);
 		unsigned prev_tok = params.anchor_token;
 		for (unsigned slot = 0U; slot < draft_k; ++slot) {
-			DraftCandidate const* const cands = global_top16 + static_cast<Count>(slot) * df2_sel_topk;
+			sampling::Candidate const* const cands = global_top16 + static_cast<Count>(slot) * df2_sel_topk;
 			float const* const g_vec = selector_g + static_cast<Count>(slot) * model::df2_sel_rank;
 			prims::Bf16 const* const pred_row = w->selector_pred_embed + static_cast<Count>(prev_tok) * model::df2_sel_rank;
 #pragma unroll
 			for (unsigned pass = 0U; pass < 2U; ++pass) {
 				unsigned const c_idx = warp + pass * 8U;
-				DraftCandidate const cand = cands[c_idx];
+				unsigned const token = static_cast<unsigned>(cands[c_idx].id);
 				float bilinear = 0.0F;
-				if (cand.token_id < static_cast<unsigned>(model::sampled_vocabulary) && cand.token_id >= succ_begin && cand.token_id < succ_end) {
-					prims::Bf16 const* const succ_row = w->selector_succ_embed + static_cast<Count>(cand.token_id - succ_begin) * model::df2_sel_rank;
+				if (token < model::sampled_vocabulary && token >= succ_begin && token < succ_end) {
+					prims::Bf16 const* const succ_row = w->selector_succ_embed + static_cast<Count>(token - succ_begin) * model::df2_sel_rank;
 					float partial = 0.0F;
 #pragma unroll
 					for (unsigned step = 0U; step < 8U; ++step) {
@@ -645,49 +628,32 @@ __attribute__((device, always_inline)) inline void hadal_dflash2_draft_block8_im
 			}
 			prims::sync_block();
 
-			if (has_peer && tid == 0U) {
-				prims::nvlink::PeerTilePush<64U> const bi_push = {.local_tile = nullptr,
-				                                                  .peer_tile = ws_ptr<prims::Chunk>(params.peer_workspace, df2_workspace.peer_bilinear),
-				                                                  .peer_flag = params.peer_sentinel};
-				unsigned const bi_gen = params.nvlink_generation + 1U + slot;
-				[[maybe_unused]] prims::PeerDrained const drained = bi_push.push_peer_only(aligned_ptr<prims::Chunk>(local_bilinear), bi_gen);
-				[[maybe_unused]] prims::PeerArrived const arrived = prims::nvlink::poll_local_sentinel(params.local_sentinel, bi_gen);
-			}
-			prims::sync_block();
-
+			// One thread owns both the peer exchange and the greedy walk, so the next token needs just one CTA broadcast.
 			if (tid == 0U) {
-				DraftSlotDistribution& dist = ws.template operator()<DraftSlotDistribution>(df2_workspace.distributions)[slot];
-				for (unsigned c = 0U; c < static_cast<unsigned>(df2_sel_topk); ++c) {
-					bool const legal = cands[c].token_id < static_cast<unsigned>(model::sampled_vocabulary);
-					smem.markov_E[c] = legal ? (cands[c].score + local_bilinear[c] + (has_peer ? peer_bilinear[c] : 0.0F)) : neg_inf_score;
-					dist.unary[c] = cands[c];
-					dist.markov_energy[c] = smem.markov_E[c];
+				constexpr unsigned bytes = static_cast<unsigned>(df2_sel_topk * sizeof(float));
+				Count const off = static_cast<Count>(slot) * df2_sel_topk;
+				prims::nvlink::PeerTilePush<bytes> const push = {
+				    .local_tile = nullptr, .peer_tile = ws_ptr<prims::Chunk>(params.peer_workspace, df2_workspace.peer_bilinear + off * sizeof(float)),
+				    .peer_flag = remote_flag};
+				unsigned const phase = first + 1U + slot;
+				[[maybe_unused]] auto const drained = push.push_peer_only(aligned_ptr<prims::Chunk>(local_bilinear), phase);
+				[[maybe_unused]] auto const arrived = prims::nvlink::poll_local_sentinel(local_flag, phase);
+				auto energy = [&] __attribute__((always_inline)) (unsigned c) -> sampling::Candidate {
+					auto const cand = cands[c];
+					// Padding has no embedding or energy, even with a sparse grammar.
+					if (static_cast<unsigned>(cand.id) >= model::sampled_vocabulary) { return qwen4::padding; }
+					return {.logit = cand.logit + local_bilinear[c] + peer_bilinear[off + c], .id = cand.id};
+				};
+				auto best = energy(0U);
+				for (unsigned c = 1U; c < df2_sel_topk; ++c) {
+					auto const next = energy(c);
+					if (sampling::ranks_before(next, best)) { best = next; }
 				}
-				sample_draft_topk<static_cast<unsigned>(df2_sel_topk)>(
-				    smem.markov_E, cands, params.sampling_mode, params.temperature, params.seed, params.request_id,
-				    params.anchor_pos + 1U + slot, slot, smem.markov_w, dist.prob_q, dist.chosen_index, dist.chosen_token, dist.chosen_prob_q,
-				    dist.total_mass);
-				proposed_tokens[slot] = dist.chosen_token;
-				if (params.draft_tokens_out != nullptr) {
-					params.draft_tokens_out[slot] = static_cast<int>(dist.chosen_token);
-				}
-				if (params.draft_candidates_out != nullptr) {
-					sampling::Candidate* const out_c = params.draft_candidates_out + static_cast<Count>(slot) * df2_sel_topk;
-					for (unsigned c = 0U; c < static_cast<unsigned>(df2_sel_topk); ++c) {
-						out_c[c] = {.logit = smem.markov_E[c], .id = static_cast<int>(cands[c].token_id)};
-					}
-					qwen4::sort_topk_in_place<static_cast<unsigned>(df2_sel_topk)>(
-					    out_c, [] __attribute__((always_inline)) (sampling::Candidate a, sampling::Candidate b) -> bool {
-						    return sampling::ranks_before(a, b);
-					    });
-				}
-				smem.rms_partials[0] = __builtin_bit_cast(float, dist.chosen_token);
+				params.draft_tokens_out[slot] = best.id;
+				smem.chosen_token = static_cast<unsigned>(best.id);
 			}
 			prims::sync_block();
-			prev_tok = __builtin_bit_cast(unsigned, smem.rms_partials[0]);
-		}
-		if (tid == 0U) {
-			proposed_tokens[df2_mask_slots] = draft_k;
+			prev_tok = smem.chosen_token;
 		}
 	}
 }

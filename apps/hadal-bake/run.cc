@@ -59,11 +59,14 @@ template<class WriteFn>
 }
 
 /** Streams materialized `payloads` atomically to `path` via the single `engine.bake` streaming encoder. */
-export [[nodiscard]] auto write_qw4i_file(std::filesystem::path const& path, model::WeightTier tier, model::DenseFormat dense_format,
-                                          model::KvFormat kv_format, bake::PleFormat ple_format, bake::Card card,
-                                          std::span<bake::NamedPayload const> payloads) -> core::Result<CardBakeOutcome, Error> {
-	auto const layout = bake::plan_image_layout(tier, dense_format, kv_format, ple_format, card, payloads);
+export [[nodiscard]] auto write_qw4i_file(std::filesystem::path const& path, PlanOptions const& profile, bake::Card card,
+                                    std::span<bake::NamedPayload const> payloads) -> core::Result<CardBakeOutcome, Error> {
+	auto const layout = bake::plan_image_layout(profile.tier, profile.dense, profile.kv, profile.ple, card, payloads);
 	if (!layout) { return fail(Failure::BakeFailed, std::format("'{}': {}", path.string(), describe_bake_failure(layout.error().failure))); }
+	// Row escapes and tensor alignment depend on the actual checkpoint.
+	if (card != bake::Card::Host && layout->header.total_bytes - layout->header.payload_offset > bake::weights_vmm_bytes(profile.budget())) {
+		return fail(Failure::BakeFailed, std::format("'{}' exceeds the card weight allocation", path.string()));
+	}
 	return commit_qw4i(path, layout->header.total_bytes, [&](file_write::Output& sink) { return bake::encode_image_to(sink, *layout, payloads); });
 }
 
@@ -160,7 +163,7 @@ struct ShardIndex {
 
 [[nodiscard]] auto serialize_lm_head_meta(bake::LmHeadPlanes const& planes) -> std::vector<std::byte> {
 	auto out = std::vector<std::byte>{};
-	out.reserve((planes.row_meta.size() * 24) + (planes.exceptions.size() * 4));
+	out.reserve(planes.row_meta.size() * sizeof(bake::LmHeadRowMeta) + planes.exceptions.size() * sizeof(bake::LmHeadException));
 	for (auto const& m : planes.row_meta) {
 		core::append_le<float>(out, m.scale); core::append_le<float>(out, m.l2_err);
 		core::append_le<float>(out, m.max_err); core::append_le<float>(out, m.row_l2);
@@ -370,9 +373,8 @@ struct ExpertGroupTask { std::string layer_prefix; ExpertProj proj; ExpertSource
 
 /** Validates safetensors shards, streams `<stem>.host.qw4i`, repacks TP2 GPU slices in parallel, and commits card `.qw4i` image(s). */
 export [[nodiscard]] auto run_bake(BakeOptions const& options) -> core::Result<BakeReport, Error> {
-	auto const drafts = resolve_draft_inclusion(options.mtp, options.dflash2);
-	if (!drafts) { return std::unexpected(drafts.error()); }
-	auto const ple_format = options.ple;
+	auto const& profile = options.profile;
+	auto const ple_format = profile.ple;
 
 	struct ShardSource { std::vector<std::filesystem::path> paths; PleFilter filter; };
 	auto sources = std::vector<ShardSource>{};
@@ -417,7 +419,7 @@ export [[nodiscard]] auto run_bake(BakeOptions const& options) -> core::Result<B
 		}
 	}
 
-	auto const plan = bake::plan_shards(all_tensors, options.tier, options.dense, ple_format, *drafts);
+	auto const plan = bake::plan_shards(all_tensors, profile.tier, profile.dense, ple_format, profile.drafts);
 	if (!plan) { return fail(Failure::BakeFailed, std::format("shard planning failed: {}", describe_bake_failure(plan.error().failure))); }
 	if (auto const ok = validate_ple_metadata(index); !ok) { return std::unexpected(ok.error()); }
 
@@ -462,12 +464,12 @@ export [[nodiscard]] auto run_bake(BakeOptions const& options) -> core::Result<B
 	add_host(bake::host_ple_table_name, ple_format == bake::PleFormat::Fp8E4m3 ? bake::TensorKind::Fp8Raw : bake::TensorKind::Bf16Raw,
 	         model::ple_total_rows, model::ple_head_dim, std::move(ple_chunks));
 	add_host(bake::host_ple_scale_name, bake::TensorKind::Fp32Raw, 1, 1, {ple_scale_bytes});
-	if (*drafts == bake::DraftInclusion::WithMtpAndDflash2) {
+	if (profile.drafts == bake::DraftInclusion::WithMtpAndDflash2) {
 		add_host(bake::host_df2_pred_codebook_name, bake::TensorKind::Bf16Raw, model::vocab, model::df2_sel_rank, {index.raw_of(bake::host_df2_pred_codebook_name)});
 	}
 
 	auto const host_path = host_output_path(options.output_path);
-	auto const host_layout = bake::plan_image_layout(options.tier, options.dense, options.kv, ple_format, bake::Card::Host, host_metas);
+	auto const host_layout = bake::plan_image_layout(profile.tier, profile.dense, profile.kv, ple_format, bake::Card::Host, host_metas);
 	if (!host_layout) { return fail(Failure::BakeFailed, std::format("'{}': {}", host_path.string(), describe_bake_failure(host_layout.error().failure))); }
 	auto host_outcome = commit_qw4i(host_path, host_layout->header.total_bytes, [&](file_write::Output& sink) {
 		return bake::write_image_to(sink, *host_layout, [&](std::size_t i, bake::ChunkWriter<file_write::Output>& chunk) -> core::Result<void, file_write::WriteError> {
@@ -486,8 +488,8 @@ export [[nodiscard]] auto run_bake(BakeOptions const& options) -> core::Result<B
 		for (auto const proj : {ExpertProj::Gate, ExpertProj::Up, ExpertProj::Down}) { expert_tasks.push_back({.layer_prefix = prefix, .proj = proj, .source = src}); }
 	};
 	for (auto l = std::size_t{0}; l < model::layers; ++l) { push_experts(std::format("model.language_model.layers.{}.", l), ExpertSource::SplitPerExpert); }
-	if (*drafts != bake::DraftInclusion::CoreOnly) {
-		push_experts("mtp.layers.0.", options.tier == model::WeightTier::TierA_NvFp4 ? ExpertSource::FusedBf16Mtp : ExpertSource::SplitPerExpert);
+	if (profile.drafts != bake::DraftInclusion::CoreOnly) {
+		push_experts("mtp.layers.0.", profile.tier == model::WeightTier::TierA_NvFp4 ? ExpertSource::FusedBf16Mtp : ExpertSource::SplitPerExpert);
 	}
 
 	auto outcomes = std::vector<CardBakeOutcome>{};
@@ -507,7 +509,7 @@ export [[nodiscard]] auto run_bake(BakeOptions const& options) -> core::Result<B
 		    total_tasks, std::unexpected(Error{.failure = Failure::BakeFailed, .detail = "uninitialized"}));
 		pool.share(total_tasks, [&](std::size_t pos) {
 			if (pos >= dense_indices.size()) {
-				task_outputs.at(pos) = pack_expert_group(expert_tasks.at(pos - dense_indices.size()), options.tier, card, index, slices, slice_index);
+				task_outputs.at(pos) = pack_expert_group(expert_tasks.at(pos - dense_indices.size()), profile.tier, card, index, slices, slice_index);
 				return;
 			}
 			auto const& s = slices.at(dense_indices.at(pos));
@@ -520,11 +522,11 @@ export [[nodiscard]] auto run_bake(BakeOptions const& options) -> core::Result<B
 			if (!res) { return std::unexpected(std::move(res.error())); }
 			for (auto& item : *res) { payloads.push_back(std::move(item)); }
 		}
-		auto written = write_qw4i_file(card_output_path(options.output_path, options.cards, card), options.tier, options.dense, options.kv, ple_format, card, payloads);
+		auto written = write_qw4i_file(card_output_path(options.output_path, options.cards, card), profile, card, payloads);
 		if (!written) { return std::unexpected(std::move(written.error())); }
 		outcomes.push_back(std::move(*written));
 	}
-	return BakeReport{.tier = options.tier, .dense = options.dense, .kv = options.kv, .ple = ple_format, .drafts = *drafts,
+	return BakeReport{.tier = profile.tier, .dense = profile.dense, .kv = profile.kv, .ple = ple_format, .drafts = profile.drafts,
 	                  .shards_loaded = index.shards.size(), .excluded_tensors = plan->excluded_tensors.size(),
 	                  .host_image = std::move(*host_outcome), .cards = std::move(outcomes)};
 }
@@ -532,14 +534,7 @@ export [[nodiscard]] auto run_bake(BakeOptions const& options) -> core::Result<B
 [[nodiscard]] auto manifest_matches_inventory(bake::ImageManifest const& m, bake::DraftInclusion drafts) -> bool {
 	auto const expected = m.header.card == bake::Card::Host ? bake::expected_baked_host_entries(m.header.ple_format, drafts)
 	                                                        : bake::expected_baked_card_entries(m.header.tier, m.header.dense_format, drafts);
-	if (m.entries.size() != expected.size()) { return false; }
-	auto lookup = std::unordered_map<std::uint64_t, bake::TensorKind>{};
-	lookup.reserve(expected.size());
-	for (auto const& item : expected) { lookup.emplace(item.name_hash, item.kind); }
-	return std::ranges::all_of(m.entries, [&](bake::TensorEntry const& e) {
-		auto const found = lookup.find(e.name_hash);
-		return found != lookup.end() && found->second == e.kind;
-	});
+	return bake::matches_inventory(m.entries, expected);
 }
 
 /** Opens and verifies a `"QW4I"` image's framing, alignment, SHA-256 digest, payload bounds, and Qwen4 inventory. */

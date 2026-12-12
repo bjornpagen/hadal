@@ -31,22 +31,6 @@ inline constexpr sampling::Candidate padding = {.logit = -__builtin_inff(), .id 
 enum class PleStorageFormat : unsigned char { Bf16 = 0, Fp8E4m3 = 1 };
 enum class HcInjectMode : unsigned char { Disabled = 0, Enabled = 1 };
 
-/** 128-byte L2-line-aligned bump allocator for compile-time workspace layouts (zero drift vs `device/model.h`). */
-struct BumpCursor {
-	Count offset = 0;
-
-	[[nodiscard]] constexpr auto reserve(Count bytes) -> Count {
-		offset = model::align_l2_line(offset);
-		Count const start = offset;
-		offset += bytes;
-		return start;
-	}
-
-	[[nodiscard]] constexpr auto total_bytes() const -> Count {
-		return model::align_l2_line(offset);
-	}
-};
-
 #if defined(__CUDA_ARCH__)
 
 /** Casts a 128-byte-aligned workspace or tile pointer to `Dst*` without triggering `-Wcast-align`. */
@@ -207,23 +191,6 @@ __attribute__((device, always_inline)) inline void unpack_chunk_only(prims::Chun
 		acc = __builtin_fmaf(prims::widen_second(pa), prims::widen_second(pb), acc);
 	}
 	return acc;
-}
-
-[[nodiscard]] __attribute__((device, always_inline)) inline auto add_bf16_chunks(prims::Chunk a, prims::Chunk b) -> prims::Chunk {
-	float va[8], vb[8];
-	unpack_chunk_only(a, va); unpack_chunk_only(b, vb);
-#pragma unroll
-	for (int i = 0; i < 8; ++i) { va[i] += vb[i]; }
-	return pack_chunk_bf16(va);
-}
-
-[[nodiscard]] __attribute__((device, always_inline)) inline auto add_bf16_chunks3(prims::Chunk a, prims::Chunk b, prims::Chunk c)
-    -> prims::Chunk {
-	float va[8], vb[8], vc[8];
-	unpack_chunk_only(a, va); unpack_chunk_only(b, vb); unpack_chunk_only(c, vc);
-#pragma unroll
-	for (int i = 0; i < 8; ++i) { va[i] = (va[i] + vb[i]) + vc[i]; }
-	return pack_chunk_bf16(va);
 }
 
 __attribute__((device, always_inline)) inline void scale_acc(prims::Accumulator& a, float s) {

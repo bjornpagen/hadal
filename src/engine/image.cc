@@ -132,47 +132,13 @@ export [[nodiscard]] constexpr auto dflash2_mode_name(Dflash2Mode mode) -> std::
 	return df2_names.name(mode);
 }
 
-[[nodiscard]] consteval auto make_budget_table() -> std::array<std::optional<model::VramBudget>, 16> {
-	auto table = std::array<std::optional<model::VramBudget>, 16>{};
-	for (auto const t : {model::WeightTier::TierA_NvFp4, model::WeightTier::TierB_OfficialFp8}) {
-		for (auto const d : {model::DenseFormat::Int8PerChan, model::DenseFormat::Bf16}) {
-			for (auto const k : {model::KvFormat::Bf16, model::KvFormat::Fp8E4m3}) {
-				for (auto const m : {model::MtpMode::Included, model::MtpMode::Omitted}) {
-					auto const idx = (std::size_t{std::to_underlying(t)} << 3U) | (std::size_t{std::to_underlying(d)} << 2U) |
-					                 (std::size_t{std::to_underlying(k)} << 1U) | std::size_t{std::to_underlying(m)};
-					// Tier A has no compiled FP8 KV megakernel; refuse at compile time and boundary.
-					if (t == model::WeightTier::TierA_NvFp4 && k != model::KvFormat::Bf16) {
-						continue;
-					}
-					table.at(idx) = model::vram_budget(model::VramConfig{
-					    .weight_tier = t,
-					    .dense_format = d,
-					    .kv_format = k,
-					    .gdn_state_format = model::GdnStateFormat::Fp32,
-					    .mtp = m,
-					    .slot_count = model::slots,
-					});
-				}
-			}
-		}
-	}
-	return table;
-}
-
-inline constexpr auto budget_table = make_budget_table();
+export using bake::weights_vmm_bytes;
+using bake::budget_index;
+using bake::budget_table;
 
 /** Compile-time per-card VRAM budget for `profile`, or `std::nullopt` when `(tier, kv)` has no compiled kernel. */
 export [[nodiscard]] constexpr auto budget_for(ExpectedProfile profile) -> std::optional<model::VramBudget> {
-	auto const idx = (std::size_t{std::to_underlying(profile.weight_tier)} << 3U) |
-	                 (std::size_t{std::to_underlying(profile.dense_format)} << 2U) |
-	                 (std::size_t{std::to_underlying(profile.kv_format)} << 1U) |
-	                 std::size_t{std::to_underlying(profile.mtp)};
-	return budget_table.at(idx);
-}
-
-/** Per-card weights VMM slab size (routed experts + dense body + lm_head + DFlash2, excluding slot state). */
-export [[nodiscard]] constexpr auto weights_vmm_bytes(model::VramBudget const& budget) -> model::Count {
-	return budget.routed_experts + budget.dense_body + budget.lm_head + budget.dflash2;
+	return budget_table.at(budget_index(profile.weight_tier, profile.dense_format, profile.kv_format, profile.mtp));
 }
 
 /** Total VMM slab bytes allocated per card (weights + slot_state + kv_pool + workspace), excluding driver reserve. */
@@ -259,6 +225,8 @@ struct MappedFile {
 	std::unordered_map<std::uint64_t, std::size_t> index;
 };
 
+constexpr auto mtp_marker = bake::hash_tensor_name("mtp.fc_embedding.weight");
+
 [[nodiscard]] auto open_verified_file(std::filesystem::path const& path, bake::Card expected_card)
     -> core::Result<MappedFile, EngineError> {
 	auto const path_str = path.string();
@@ -282,6 +250,18 @@ struct MappedFile {
 	index.reserve(manifest->entries.size());
 	for (auto i = std::size_t{0}; i < manifest->entries.size(); ++i) {
 		index.emplace(manifest->entries[i].name_hash, i);
+	}
+	// Only a decoded card directory identifies its MTP storage. Reject a payload that cannot fit before mapping its siblings.
+	if (expected_card != bake::Card::Host) {
+		auto const& h = manifest->header;
+		auto const mtp = index.contains(mtp_marker) ? model::MtpMode::Included : model::MtpMode::Omitted;
+		auto const& budget = budget_table.at(budget_index(h.tier, h.dense_format, h.kv_format, mtp));
+		if (!budget) { return refuse(EngineFault::TierMismatch, "QW4I card has no compiled precision profile"); }
+		auto const payload = h.total_bytes - h.payload_offset;
+		auto const capacity = weights_vmm_bytes(*budget);
+		if (payload > capacity) {
+			return refuse(EngineFault::AllocationFailed, std::format("QW4I '{}' payload ({} B) exceeds weights VMM slab ({} B)", path_str, payload, capacity));
+		}
 	}
 	return MappedFile{
 	    .path = path,
@@ -330,20 +310,21 @@ struct VerifiedHostAssets {
 		return refuse(EngineFault::ImageInvalid, "QW4I bundle files disagree on precision tier, dense, KV, or PLE format");
 	}
 
-	auto const embed = lookup_entry(host.index, host.entries, bake::host_embed_tokens_name);
-	if (!embed || embed->kind != bake::TensorKind::Bf16Raw || embed->bytes == 0) {
-		return refuse(EngineFault::ImageInvalid, "host QW4I image missing valid embed_tokens BF16 table");
+	// QW4I v2 carries inclusion in the tensor inventory. MTP affects the payload budget even without a proposer.
+	auto const df2_pred = lookup_entry(host.index, host.entries, bake::host_df2_pred_codebook_name);
+	auto const drafts = df2_pred ? bake::DraftInclusion::WithMtpAndDflash2
+	                    : card0.index.contains(mtp_marker) ? bake::DraftInclusion::WithMtp : bake::DraftInclusion::CoreOnly;
+	auto const gpu = bake::expected_baked_card_entries(h0.tier, h0.dense_format, drafts);
+	if (!bake::matches_inventory(card0.entries, gpu) || !bake::matches_inventory(card1.entries, gpu)) {
+		return refuse(EngineFault::ImageInvalid, "QW4I card tensor inventory does not match the selected Qwen4 weights");
 	}
-	auto const expected_ple_kind = hh.ple_format == bake::PleFormat::Fp8E4m3 ? bake::TensorKind::Fp8Raw : bake::TensorKind::Bf16Raw;
-	auto const ple = lookup_entry(host.index, host.entries, bake::host_ple_table_name);
-	if (!ple || ple->kind != expected_ple_kind || ple->bytes == 0) {
-		return refuse(EngineFault::ImageInvalid, "host QW4I image missing Layer-2 PLE table matching header PLE format");
+	if (!bake::matches_inventory(host.entries, bake::expected_baked_host_entries(hh.ple_format, drafts))) {
+		return refuse(EngineFault::ImageInvalid, "QW4I host tensor inventory does not match the selected Qwen4 weights");
 	}
-	auto const scale_entry = lookup_entry(host.index, host.entries, bake::host_ple_scale_name);
-	if (!scale_entry || scale_entry->kind != bake::TensorKind::Fp32Raw || scale_entry->bytes != sizeof(float)) {
-		return refuse(EngineFault::ImageInvalid, "host QW4I image missing 4-byte FP32 ple.weight_scale");
-	}
-	auto const scale_slice = bake::tensor_bytes(host.mapping.bytes(), *scale_entry);
+	auto const asset = [&](std::string_view name) { return host.entries.at(host.index.at(bake::hash_tensor_name(name))); };
+	auto const embed = asset(bake::host_embed_tokens_name);
+	auto const ple = asset(bake::host_ple_table_name);
+	auto const scale_slice = bake::tensor_bytes(host.mapping.bytes(), asset(bake::host_ple_scale_name));
 	if (!scale_slice) {
 		return std::unexpected(from_bake_error(host.path.string(), scale_slice.error()));
 	}
@@ -352,31 +333,13 @@ struct VerifiedHostAssets {
 		return refuse(EngineFault::ImageInvalid, std::format("host QW4I ple.weight_scale ({}) must be finite and positive", ple_scale));
 	}
 
-	auto const has_entry = [](MappedFile const& file, std::string_view name) {
-		return file.index.contains(bake::hash_tensor_name(name));
-	};
-	auto const c0_mtp = has_entry(card0, "mtp.fc_embedding.weight");
-	auto const c1_mtp = has_entry(card1, "mtp.fc_embedding.weight");
-	if (c0_mtp != c1_mtp) {
-		return refuse(EngineFault::ImageInvalid, "card0 and card1 disagree on Native MTP presence");
-	}
-	auto const c0_df2 = has_entry(card0, "fc.weight");
-	auto const c1_df2 = has_entry(card1, "fc.weight");
-	auto const df2_pred = lookup_entry(host.index, host.entries, bake::host_df2_pred_codebook_name);
-	if (c0_df2 != c1_df2 || c0_df2 != df2_pred.has_value()) {
-		return refuse(EngineFault::ImageInvalid, "card0, card1, and host disagree on DFlash2 presence");
-	}
-	if (df2_pred && (df2_pred->kind != bake::TensorKind::Bf16Raw || df2_pred->bytes == 0)) {
-		return refuse(EngineFault::ImageInvalid, "host QW4I DFlash2 predecessor codebook has invalid kind or empty size");
-	}
-
 	return VerifiedHostAssets{
-	    .embed_tokens = ByteRange{.offset = embed->offset, .bytes = embed->bytes},
-	    .ple_table = ByteRange{.offset = ple->offset, .bytes = ple->bytes},
+	    .embed_tokens = ByteRange{.offset = embed.offset, .bytes = embed.bytes},
+	    .ple_table = ByteRange{.offset = ple.offset, .bytes = ple.bytes},
 	    .df2_pred_codebook = df2_pred ? std::optional{ByteRange{.offset = df2_pred->offset, .bytes = df2_pred->bytes}} : std::nullopt,
 	    .ple_weight_scale = ple_scale,
-	    .mtp = c0_mtp ? model::MtpMode::Included : model::MtpMode::Omitted,
-	    .dflash2 = c0_df2 ? Dflash2Mode::Included : Dflash2Mode::Omitted,
+	    .mtp = drafts == bake::DraftInclusion::CoreOnly ? model::MtpMode::Omitted : model::MtpMode::Included,
+	    .dflash2 = df2_pred ? Dflash2Mode::Included : Dflash2Mode::Omitted,
 	};
 }
 
@@ -386,13 +349,9 @@ struct VerifiedHostAssets {
  */
 export class BakedBundle {
 public:
-	/** Maps, SHA-256-verifies, and cross-checks all 3 sibling files against `expected`, failing closed on any defect. */
-	[[nodiscard]] static auto open(std::string_view path, ExpectedProfile expected) -> core::Result<BakedBundle, EngineError> {
-		if (!budget_for(expected).has_value()) {
-			return refuse(EngineFault::TierMismatch,
-			              std::format("unsupported precision combination ({}, {}, {})", tier_name(expected.weight_tier),
-			                          dense_name(expected.dense_format), kv_format_name(expected.kv_format)));
-		}
+	/** The caller can require a weight tier or select a KV format. The verified inventory determines everything else. */
+	[[nodiscard]] static auto open(std::string_view path, std::optional<model::WeightTier> tier, std::optional<model::KvFormat> kv)
+	    -> core::Result<BakedBundle, EngineError> {
 		auto paths = resolve_bundle_paths(path);
 		if (!paths) {
 			return std::unexpected(paths.error());
@@ -400,6 +359,17 @@ public:
 		auto card0 = open_verified_file(paths->card0, bake::Card::Zero);
 		if (!card0) {
 			return std::unexpected(card0.error());
+		}
+		auto const& h = card0->header;
+		// A tier requirement can fail before hashing the second card or the host table.
+		if (tier && *tier != h.tier) {
+			return refuse(EngineFault::TierMismatch, std::format("bundle '{}' has weight tier {}, expected {}",
+			              paths->stem.string(), tier_name(h.tier), tier_name(*tier)));
+		}
+		auto const selected = kv.value_or(h.kv_format);
+		auto const mtp = card0->index.contains(mtp_marker) ? model::MtpMode::Included : model::MtpMode::Omitted;
+		if (!budget_table.at(budget_index(h.tier, h.dense_format, selected, mtp))) {
+			return refuse(EngineFault::TierMismatch, std::format("unsupported {} KV for {}", kv_format_name(selected), tier_name(h.tier)));
 		}
 		auto card1 = open_verified_file(paths->card1, bake::Card::One);
 		if (!card1) {
@@ -412,22 +382,6 @@ public:
 		auto verified = verify_bundle_files(*card0, *card1, *host);
 		if (!verified) {
 			return std::unexpected(verified.error());
-		}
-		if (card0->header.tier != expected.weight_tier) {
-			return refuse(EngineFault::TierMismatch,
-			              std::format("bundle '{}' has weight tier {}, expected {}", paths->stem.string(),
-			                          tier_name(card0->header.tier), tier_name(expected.weight_tier)));
-		}
-		if (card0->header.dense_format != expected.dense_format) {
-			return refuse(EngineFault::TierMismatch,
-			              std::format("bundle '{}' has dense format {}, expected {}", paths->stem.string(),
-			                          dense_name(card0->header.dense_format), dense_name(expected.dense_format)));
-		}
-		if (expected.mtp == model::MtpMode::Included && verified->mtp != model::MtpMode::Included) {
-			return refuse(EngineFault::TierMismatch, std::format("bundle '{}' omits Native MTP weights required by profile", paths->stem.string()));
-		}
-		if (expected.dflash2 == Dflash2Mode::Included && verified->dflash2 != Dflash2Mode::Included) {
-			return refuse(EngineFault::TierMismatch, std::format("bundle '{}' omits DFlash2 weights required by profile", paths->stem.string()));
 		}
 		auto summary = BundleSummary{
 		    .stem = paths->stem,
@@ -444,46 +398,11 @@ public:
 		    .embed_tokens = verified->embed_tokens,
 		    .df2_pred_codebook = verified->df2_pred_codebook,
 		};
-		return BakedBundle{std::move(*card0), std::move(*card1), std::move(*host), expected, std::move(summary)};
+		return BakedBundle{std::move(*card0), std::move(*card1), std::move(*host), selected, std::move(summary)};
 	}
 
-	/** Verifies all 3 files of a `"QW4I"` v2 bundle without requiring a target profile (used by `hadal-server` / `hadal inspect`). */
 	[[nodiscard]] static auto inspect(std::string_view path) -> core::Result<BundleSummary, EngineError> {
-		auto paths = resolve_bundle_paths(path);
-		if (!paths) {
-			return std::unexpected(paths.error());
-		}
-		auto card0 = open_verified_file(paths->card0, bake::Card::Zero);
-		if (!card0) {
-			return std::unexpected(card0.error());
-		}
-		auto card1 = open_verified_file(paths->card1, bake::Card::One);
-		if (!card1) {
-			return std::unexpected(card1.error());
-		}
-		auto host = open_verified_file(paths->host, bake::Card::Host);
-		if (!host) {
-			return std::unexpected(host.error());
-		}
-		auto verified = verify_bundle_files(*card0, *card1, *host);
-		if (!verified) {
-			return std::unexpected(verified.error());
-		}
-		return BundleSummary{
-		    .stem = paths->stem,
-		    .weight_tier = card0->header.tier,
-		    .dense_format = card0->header.dense_format,
-		    .default_kv_format = card0->header.kv_format,
-		    .ple_format = to_ple_format(host->header.ple_format),
-		    .ple_weight_scale = verified->ple_weight_scale,
-		    .mtp = verified->mtp,
-		    .dflash2 = verified->dflash2,
-		    .cards = {make_file_summary(*card0), make_file_summary(*card1)},
-		    .host = make_file_summary(*host),
-		    .ple_table = verified->ple_table,
-		    .embed_tokens = verified->embed_tokens,
-		    .df2_pred_codebook = verified->df2_pred_codebook,
-		};
+		return open(path, std::nullopt, std::nullopt).transform([](BakedBundle bundle) { return std::move(bundle.summary_); });
 	}
 
 	/** Verifies one standalone `.qw4i` file's header, alignment, bounds, and SHA-256 digest. */
@@ -513,12 +432,15 @@ public:
 	auto operator=(BakedBundle&&) noexcept -> BakedBundle& = default;
 	~BakedBundle() = default;
 
-	[[nodiscard]] auto profile() const -> ExpectedProfile { return profile_; }
-	[[nodiscard]] auto weight_tier() const -> model::WeightTier { return profile_.weight_tier; }
-	[[nodiscard]] auto dense_format() const -> model::DenseFormat { return profile_.dense_format; }
-	[[nodiscard]] auto kv_format() const -> model::KvFormat { return profile_.kv_format; }
-	[[nodiscard]] auto mtp_mode() const -> model::MtpMode { return profile_.mtp; }
-	[[nodiscard]] auto dflash2_mode() const -> Dflash2Mode { return profile_.dflash2; }
+	[[nodiscard]] auto profile() const -> ExpectedProfile {
+		return {.weight_tier = summary_.weight_tier, .dense_format = summary_.dense_format, .kv_format = kv_format_,
+		        .mtp = summary_.mtp, .dflash2 = summary_.dflash2};
+	}
+	[[nodiscard]] auto weight_tier() const -> model::WeightTier { return summary_.weight_tier; }
+	[[nodiscard]] auto dense_format() const -> model::DenseFormat { return summary_.dense_format; }
+	[[nodiscard]] auto kv_format() const -> model::KvFormat { return kv_format_; }
+	[[nodiscard]] auto mtp_mode() const -> model::MtpMode { return summary_.mtp; }
+	[[nodiscard]] auto dflash2_mode() const -> Dflash2Mode { return summary_.dflash2; }
 	[[nodiscard]] auto ple_format() const -> ple::PleFormat { return summary_.ple_format; }
 	[[nodiscard]] auto bake_ple_format() const -> bake::PleFormat { return host_header_.ple_format; }
 	[[nodiscard]] auto ple_weight_scale() const -> float { return summary_.ple_weight_scale; }
@@ -579,7 +501,7 @@ public:
 	}
 
 private:
-	BakedBundle(MappedFile card0, MappedFile card1, MappedFile host, ExpectedProfile profile, BundleSummary summary)
+	BakedBundle(MappedFile card0, MappedFile card1, MappedFile host, model::KvFormat kv_format, BundleSummary summary)
 	    : card_mappings_{std::move(card0.mapping), std::move(card1.mapping)},
 	      card_headers_{card0.header, card1.header},
 	      card_entries_{std::move(card0.entries), std::move(card1.entries)},
@@ -588,7 +510,7 @@ private:
 	      host_header_{host.header},
 	      host_entries_{std::move(host.entries)},
 	      host_index_{std::move(host.index)},
-	      profile_{profile},
+	      kv_format_{kv_format},
 	      summary_{std::move(summary)} {}
 
 	[[nodiscard]] auto host_slice(ByteRange range) const -> std::span<std::byte const> {
@@ -603,7 +525,7 @@ private:
 	Header host_header_;
 	std::vector<DirectoryEntry> host_entries_;
 	std::unordered_map<std::uint64_t, std::size_t> host_index_;
-	ExpectedProfile profile_;
+	model::KvFormat kv_format_;
 	BundleSummary summary_;
 };
 

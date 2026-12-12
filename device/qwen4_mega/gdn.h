@@ -144,8 +144,7 @@ __attribute__((device, always_inline)) inline void step_gdn_state_smem(GdnRecurr
 
 /** Runs one Gated DeltaNet layer (`gdn_layer in [0..29]`) + inline NVLink4 output tile-push. */
 template<prims::WeightTileDecoder DenseDecoder>
-__attribute__((device, always_inline)) inline void run_gdn_layer(MegaExec& exec, MegaParams const& params, unsigned gdn_layer,
-                                                                 unsigned nvlink_slot, unsigned nvlink_gen) {
+__attribute__((device, always_inline)) inline void run_gdn_layer(MegaExec& exec, MegaParams const& params, unsigned gdn_layer) {
 	auto const [once, reused] = qwen4::policies();
 	GdnLayerWeights const& w = params.weights->gdn[gdn_layer];
 	auto ws = [&] __attribute__((always_inline)) <class T>(model::Count off) -> T* { return ws_ptr<T>(params.workspace, off); };
@@ -303,7 +302,7 @@ __attribute__((device, always_inline)) inline void run_gdn_layer(MegaExec& exec,
 	exec.sync_grid(params.workspace);
 
 	warp_specialized_dense_gemm_and_nvlink_push<DenseDecoder, static_cast<unsigned>(model::gdn_v_heads_per_card * model::gdn_head_dim)>(
-	    exec, params.workspace, params.peer_workspace, out_buf, w.out_proj, w.out_scales, params.active_rows, nvlink_slot, nvlink_gen);
+	    exec, params, out_buf, w.out_proj, w.out_scales);
 }
 
 /** Batched `ReplaySSM` commit: commits ONLY accepted tokens `0..accepted_rows-1` into GDN/PLE/Indexer persistent state. */
@@ -376,29 +375,17 @@ __attribute__((device, always_inline)) inline void run_gdn_replay_commit(GdnComm
 		                 static_cast<model::Count>(cta) * static_cast<model::Count>(mega_threads / 2) + tid);
 	}
 
-	if (params.idx_k_pool != nullptr && params.idx_k_tail != nullptr && params.block_tables != nullptr && params.row_positions != nullptr) {
-		using TrunkPool = qwen4::PagedKvPool<model::qsa_layers>;
+	static_assert(model::qsa_layers <= persistent_ctas);
+	if (warp == 0U && cta < static_cast<unsigned>(model::qsa_layers)) {
+		using qwen4::TrunkPool;
 		auto const* const idx_raw_ring = ws_ptr<prims::Bf16>(params.workspace, mega_workspace.qsa_idx_k_raw_ring);
-		auto const* const idx_staged = ws_ptr<prims::Bf16>(params.workspace, mega_workspace.qsa_idx_k_staged);
-		auto const* const idx_staged_blk = ws_ptr<unsigned>(params.workspace, mega_workspace.qsa_idx_k_staged_blk);
-		auto copy_128 = [&] __attribute__((always_inline)) (prims::Bf16* dst, prims::Bf16 const* src, auto store_pol) {
-			store_bf16x2_at(dst, model::Count{2} * lane, load_bf16x2_at(src, model::Count{2} * lane, once), store_pol);
-			store_bf16x2_at(dst, model::Count{2} * lane + 1, load_bf16x2_at(src, model::Count{2} * lane + 1, once), store_pol);
-		};
-		for (unsigned qsa_layer = cta; qsa_layer < static_cast<unsigned>(model::qsa_layers); qsa_layer += static_cast<unsigned>(persistent_ctas)) {
-			if (warp != 0U) { continue; }
-			for (unsigned row = 0U; row < params.accepted_rows; ++row) {
-				if (!row_is_active(params.active_row_mask, row)) { continue; }
-				unsigned const slot = params.row_slots[row], pos = params.row_positions[row], tail_idx = pos % static_cast<unsigned>(model::idx_compress_ratio);
-				model::Count const raw_off = (static_cast<model::Count>(qsa_layer) * model::max_verify_rows + row) * model::idx_head_dim;
-				copy_128(params.idx_k_tail + TrunkPool::idx_k_tail_offset(slot, qsa_layer, tail_idx), idx_raw_ring + raw_off, reused);
-				if (tail_idx == static_cast<unsigned>(model::idx_compress_ratio - 1)) {
-					unsigned const blk_id = idx_staged_blk[static_cast<model::Count>(qsa_layer) * model::max_verify_rows + row];
-					qwen4::KvAddress const addr = TrunkPool::resolve_address(params.block_tables, slot, blk_id * static_cast<unsigned>(model::idx_compress_ratio));
-					copy_128(params.idx_k_pool + TrunkPool::idx_k_elem_offset(addr.phys_block, qsa_layer, addr.in_block / static_cast<unsigned>(model::idx_compress_ratio)),
-					         idx_staged + raw_off, once);
-				}
-			}
+		for (unsigned row = 0U; row < params.accepted_rows; ++row) {
+			if (!row_is_active(params.active_row_mask, row)) { continue; }
+			unsigned const slot = params.row_slots[row], tail_idx = params.row_positions[row] % static_cast<unsigned>(model::idx_compress_ratio);
+			auto* const dst = params.idx_k_tail + TrunkPool::idx_k_tail_offset(slot, cta, tail_idx);
+			auto const* const src = idx_raw_ring + (static_cast<model::Count>(cta) * model::max_verify_rows + row) * model::idx_head_dim;
+			store_bf16x2_at(dst, model::Count{2} * lane, load_bf16x2_at(src, model::Count{2} * lane, once), reused);
+			store_bf16x2_at(dst, model::Count{2} * lane + 1, load_bf16x2_at(src, model::Count{2} * lane + 1, once), reused);
 		}
 	}
 }

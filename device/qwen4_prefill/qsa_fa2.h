@@ -30,7 +30,7 @@ static_assert(q_rows == 64 && kv_tile == 32 && head_dim == 256 && q_heads == 8 &
 
 using QSwizzle = prims::fragment::XorSwizzle<head_dim * 2, q_rows>;
 using KvSwizzle = prims::fragment::XorSwizzle<head_dim * 2, kv_tile>;
-using TrunkPool = qwen4::PagedKvPool<model::qsa_layers>;
+using qwen4::TrunkPool;
 static_assert(prims::fragment::conflict_free<QSwizzle>() && prims::fragment::conflict_free<KvSwizzle>());
 
 struct alignas(128) QTileBuf { unsigned char bytes[QSwizzle::bytes]; };
@@ -248,28 +248,15 @@ __attribute__((device, always_inline)) inline void write_compressed_indexer_grou
 	for (int e = 0; e < 4; ++e) { params.idx_k_pool[dst_base + lane_id + static_cast<model::Count>(e) * 32U] = prims::round_to_bf16(k_mean[e]); }
 }
 
-/** Phase 1: Fused paged KV cache writer (direct chunked warp store, zero SMEM bounce), compressed Indexer K, and DFlash2 taps. */
+/** Phase 1: Fused paged KV cache writer (direct chunked warp store, zero SMEM bounce), and compressed Indexer K. */
 template<model::KvFormat KvFmt>
-__attribute__((device, always_inline)) inline void run_phase1_kv_idx_taps(QsaFa2Params const& params) {
+__attribute__((device, always_inline)) inline void run_phase1_kv_idx(QsaFa2Params const& params) {
 	uint32_t const cta = prims::block(), n_ctas = prims::grid_blocks(), warp = prims::warp_in_block(), lane_id = prims::lane(), tid = prims::thread_in_block();
 	auto const once = prims::policy<prims::Eviction::First>();
 	uint32_t const num_tiles = (params.chunk_tokens + u_qr - 1U) / u_qr;
-	int const tap_slot = model::df2_tap_slot(params.layer_idx);
-	uint32_t const tap_start = params.prompt_len > static_cast<uint32_t>(model::df2_window) ? params.prompt_len - static_cast<uint32_t>(model::df2_window) : 0U;
 
 	for (uint32_t tile = cta; tile < num_tiles; tile += n_ctas) {
 		uint32_t const tok_base = tile * u_qr, tile_end = tok_base + u_qr < params.chunk_tokens ? tok_base + u_qr : params.chunk_tokens;
-		if (tap_slot >= 0 && params.df2_mix_in != nullptr && params.df2_tap_out != nullptr && params.pos0 + tile_end > tap_start) {
-			constexpr uint32_t hc = static_cast<uint32_t>((model::hidden * 2) / 16);
-			auto const* const mix_c = qwen4::aligned_ptr<prims::Chunk>(params.df2_mix_in);
-			auto* const tap_c = qwen4::aligned_ptr<prims::Chunk>(params.df2_tap_out) + static_cast<uint64_t>(tap_slot) * model::df2_window * hc;
-			for (uint32_t tok = tok_base; tok < tile_end; ++tok) {
-				uint32_t const pos = params.pos0 + tok;
-				if (pos >= tap_start && pos < params.prompt_len && tid < hc) {
-					prims::store(tap_c + static_cast<uint64_t>(pos - tap_start) * hc + tid, prims::load(mix_c + static_cast<uint64_t>(tok) * hc + tid, once), once);
-				}
-			}
-		}
 		for (uint32_t tok = tok_base + warp; tok < tile_end; tok += u_tw) {
 			uint32_t const pos = params.pos0 + tok;
 			uint64_t const kv_in = static_cast<uint64_t>(tok) * u_hd;
@@ -537,7 +524,7 @@ __attribute__((device, always_inline)) inline void run_qsa_fa2_prefill(QsaFa2Par
 		return;
 	}
 	auto& smem = prims::shared_layout<qsa_fa2_budget, qsa_detail::QsaFa2Shared>();
-	qsa_detail::run_phase1_kv_idx_taps<KvFmt>(params);
+	qsa_detail::run_phase1_kv_idx<KvFmt>(params);
 	if (params.kv_len <= static_cast<uint32_t>(model::idx_budget_tokens)) {
 		qsa_detail::run_dense_fa2<KvFmt>(params, smem);
 	} else {

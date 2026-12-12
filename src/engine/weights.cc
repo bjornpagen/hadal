@@ -30,7 +30,6 @@ export template<class Src>
 	return std::bit_cast<driver::CUdeviceptr>(field);
 }
 
-export inline constexpr std::size_t mtp_pool_blocks = 512;
 export inline constexpr std::size_t presence_card_words = qwen4_mega::lm_head_mask_words_u32;
 export inline constexpr std::size_t presence_full_words = 2 * presence_card_words;
 export inline constexpr std::size_t weight_upload_chunk_bytes = std::size_t{16} * 1024 * 1024;
@@ -42,12 +41,8 @@ export struct DeviceStateLayout {
 	std::size_t ple_conv_states;
 	std::size_t dflash2_rings;
 	std::size_t dflash2_ws;
-	std::size_t mtp_kv_pool;
-	std::size_t mtp_idx_k_pool;
 	std::size_t idx_k_tail;
-	std::size_t mtp_idx_k_tail;
 	std::size_t block_tables;
-	std::size_t mtp_block_tables;
 	std::size_t token_ids;
 	std::size_t row_slots;
 	std::size_t row_positions;
@@ -56,33 +51,13 @@ export struct DeviceStateLayout {
 	std::size_t presence_bitsets;
 	std::size_t prefill_presence_bitset;
 	std::size_t grammar_mask;
-	std::size_t draft_candidates;
-	std::size_t draft_sentinels;
 	std::size_t mega_weights;
 	std::size_t dflash2_weights;
-	std::size_t mtp_weights;
 	std::size_t total_bytes;
 };
 
-/** Minimal 128-byte-aligned bump allocator for `consteval` device and staging layouts. */
-export struct LayoutBump {
-	std::size_t cursor = 0;
-
-	[[nodiscard]] consteval auto reserve(std::size_t bytes) -> std::size_t {
-		cursor = model::align_l2_line(cursor);
-		auto const off = cursor;
-		cursor += bytes;
-		return off;
-	}
-
-	[[nodiscard]] consteval auto total() const -> std::size_t {
-		return model::align_l2_line(cursor);
-	}
-};
-
 [[nodiscard]] consteval auto make_device_state_layout() -> DeviceStateLayout {
-	auto bump = LayoutBump{};
-	constexpr auto bf16 = std::size_t{2};
+	auto bump = model::BumpCursor{};
 	constexpr auto u32 = sizeof(std::uint32_t);
 	auto l = DeviceStateLayout{};
 	l.gdn_states = bump.reserve(model::slots * model::gdn_state_bytes_per_slot(model::GdnStateFormat::Fp32));
@@ -90,12 +65,8 @@ export struct LayoutBump {
 	l.ple_conv_states = bump.reserve(model::slots * model::ple_conv_bytes_per_slot());
 	l.dflash2_rings = bump.reserve(model::slots * model::df2_ring_bytes_per_slot());
 	l.dflash2_ws = bump.reserve(qwen4_draft::df2_workspace.total_bytes);
-	l.mtp_kv_pool = bump.reserve(mtp_pool_blocks * model::kv_block_tokens * 2 * model::qsa_head_dim * bf16);
-	l.mtp_idx_k_pool = bump.reserve(mtp_pool_blocks * (model::kv_block_tokens / model::idx_compress_ratio) * model::idx_head_dim * bf16);
-	l.idx_k_tail = bump.reserve(model::slots * model::qsa_layers * model::idx_compress_ratio * model::idx_head_dim * bf16);
-	l.mtp_idx_k_tail = bump.reserve(model::slots * model::mtp_layers * model::idx_compress_ratio * model::idx_head_dim * bf16);
+	l.idx_k_tail = bump.reserve(model::slots * model::idx_k_tail_bytes_per_slot());
 	l.block_tables = bump.reserve(model::slots * model::kv_table_blocks * u32);
-	l.mtp_block_tables = bump.reserve(model::slots * model::kv_table_blocks * u32);
 	l.token_ids = bump.reserve(qwen4_prefill::default_max_chunk_tokens * u32);
 	l.row_slots = bump.reserve(model::max_verify_rows * u32);
 	l.row_positions = bump.reserve(model::max_verify_rows * u32);
@@ -104,65 +75,29 @@ export struct LayoutBump {
 	l.presence_bitsets = bump.reserve(model::slots * presence_card_words * u32);
 	l.prefill_presence_bitset = bump.reserve(presence_full_words * u32);
 	l.grammar_mask = bump.reserve(model::max_verify_rows * presence_card_words * u32);
-	l.draft_candidates = bump.reserve(model::max_verify_rows * qwen4_draft::mtp_top_k_merge * sizeof(sampling::Candidate));
-	l.draft_sentinels = bump.reserve(std::size_t{64} * model::l2_line_bytes);
 	l.mega_weights = bump.reserve(sizeof(qwen4_mega::MegaWeights));
 	l.dflash2_weights = bump.reserve(sizeof(qwen4_draft::Dflash2Weights));
-	l.mtp_weights = bump.reserve(sizeof(qwen4_draft::MtpWeights));
-	l.total_bytes = bump.total();
+	l.total_bytes = bump.total_bytes();
 	return l;
 }
 
 export inline constexpr DeviceStateLayout device_state_layout = make_device_state_layout();
-static_assert(device_state_layout.total_bytes <= model::tier_a_budget.slot_state,
-              "every persistent slot state, DFlash2 workspace, MTP pool, table, mask, and weight table fits in slot_state");
+static_assert(model::allocated(device_state_layout.total_bytes) == model::tier_a_budget.slot_state,
+              "every persistent slot state, DFlash2 workspace, table, mask, and weight table fits in slot_state");
 static_assert(device_state_layout.dflash2_ws % model::l2_line_bytes == 0 &&
               device_state_layout.mega_weights % model::l2_line_bytes == 0);
 
 /** Resolved host-cached weight tables for one GPU card (mirrored into device `state_slabs[c]` for kernel reads). */
 export struct CardWeightTables {
 	qwen4_mega::MegaWeights mega{};
-	std::optional<qwen4_draft::MtpWeights> mtp;
 	std::optional<qwen4_draft::Dflash2Weights> dflash2;
 };
-
-[[nodiscard]] auto validate_entry_size(DirectoryEntry const& entry) -> bool {
-	if (entry.bytes == 0 || entry.rows == 0 || entry.cols == 0) {
-		return false;
-	}
-	auto const elems = std::uint64_t{entry.rows} * std::uint64_t{entry.cols};
-	switch (entry.kind) {
-	case bake::TensorKind::Fp32Raw:
-		return entry.bytes == elems * sizeof(float);
-	case bake::TensorKind::Bf16Raw:
-		// 3D BF16 raw tensors (conv1d.weight, base_kernel) carry (d0, d1) in (rows, cols) and d0*d1*d2*2 bytes.
-		return (entry.bytes % 2ULL) == 0ULL && entry.bytes >= elems * 2ULL;
-	case bake::TensorKind::Bf16Mma:
-		return entry.bytes == elems * 2ULL;
-	case bake::TensorKind::Int8PerChan:
-	case bake::TensorKind::Fp8E4m3Block128:
-	case bake::TensorKind::Fp8Raw:
-		return entry.bytes == elems;
-	case bake::TensorKind::NvFp4G16:
-		return entry.bytes == elems || entry.bytes * 2ULL == elems;
-	case bake::TensorKind::LmHeadPlaneHi4:
-	case bake::TensorKind::LmHeadPlaneMid4:
-		return entry.bytes * 2ULL == elems;
-	case bake::TensorKind::LmHeadPlaneLo8:
-		return entry.bytes == elems;
-	case bake::TensorKind::LmHeadMeta:
-		return entry.bytes == (std::uint64_t{entry.rows} * sizeof(qwen4_mega::LmHeadRowMeta)) +
-		                          (std::uint64_t{entry.cols} * sizeof(qwen4_mega::LmHeadException));
-	}
-	std::unreachable();
-}
 
 struct TensorResolver {
 	BakedBundle const& bundle;
 	model::Card card;
 	driver::CUdeviceptr slab_base;
 	std::uint64_t payload_offset;
-	std::uint64_t slab_bytes;
 	bake::TensorKind dense_kind;
 
 	[[nodiscard]] auto require(std::string_view name, bake::TensorKind kind) const
@@ -176,15 +111,6 @@ struct TensorResolver {
 			return refuse(EngineFault::ImageInvalid,
 			              std::format("card {} tensor '{}' has kind {}, expected {}", std::to_underlying(card), name,
 			                          std::to_underlying(entry->kind), std::to_underlying(kind)));
-		}
-		if (!validate_entry_size(*entry)) {
-			return refuse(EngineFault::ImageInvalid,
-			              std::format("card {} tensor '{}' has invalid size {} for shape ({}, {})", std::to_underlying(card), name,
-			                          entry->bytes, entry->rows, entry->cols));
-		}
-		if (entry->offset < payload_offset || (entry->offset - payload_offset) + entry->bytes > slab_bytes) {
-			return refuse(EngineFault::ImageInvalid,
-			              std::format("card {} tensor '{}' exceeds weights VMM slab ({} bytes)", std::to_underlying(card), name, slab_bytes));
 		}
 		return std::pair{slab_base + (entry->offset - payload_offset), *entry};
 	}
@@ -228,15 +154,9 @@ struct TensorResolver {
 
 enum class HcKind : std::uint8_t { Block, Mixer };
 
-template<class HcStruct>
-[[nodiscard]] auto resolve_hc(TensorResolver const& r, std::string_view prefix, HcKind kind, HcStruct& out)
+[[nodiscard]] auto resolve_hc(TensorResolver const& r, std::string_view prefix, HcKind kind, qwen4_mega::HcWeights& out)
     -> core::Result<void, EngineError> {
-	auto const norm_name = std::format("{}hc_norm.weight", prefix);
-	if constexpr (requires { out.norm; }) {
-		if (auto const ok = r.bind_one(out.norm, norm_name, bake::TensorKind::Bf16Raw); !ok) { return ok; }
-	} else {
-		if (auto const ok = r.bind_one(out.norm_weight, norm_name, bake::TensorKind::Bf16Raw); !ok) { return ok; }
-	}
+	if (auto const ok = r.bind_one(out.norm, std::format("{}hc_norm.weight", prefix), bake::TensorKind::Bf16Raw); !ok) { return ok; }
 	if (auto const ok = r.bind_dense(out.w_down, out.w_down_scales, std::format("{}input_mix_weight_down.weight", prefix)); !ok) {
 		return ok;
 	}
@@ -264,15 +184,14 @@ template<class HcStruct>
 	return {};
 }
 
-[[nodiscard]] auto make_screened_shard(qwen4_mega::LmHeadWeights const& head, model::Card card) -> qwen4_draft::ScreenedLmHeadShard {
-	auto shard = qwen4_draft::ScreenedLmHeadShard{};
+[[nodiscard]] auto make_screened_shard(qwen4_mega::LmHeadWeights const& head, model::Card card) -> qwen4_draft::LmHeadPlanes {
+	auto shard = qwen4_draft::LmHeadPlanes{};
 	bind_device(shard.hi4, device_address_of(head.hi4));
 	bind_device(shard.mid4, device_address_of(head.mid4));
 	bind_device(shard.lo8, device_address_of(head.lo8));
 	bind_device(shard.row_meta, device_address_of(head.row_meta));
 	bind_device(shard.exceptions, device_address_of(head.exceptions));
 	shard.row_offset = card == model::Card::One ? core::narrow<unsigned>(model::vocab_per_card) : 0U;
-	shard.pad = 0U;
 	return shard;
 }
 
@@ -281,13 +200,16 @@ export [[nodiscard]] auto resolve_card_weights(BakedBundle const& bundle, model:
                                                std::size_t weights_slab_bytes, driver::CUdeviceptr host_embed_addr,
                                                driver::CUdeviceptr host_df2_pred_addr)
     -> core::Result<CardWeightTables, EngineError> {
+	// The manifest bounds every tensor inside its payload. A smaller allocation cannot hold that payload.
+	if (bundle.card_payload_bytes(card).size() > weights_slab_bytes) {
+		return refuse(EngineFault::AllocationFailed, "card payload exceeds its allocated weight slab");
+	}
 	auto const& hdr = bundle.card_header(card);
 	auto const r = TensorResolver{
 	    .bundle = bundle,
 	    .card = card,
 	    .slab_base = weights_slab_base,
 	    .payload_offset = hdr.payload_offset,
-	    .slab_bytes = weights_slab_bytes,
 	    .dense_kind = bundle.dense_format() == model::DenseFormat::Int8PerChan ? bake::TensorKind::Int8PerChan
 	                                                                           : bake::TensorKind::Bf16Mma,
 	};
@@ -349,37 +271,6 @@ export [[nodiscard]] auto resolve_card_weights(BakedBundle const& bundle, model:
 		return std::unexpected(ok.error());
 	}
 
-	if (bundle.mtp_mode() == model::MtpMode::Included) {
-		auto mtp = qwen4_draft::MtpWeights{};
-		bind_device(mtp.embed_tokens, host_embed_addr);
-		if (auto const ok = r.bind_one(mtp.pre_fc_norm_embedding, "mtp.pre_fc_norm_embedding.weight", bake::TensorKind::Bf16Raw); !ok) { return std::unexpected(ok.error()); }
-		if (auto const ok = r.bind_one(mtp.pre_fc_norm_hidden, "mtp.pre_fc_norm_hidden.weight", bake::TensorKind::Bf16Raw); !ok) { return std::unexpected(ok.error()); }
-		if (auto const ok = r.bind_dense(mtp.fc_embedding, mtp.fc_embedding_scales, "mtp.fc_embedding.weight"); !ok) { return std::unexpected(ok.error()); }
-		if (auto const ok = r.bind_dense(mtp.fc_hidden, mtp.fc_hidden_scales, "mtp.fc_hidden.weight"); !ok) { return std::unexpected(ok.error()); }
-		if (auto const ok = resolve_hc(r, "mtp.layers.0.attn_hyper_connection.", HcKind::Block, mtp.attn_hc); !ok) { return std::unexpected(ok.error()); }
-		if (auto const ok = resolve_hc(r, "mtp.layers.0.mlp_hyper_connection.", HcKind::Block, mtp.mlp_hc); !ok) { return std::unexpected(ok.error()); }
-		if (auto const ok = resolve_hc(r, "mtp.hyper_connection_mixer.", HcKind::Mixer, mtp.final_hc); !ok) { return std::unexpected(ok.error()); }
-		if (auto const ok = r.bind_dense(mtp.q_proj, mtp.q_scales, "mtp.layers.0.self_attn.q_proj.weight"); !ok) { return std::unexpected(ok.error()); }
-		if (auto const ok = r.bind_dense(mtp.k_proj, mtp.k_scales, "mtp.layers.0.self_attn.k_proj.weight"); !ok) { return std::unexpected(ok.error()); }
-		if (auto const ok = r.bind_dense(mtp.v_proj, mtp.v_scales, "mtp.layers.0.self_attn.v_proj.weight"); !ok) { return std::unexpected(ok.error()); }
-		if (auto const ok = r.bind_one(mtp.q_norm, "mtp.layers.0.self_attn.q_norm.weight", bake::TensorKind::Bf16Raw); !ok) { return std::unexpected(ok.error()); }
-		if (auto const ok = r.bind_one(mtp.k_norm, "mtp.layers.0.self_attn.k_norm.weight", bake::TensorKind::Bf16Raw); !ok) { return std::unexpected(ok.error()); }
-		if (auto const ok = r.bind_dense(mtp.o_proj, mtp.o_scales, "mtp.layers.0.self_attn.o_proj.weight"); !ok) { return std::unexpected(ok.error()); }
-		if (auto const ok = r.bind_one(mtp.idx_qk_proj, "mtp.layers.0.self_attn.indexer.index_qk_proj.weight", bake::TensorKind::Bf16Mma); !ok) { return std::unexpected(ok.error()); }
-		if (auto const ok = r.bind_one(mtp.idx_q_norm, "mtp.layers.0.self_attn.indexer.q_layernorm.weight", bake::TensorKind::Bf16Raw); !ok) { return std::unexpected(ok.error()); }
-		if (auto const ok = r.bind_one(mtp.idx_k_norm, "mtp.layers.0.self_attn.indexer.k_layernorm.weight", bake::TensorKind::Bf16Raw); !ok) { return std::unexpected(ok.error()); }
-		if (auto const ok = r.bind_one(mtp.router_proj, "mtp.layers.0.mlp.gate.weight", bake::TensorKind::Bf16Mma); !ok) { return std::unexpected(ok.error()); }
-		if (auto const ok = r.bind_one(mtp.shared_gate_vec, "mtp.layers.0.mlp.shared_expert_gate.weight", bake::TensorKind::Bf16Raw); !ok) { return std::unexpected(ok.error()); }
-		if (auto const ok = r.bind_dense(mtp.shared_gate_proj, mtp.shared_gate_scales, "mtp.layers.0.mlp.shared_expert.gate_proj.weight"); !ok) { return std::unexpected(ok.error()); }
-		if (auto const ok = r.bind_dense(mtp.shared_up_proj, mtp.shared_up_scales, "mtp.layers.0.mlp.shared_expert.up_proj.weight"); !ok) { return std::unexpected(ok.error()); }
-		if (auto const ok = r.bind_dense(mtp.shared_down_proj, mtp.shared_down_scales, "mtp.layers.0.mlp.shared_expert.down_proj.weight"); !ok) { return std::unexpected(ok.error()); }
-		if (auto const ok = r.bind_expert(mtp.expert_gate_w, mtp.expert_gate_scales, mtp.expert_gate_scale2, "mtp.layers.0.mlp.experts.gate_proj"); !ok) { return std::unexpected(ok.error()); }
-		if (auto const ok = r.bind_expert(mtp.expert_up_w, mtp.expert_up_scales, mtp.expert_up_scale2, "mtp.layers.0.mlp.experts.up_proj"); !ok) { return std::unexpected(ok.error()); }
-		if (auto const ok = r.bind_expert(mtp.expert_down_w, mtp.expert_down_scales, mtp.expert_down_scale2, "mtp.layers.0.mlp.experts.down_proj"); !ok) { return std::unexpected(ok.error()); }
-		mtp.screened_head = make_screened_shard(mega.lm_head, card);
-		tables.mtp = mtp;
-	}
-
 	if (bundle.dflash2_mode() == Dflash2Mode::Included) {
 		auto df2 = qwen4_draft::Dflash2Weights{};
 		bind_device(df2.embed_tokens, host_embed_addr);
@@ -409,44 +300,15 @@ export [[nodiscard]] auto resolve_card_weights(BakedBundle const& bundle, model:
 		if (auto const ok = r.bind_one(df2.selector_hidden_proj, "candidate_selector.hidden_projection.weight", bake::TensorKind::Bf16Mma); !ok) { return std::unexpected(ok.error()); }
 		bind_device(df2.selector_pred_embed, host_df2_pred_addr);
 		if (auto const ok = r.bind_one(df2.selector_succ_embed, "candidate_selector.successor_codebook", bake::TensorKind::Bf16Raw); !ok) { return std::unexpected(ok.error()); }
-		df2.selector_succ_row_offset = card == model::Card::One ? core::narrow<unsigned>(model::vocab_per_card) : 0U;
-		df2.pad = 0U;
 		tables.dflash2 = df2;
 	}
 
 	return tables;
 }
 
-template<driver::Wire T>
-[[nodiscard]] auto upload_pod(driver::Context const& ctx, driver::Stream const& stream, driver::VmmBuffer const& dst,
-                              std::size_t dst_offset, driver::MappedSlab& bounce, T const& value)
-    -> core::Result<void, EngineError> {
-	auto const bytes = std::as_bytes(std::span<T const, 1>{&value, 1});
-	core::invariant(bytes.size() <= bounce.host().size());
-	std::ranges::copy(bytes, bounce.host().begin());
-	if (auto const copied = ctx.copy_htod_vmm(stream, dst, dst_offset, bounce, 0, bytes.size()); !copied) {
-		return std::unexpected(from_device_error(copied.error()));
-	}
-	auto ev = ctx.create_event();
-	if (!ev) {
-		return std::unexpected(from_device_error(ev.error()));
-	}
-	if (auto const rec = ev->record(stream); !rec) {
-		return std::unexpected(from_device_error(rec.error()));
-	}
-	auto const done = ev->wait_until(std::chrono::steady_clock::now() + std::chrono::seconds{30});
-	if (!done) {
-		return std::unexpected(from_device_error(done.error()));
-	}
-	if (*done != driver::EventState::Complete) {
-		return refuse(EngineFault::RuntimeFailed, "timed out uploading weight descriptor table");
-	}
-	return {};
-}
-
 /**
  * Streams both cards' `.qw4i` payloads into `weights_slabs` via a bounded pinned bounce buffer, populates and uploads
- * `MegaWeights`/`MtpWeights`/`Dflash2Weights` into `state_slabs`, zeroes persistent slot state, synchronizes DMA, and
+ * `MegaWeights`/`Dflash2Weights` into `state_slabs`, zeroes persistent slot state, synchronizes DMA, and
  * unmaps `<stem>.card0.qw4i` and `<stem>.card1.qw4i` immediately.
  */
 export [[nodiscard]] auto upload_bundle_weights(
@@ -483,12 +345,9 @@ export [[nodiscard]] auto upload_bundle_weights(
 	}
 	auto tables = std::array<CardWeightTables, model::cards>{std::move(*resolved0), std::move(*resolved1)};
 
-	auto const max_payload = std::max(bundle.card_payload_bytes(model::Card::Zero).size(),
-	                                  bundle.card_payload_bytes(model::Card::One).size());
-	auto const min_bounce = std::max({sizeof(qwen4_mega::MegaWeights), sizeof(qwen4_draft::MtpWeights),
-	                                  sizeof(qwen4_draft::Dflash2Weights)});
-	auto const bounce_bytes = std::max(std::min(max_payload, weight_upload_chunk_bytes), min_bounce);
-	auto bounce = contexts[0].allocate_mapped_slab(bounce_bytes, bounce_policy);
+	static_assert(sizeof(qwen4_mega::MegaWeights) <= weight_upload_chunk_bytes &&
+	              sizeof(qwen4_draft::Dflash2Weights) <= weight_upload_chunk_bytes);
+	auto bounce = contexts[0].allocate_mapped_slab(weight_upload_chunk_bytes, bounce_policy);
 	if (!bounce) {
 		return std::unexpected(from_device_error(bounce.error()));
 	}
@@ -497,49 +356,40 @@ export [[nodiscard]] auto upload_bundle_weights(
 	for (auto idx = std::size_t{0}; idx < model::cards; ++idx) {
 		auto const card = idx == 0 ? model::Card::Zero : model::Card::One;
 		auto const payload = bundle.card_payload_bytes(card);
-		if (payload.size() > weights_slabs[idx].bytes()) {
-			return refuse(EngineFault::AllocationFailed,
-			              std::format("card {} payload ({} B) exceeds weights VMM slab ({} B)", idx, payload.size(),
-			                          weights_slabs[idx].bytes()));
-		}
 		auto const& ctx = contexts[idx];
 		auto const& stream = transfer_streams[idx];
-		for (auto off = std::size_t{0}; off < payload.size(); off += bounce_bytes) {
-			auto const chunk = std::min(bounce_bytes, payload.size() - off);
-			std::ranges::copy(payload.subspan(off, chunk), bounce->host().begin());
-			if (auto const copied = ctx.copy_htod_vmm(stream, weights_slabs[idx], off, *bounce, 0, chunk); !copied) {
+		auto marker = ctx.create_event();
+		if (!marker) { return std::unexpected(from_device_error(marker.error())); }
+		// Completion releases the single pinned window for the next payload slice or descriptor.
+		auto const upload = [&](driver::VmmBuffer const& dst, std::size_t offset, std::span<std::byte const> bytes)
+		    -> core::Result<void, EngineError> {
+			std::ranges::copy(bytes, bounce->host().begin());
+			if (auto const copied = ctx.copy_htod_vmm(stream, dst, offset, *bounce, 0, bytes.size()); !copied) {
 				return std::unexpected(from_device_error(copied.error()));
 			}
-			auto ev = ctx.create_event();
-			if (!ev) {
-				return std::unexpected(from_device_error(ev.error()));
-			}
-			if (auto const rec = ev->record(stream); !rec) {
-				return std::unexpected(from_device_error(rec.error()));
-			}
-			auto const done = ev->wait_until(deadline);
-			if (!done) {
-				return std::unexpected(from_device_error(done.error()));
-			}
+			if (auto const rec = marker->record(stream); !rec) { return std::unexpected(from_device_error(rec.error())); }
+			auto const done = marker->wait_until(deadline);
+			if (!done) { return std::unexpected(from_device_error(done.error())); }
 			if (*done != driver::EventState::Complete) {
 				return refuse(EngineFault::RuntimeFailed, std::format("card {} weight upload timed out", idx));
 			}
+			return {};
+		};
+		for (auto off = std::size_t{0}; off < payload.size(); off += weight_upload_chunk_bytes) {
+			auto const chunk = payload.subspan(off, std::min(weight_upload_chunk_bytes, payload.size() - off));
+			if (auto const ok = upload(weights_slabs[idx], off, chunk); !ok) { return std::unexpected(ok.error()); }
 		}
-
-		// Zero persistent slot state, tables, masks, and sentinels before uploading weight descriptor structs.
+		auto const descriptor = [&]<driver::Wire T>(std::size_t offset, T const& value) {
+			return upload(state_slabs[idx], offset, std::as_bytes(std::span<T const, 1>{&value, 1}));
+		};
 		if (auto const cleared = ctx.memset_vmm(stream, state_slabs[idx], 0, 0, device_state_layout.mega_weights); !cleared) {
 			return std::unexpected(from_device_error(cleared.error()));
 		}
-		if (auto const ok = upload_pod(ctx, stream, state_slabs[idx], device_state_layout.mega_weights, *bounce, tables[idx].mega); !ok) {
+		if (auto const ok = descriptor(device_state_layout.mega_weights, tables[idx].mega); !ok) {
 			return std::unexpected(ok.error());
 		}
 		if (auto const& df2 = tables[idx].dflash2) {
-			if (auto const ok = upload_pod(ctx, stream, state_slabs[idx], device_state_layout.dflash2_weights, *bounce, *df2); !ok) {
-				return std::unexpected(ok.error());
-			}
-		}
-		if (auto const& mtp = tables[idx].mtp) {
-			if (auto const ok = upload_pod(ctx, stream, state_slabs[idx], device_state_layout.mtp_weights, *bounce, *mtp); !ok) {
+			if (auto const ok = descriptor(device_state_layout.dflash2_weights, *df2); !ok) {
 				return std::unexpected(ok.error());
 			}
 		}

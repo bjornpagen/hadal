@@ -43,15 +43,14 @@ static_assert(model::df2_layers == 5 && model::df2_block_size == 8 && model::df2
               model::df2_tap_layers == model::Array<Count, 5>{{19, 23, 27, 31, 35}} && model::df2_q_heads == 16 &&
               model::df2_kv_heads == 2 && model::df2_head_dim == 128 && model::df2_inter == 6144 && model::df2_window == 2048 &&
               model::df2_conv_k == 2 && model::df2_conv_group == 16 && model::df2_sel_rank == 256 && model::df2_sel_topk == 16 &&
-              model::df2_ring_bytes_per_slot() == 10 * mib + model::df2_window * 4 &&
+              model::df2_ring_bytes_per_slot() == 10 * mib &&
               model::kv_block_tokens == 4 * model::mma_tile_m &&
               model::rope_fp64_threshold == (Count{1} << (model::binary32_mantissa_bits - model::rope_min_phase_frac_bits)) &&
-              model::max_verify_rows == 64 && model::max_draft_tokens == 63 && model::mtp_max_draft_depth == 6 && model::slots == 8);
+              model::max_verify_rows == 64 && model::max_draft_tokens == 63 && model::slots == 8);
 
-constexpr Count mega_ws = model::mega_workspace_upper_bound_bytes();
-constexpr Count prefill_ws = model::prefill_workspace_upper_bound_bytes(model::prefill_max_chunk_tokens);
-static_assert(mega_ws > 170 * mib && mega_ws < 175 * mib && prefill_ws > 440 * mib && prefill_ws <= model::workspace_bytes &&
-              model::workspace_bytes == model::allocated(std::max(mega_ws, prefill_ws)) &&
+constexpr Count prefill_ws = model::prefill_workspace.total_bytes;
+static_assert(prefill_ws > 428 * mib && prefill_ws <= model::decode_flags.nvlink_tile_flags &&
+              model::workspace_bytes == model::allocated(model::decode_flags.end) && model::workspace_bytes == 430 * mib &&
               model::workspace_bytes % model::allocation_granularity == 0 && model::workspace_bytes < 512 * mib);
 
 [[nodiscard]] constexpr auto layer_schedule_exact() -> bool {

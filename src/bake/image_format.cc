@@ -9,6 +9,43 @@ import :error;
 
 namespace engine::bake {
 
+export [[nodiscard]] constexpr auto budget_index(model::WeightTier t, model::DenseFormat d, model::KvFormat k, model::MtpMode m) -> std::size_t {
+	return (std::size_t{std::to_underlying(t)} << 3U) | (std::size_t{std::to_underlying(d)} << 2U) |
+	       (std::size_t{std::to_underlying(k)} << 1U) | std::size_t{std::to_underlying(m)};
+}
+
+[[nodiscard]] consteval auto make_budget_table() -> std::array<std::optional<model::VramBudget>, 16> {
+	auto table = std::array<std::optional<model::VramBudget>, 16>{};
+	for (auto const t : {model::WeightTier::TierA_NvFp4, model::WeightTier::TierB_OfficialFp8}) {
+		for (auto const d : {model::DenseFormat::Int8PerChan, model::DenseFormat::Bf16}) {
+			for (auto const k : {model::KvFormat::Bf16, model::KvFormat::Fp8E4m3}) {
+				for (auto const m : {model::MtpMode::Included, model::MtpMode::Omitted}) {
+					// Tier A has no compiled FP8 KV megakernel; refuse at compile time and boundary.
+					if (t == model::WeightTier::TierA_NvFp4 && k != model::KvFormat::Bf16) {
+						continue;
+					}
+					table.at(budget_index(t, d, k, m)) = model::vram_budget(model::VramConfig{
+					    .weight_tier = t,
+					    .dense_format = d,
+					    .kv_format = k,
+					    .gdn_state_format = model::GdnStateFormat::Fp32,
+					    .mtp = m,
+					    .slot_count = model::slots,
+					});
+				}
+			}
+		}
+	}
+	return table;
+}
+
+export inline constexpr auto budget_table = make_budget_table();
+
+/** Per-card weights VMM slab size (routed experts + dense body + lm_head + DFlash2, excluding slot state). */
+export [[nodiscard]] constexpr auto weights_vmm_bytes(model::VramBudget const& budget) -> model::Count {
+	return budget.routed_experts + budget.dense_body + budget.lm_head + budget.dflash2;
+}
+
 export inline constexpr std::array<std::byte, 4> image_magic = {std::byte{'Q'}, std::byte{'W'}, std::byte{'4'}, std::byte{'I'}};
 export inline constexpr std::uint32_t image_version = 2;
 

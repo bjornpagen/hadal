@@ -60,7 +60,7 @@ struct Live {
 	std::variant<ResponseLive, ChatSession> session;
 };
 
-[[nodiscard]] auto terminal(Output const& o) -> bool {
+export [[nodiscard]] auto terminal(Output const& o) -> bool {
 	return std::holds_alternative<PromptTooLong>(o) || std::holds_alternative<Finished>(o) ||
 	       std::holds_alternative<Overran>(o) || std::holds_alternative<Cancelled>(o);
 }
@@ -149,8 +149,8 @@ public:
 	auto deliver(Update update, Port& port) -> void {
 		core::match(
 		    update,
-		    [&](Outputs const& outputs) {
-			    for (auto const& item : outputs.items) { advance(item, port); }
+		    [&](Outputs& outputs) {
+			    for (auto& item : outputs.items) { advance(item, port); }
 		    },
 		    [&](Snapshot& snapshot) { snapshot_ = std::move(snapshot); },
 		    [&](Ready const&) { core::invariant(std::holds_alternative<Loading>(readiness_)); readiness_ = Ready{}; },
@@ -301,7 +301,7 @@ private:
 		flush(index, port);
 	}
 
-	auto advance(Addressed const& item, Port& port) -> void {
+	auto advance(Addressed& item, Port& port) -> void {
 		if (auto const orphan = std::ranges::find(orphans_, item.exchange); orphan != orphans_.end()) {
 			if (terminal(item.output)) {
 				orphans_.erase(orphan);
@@ -405,28 +405,19 @@ private:
 			flush(index, port);
 			return;
 		}
-		respond_and_forget(index, ok(json::encode(chat.build_completion(reason, usage))), port);
+		respond_and_forget(index, ok(json::encode(std::move(chat).build_completion(reason, usage))), port);
 	}
 
-	auto produce_chat(std::size_t index, Output const& output, Port& port) -> void {
+	auto produce_chat(std::size_t index, Output& output, Port& port) -> void {
 		auto& live = live_[index];
 		auto& chat = std::get<ChatSession>(live.session);
 		auto const emit = [&](ChatPiece piece) {
 			if (auto const stream = core::alternative<ChatStream>(chat.phase)) { stream->push(std::move(piece)); }
 		};
-		auto const accept_content = [&](FilteredContent piece) {
-			if (piece.text.empty() && piece.logprobs.empty()) { return; }
-			chat.content.append(piece.text);
-			chat.text_bytes += piece.text.size() + logprob_cost(piece.logprobs);
-			if (auto const stream = core::alternative<ChatStream>(chat.phase)) {
-				stream->push(ChatContentPiece{.text = std::move(piece.text), .logprobs = std::move(piece.logprobs)});
-			} else if (chat.logprobs == json::Logprobs::On) {
-				chat.content_logprobs.insert(chat.content_logprobs.end(), std::make_move_iterator(piece.logprobs.begin()),
-				                             std::make_move_iterator(piece.logprobs.end()));
-			}
-		};
-		auto const flush_stop_buffer = [&] {
-			if (!chat.stop_buffer.empty() || !chat.stop_logprobs.empty()) { accept_content(chat.flush_stop()); }
+		auto const accept_content = [&](ChatContentPiece piece) {
+			if (piece.text.empty()) { return; }
+			if (auto const stream = core::alternative<ChatStream>(chat.phase)) { stream->push(std::move(piece)); }
+			else { chat.content.append(std::move(piece)); }
 		};
 
 		// After a stop-sequence match cancels the engine, discard any late tokens and finalize with the engine's exact usage.
@@ -450,16 +441,21 @@ private:
 		auto finished_now = false;
 		core::match(
 		    output,
-		    [&](Reasoning const& r) { chat.reasoning.append(r.text); chat.text_bytes += r.text.size(); emit(ChatReasoningPiece{.text = r.text}); },
-		    [&](Content const& c) {
-			    accept_content(chat.filter_content(c.text, c.logprobs ? std::span<json::TokenLogprob const>{*c.logprobs} : std::span<json::TokenLogprob const>{}));
-			    if (chat.stop_state == StopState::Matched) {
+		    [&](Reasoning& r) {
+			    chat.text_bytes += r.text.size();
+			    if (auto const stream = core::alternative<ChatStream>(chat.phase)) { stream->push(ChatReasoningPiece{.text = std::move(r.text)}); }
+			    else { chat.reasoning.append(r.text); }
+		    },
+		    [&](Content& c) {
+			    auto [visible, state] = chat.filter_content(std::move(c));
+			    accept_content(std::move(visible));
+			    if (state == StopState::Matched) {
 				    live.producer = Producer::Cancelling;
 				    engine_.cancel(live.exchange);
 			    }
 		    },
 		    [&](CallBegin const& b) {
-			    flush_stop_buffer();
+			    accept_content(std::exchange(chat.pending, {}));
 			    core::invariant(b.index == chat.calls.size());
 			    auto call_id = fresh_id(sources_, "call");
 			    chat.text_bytes += b.name.size();
@@ -481,7 +477,7 @@ private:
 		    [&](Finished const& f) {
 			    finished_now = true;
 			    live.producer = Producer::Done;
-			    flush_stop_buffer();
+			    accept_content(std::exchange(chat.pending, {}));
 			    auto const reason = std::holds_alternative<sched::Truncated>(f.ending) ? json::FinishReason::Length
 			                        : !chat.calls.empty()                              ? json::FinishReason::ToolCalls
 			                                                                           : json::FinishReason::Stop;

@@ -140,17 +140,16 @@ auto eviction_takes_oldest_leaves_first(t::Context& ctx) -> void {
 	run_and_close(world, 1, two, at_sys, 16);
 	ctx.expect(world.open(3, join(sys, std::array<Token, 5>{0, 1, 2, 0, 1}), at_sys, OpenMode::VramOnly) == 8 &&
 	               cached(world) == std::vector<std::vector<Token>>{sys, one, two},
-	           "all three cached and sys pinned");
+	           "all three cached and system prefix loaded");
 	auto const out = world.evict(1);
 	ctx.expect(out.snapshots == 1 && out.blocks == 1 + tiny.snapshot_blocks &&
 	               cached(world) == std::vector<std::vector<Token>>{sys, two},
 	           "oldest leaf evicted first");
 	std::ignore = world.evict(1);
-	ctx.expect(cached(world) == std::vector<std::vector<Token>>{sys} && world.evict(tiny.pool_blocks).snapshots == 0,
-	           "pinned prefix survives eviction");
+	ctx.expect(cached(world) == std::vector<std::vector<Token>>{sys} && world.evict(tiny.pool_blocks).blocks == tiny.snapshot_blocks,
+	           "evicting the system snapshot leaves its KV in the live table");
 	world.abandon(3);
-	std::ignore = world.evict(1);
-	ctx.expect(cached(world).empty(), "unpinned prefix evicts once slot leaves");
+	ctx.expect(cached(world).empty() && world.pool().free_blocks() == tiny.pool_blocks, "the last slot releases the shared KV");
 	expect_clean(ctx, world);
 }
 
@@ -202,7 +201,7 @@ auto shared_point_is_prefilled_once(t::Context& ctx) -> void {
 	expect_clean(ctx, world);
 }
 
-auto busy_slot_point_survives_churn(t::Context& ctx) -> void {
+auto busy_slot_survives_churn(t::Context& ctx) -> void {
 	auto world = World<churn>{};
 	auto const prompt = std::vector<Token>{1, 1, 1, 1, 1, 2};
 	auto const guarded = first(prompt, 5);
@@ -212,7 +211,8 @@ auto busy_slot_point_survives_churn(t::Context& ctx) -> void {
 		auto const other = std::vector<Token>{2, engine::core::narrow<Token>(turn % 3), engine::core::narrow<Token>(turn / 3 % 3),
 		                                      engine::core::narrow<Token>(turn / 9 % 3), 0, 1, 2};
 		run_and_close(world, 1, other, std::array{Point{.kind = PointKind::LastUserStart, .position = 3}}, 8);
-		if (!ctx.expect(holds(world, guarded), "busy slot's point survives churn")) { return; }
+		if (!ctx.expect(world.pool().table_size(Slot::at(0)) == model::divide_up(prompt.size(), churn.block_tokens),
+		                "busy slot's KV survives churn")) { return; }
 	}
 	ctx.expect_gt(world.reached().evicted, Count{0});
 	world.abandon(0);
@@ -235,10 +235,11 @@ auto snapshot_cap_evicts_oldest(t::Context& ctx) -> void {
 		std::ignore = world.open(s, seq, std::array{Point{.kind = PointKind::PromptEnd, .position = seq.size() - 1}}, OpenMode::VramOnly);
 		std::ignore = read_all(world, s, 8);
 	}
-	ctx.expect(world.reached().refused == 1 && !holds(world, first(c, 4)), "refused while all snapshots pinned");
+	ctx.expect(world.reached().refused == 0 && !holds(world, first(a, 4)) && holds(world, first(b, 4)) && holds(world, first(c, 4)),
+	           "the third snapshot displaces the oldest while all slots are active");
 	world.abandon(0);
 	world.close(2);
-	ctx.expect(!holds(world, first(a, 4)) && holds(world, first(b, 4)) && holds(world, c), "oldest resting evicted, in-use kept");
+	ctx.expect(!holds(world, first(b, 4)) && holds(world, first(c, 4)) && holds(world, c), "closing a slot keeps the two newest snapshots");
 	world.close(1);
 	expect_clean(ctx, world);
 }
@@ -302,7 +303,7 @@ auto host_slab_lru_evicts_oldest_when_full(t::Context& ctx) -> void {
 	expect_clean(ctx, world);
 }
 
-auto lookup_before_exact_token_divergence_fallback(t::Context& ctx) -> void {
+auto edits_reuse_only_matching_tokens(t::Context& ctx) -> void {
 	auto world = World<roomy>{};
 	auto const prompt = std::vector<Token>{0, 1, 2, 0, 1, 2, 1, 0, 2, 1, 0, 2, 2, 1, 1, 0, 2, 0, 1, 2, 0, 1, 1, 2};
 	auto const points = std::array{Point{.kind = PointKind::SystemEnd, .position = 6},
@@ -316,19 +317,18 @@ auto lookup_before_exact_token_divergence_fallback(t::Context& ctx) -> void {
 	auto const full_turn = world.history().back();
 	ctx.expect_eq(full_turn.size(), Count{30});
 	auto const continued = join(full_turn, std::array<Token, 4>{2, 1, 0, 2});
-	for (auto ceiling = Count{0}; ceiling <= continued.size(); ++ceiling) {
-		auto const match = world.peek_before(continued, ceiling);
-		auto const exp = ceiling > 30 ? Count{30} : ceiling > 23 ? Count{23} : ceiling > 18 ? Count{18}
-		                                          : ceiling > 13 ? Count{13} : ceiling > 6  ? Count{6} : Count{0};
-		ctx.expect(exp == 0 ? (!match.hit && !match.host_hit) : (match.hit && match.hit->length == exp && match.hit->length < ceiling),
-		           "lookup_before recovers deepest snapshot strictly < ceiling");
+	for (auto pos = Count{0}; pos < continued.size(); ++pos) {
+		auto edited = continued;
+		edited[pos] ^= 1U;
+		std::ignore = world.peek(edited);
 	}
-	auto bpe_split = join(first(full_turn, 25), std::array<Token, 6>{2, 2, 2, 0, 0, 1});
-	auto const fallback = world.peek_before(bpe_split, 25);
+	auto bpe_split = continued;
+	bpe_split[25] ^= 1U;
+	auto const fallback = world.peek(bpe_split);
 	ctx.expect(fallback.hit && fallback.hit->length == 23 && fallback.hit->mark == prefix::Mark{PointKind::PromptEnd},
 	           "BPE split at 25 recovers PromptEnd (23) from VRAM");
 	std::ignore = world.evict(roomy.pool_blocks);
-	auto const host_fb = world.peek_before(bpe_split, 25);
+	auto const host_fb = world.peek(bpe_split);
 	ctx.expect(!host_fb.hit && host_fb.host_hit && host_fb.host_hit->length == 23, "HostSlab fallback recovers PromptEnd (23) < 25");
 	expect_clean(ctx, world);
 }
@@ -344,11 +344,11 @@ auto main(int argc, char** argv) -> int {
 	                  t::test("eviction_takes_oldest_leaves_first", eviction_takes_oldest_leaves_first),
 	                  t::test("turns_resume_at_previous_turn", turns_resume_at_previous_turn),
 	                  t::test("shared_point_is_prefilled_once", shared_point_is_prefilled_once),
-	                  t::test("busy_slot_point_survives_churn", busy_slot_point_survives_churn),
+	                  t::test("busy_slot_survives_churn", busy_slot_survives_churn),
 	                  t::test("snapshot_cap_evicts_oldest", snapshot_cap_evicts_oldest),
 	                  t::test("long_turn_in_model_pool", long_turn_in_model_pool),
 	                  t::test("host_slab_demotes_and_restores_four_state_snapshots", host_slab_demotes_and_restores_four_state_snapshots),
 	                  t::test("host_slab_lru_evicts_oldest_when_full", host_slab_lru_evicts_oldest_when_full),
-	                  t::test("lookup_before_exact_token_divergence_fallback", lookup_before_exact_token_divergence_fallback),
+	                  t::test("edits_reuse_only_matching_tokens", edits_reuse_only_matching_tokens),
 	              });
 }

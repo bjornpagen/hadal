@@ -9,5 +9,4 @@ target_link_libraries(hadal-server PRIVATE
 	engine_model
 	engine_net
 	engine_openai
-	engine_sampling
 )

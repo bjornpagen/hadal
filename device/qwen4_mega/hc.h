@@ -18,25 +18,6 @@ static_assert(model::rms_norm_scale == model::NormScale::OnePlusWeight && model:
 
 #if defined(__CUDA_ARCH__)
 
-/** Awaits all producer NVLink4 peer sentinels and local ready flags for `NvlinkSlot` (`0`: 32 attn CTAs; `1`: 8 MoE CTAs). */
-template<unsigned NvlinkSlot>
-[[nodiscard]] __attribute__((device, always_inline)) inline auto
-await_nvlink_slot(MegaExec& exec, unsigned char const* workspace, unsigned expected_gen) -> prims::PeerArrived {
-	static_assert(NvlinkSlot < static_cast<unsigned>(nvlink_slots));
-	constexpr unsigned num_producers = NvlinkSlot == 0U ? 32U : static_cast<unsigned>(nvlink_tiles);
-	constexpr unsigned stride_u32 = NvlinkSlot == 0U ? 8U : static_cast<unsigned>(l2_line_bytes / sizeof(unsigned));
-	constexpr unsigned stride_u64 = NvlinkSlot == 0U ? 4U : static_cast<unsigned>(l2_line_bytes / sizeof(unsigned long long));
-	auto const* const local_flags = ws_ptr<unsigned>(workspace, mega_workspace.nvlink_tile_flags) +
-	                                static_cast<model::Count>(NvlinkSlot) * nvlink_tiles * (l2_line_bytes / sizeof(unsigned));
-	auto const* const local_ready_flags = ws_ptr<unsigned long long>(workspace, mega_workspace.local_tile_ready_flags) +
-	                                      static_cast<model::Count>(NvlinkSlot) * nvlink_tiles * (l2_line_bytes / sizeof(unsigned long long));
-	if (exec.warp == 0U && exec.lane < num_producers) {
-		prims::EpochReader<prims::Scope::Gpu>{.flag = local_ready_flags + static_cast<model::Count>(exec.lane) * stride_u64}.await(
-		    expected_gen, prims::block_backoff);
-	}
-	return prims::nvlink::await_peer_tiles_cta<num_producers>(local_flags, stride_u32, expected_gen, exec.warp, exec.lane, exec);
-}
-
 /** Deterministic per-lane (1+w) group RMSNorm across all active rows: `hc_stream -> hc_norm_scratch`. */
 __attribute__((device, always_inline)) inline void group_rmsnorm_4lane(MegaExec& exec, unsigned char* workspace,
                                                                        prims::Bf16 const* norm_weights, unsigned active_rows) {
@@ -162,14 +143,14 @@ __attribute__((device, always_inline)) inline void pre_mix(MegaExec& exec, unsig
 
 enum class PostInjectMode : unsigned char { InjectOnly = 0, InjectAndNorm = 1 };
 
-template<PostInjectMode Mode, unsigned NvlinkSlot>
+template<PostInjectMode Mode, Sublayer Layer>
 __attribute__((device, always_inline)) inline void
-nvlink_reduce_inject_and_prefetch(MegaExec& exec, unsigned char* workspace, prims::Bf16 const* next_norm, unsigned expected_gen,
+nvlink_reduce_inject_and_prefetch(MegaExec& exec, unsigned char* workspace, prims::Bf16 const* next_norm,
                                   unsigned active_rows, void const* prefetch_addr, model::Count prefetch_bytes) {
 	struct NormShared { float warp_scratch[32]; };
-	model::Count const slot_off = static_cast<model::Count>(NvlinkSlot) * model::max_verify_rows * model::hidden;
-	auto const* const local_part = ws_ptr<prims::Bf16>(workspace, mega_workspace.sublayer_local_partial) + slot_off;
-	auto const* const peer_in = ws_ptr<prims::Bf16>(workspace, mega_workspace.nvlink_peer_inbox) + slot_off;
+	using Tiles = Reduction<Layer>;
+	auto const* const local_part = ws_ptr<prims::Bf16>(workspace, mega_workspace.sublayer_local_partial);
+	auto const* const peer_in = ws_ptr<prims::Bf16>(workspace, Tiles::inbox);
 	auto* const h_stream = ws_ptr<prims::Bf16>(workspace, mega_workspace.hc_stream);
 	auto const* const inj_buf = ws_ptr<float>(workspace, mega_workspace.hc_inj);
 
@@ -178,7 +159,7 @@ nvlink_reduce_inject_and_prefetch(MegaExec& exec, unsigned char* workspace, prim
 	                                  ? prefetch_begin + static_cast<unsigned>(nvlink_prefetch_ctas)
 	                                  : static_cast<unsigned>(persistent_ctas);
 	if (exec.cta < active_rows) {
-		prims::PeerArrived const arrived = await_nvlink_slot<NvlinkSlot>(exec, workspace, expected_gen);
+		prims::PeerArrived const arrived = Tiles::await(exec, workspace);
 		model::Count const y_off = static_cast<model::Count>(exec.cta) * model::hidden, h_off = static_cast<model::Count>(exec.cta) * model::hc_hidden;
 		float y_val[8];
 		qwen4::hc_load_reduced_y(local_part + y_off, peer_in + y_off, exec.tid, y_val, arrived);
@@ -200,30 +181,30 @@ nvlink_reduce_inject_and_prefetch(MegaExec& exec, unsigned char* workspace, prim
 	exec.sync_grid(workspace);
 }
 
-template<unsigned NvlinkSlot>
-__attribute__((device, always_inline)) inline void post_inject_only(MegaExec& exec, unsigned char* workspace, unsigned expected_gen,
+template<Sublayer Layer>
+__attribute__((device, always_inline)) inline void post_inject_only(MegaExec& exec, unsigned char* workspace,
                                                                     unsigned active_rows, void const* prefetch_addr,
                                                                     model::Count prefetch_bytes) {
-	nvlink_reduce_inject_and_prefetch<PostInjectMode::InjectOnly, NvlinkSlot>(exec, workspace, nullptr, expected_gen, active_rows,
+	nvlink_reduce_inject_and_prefetch<PostInjectMode::InjectOnly, Layer>(exec, workspace, nullptr, active_rows,
 	                                                                          prefetch_addr, prefetch_bytes);
 }
 
-template<prims::WeightTileDecoder DenseDecoder, DFlash2Tap TapMode, HcInjectMode InjectMode, unsigned NvlinkSlot>
+template<prims::WeightTileDecoder DenseDecoder, DFlash2Tap TapMode, HcInjectMode InjectMode, Sublayer Layer>
 __attribute__((device, always_inline)) inline void fused_inject_and_pre_mix(MegaExec& exec, unsigned char* workspace,
-                                                                            HcWeights const& next_hc, unsigned expected_gen,
+                                                                            HcWeights const& next_hc,
                                                                             unsigned active_rows, int tap_slot, prims::Bf16* sub_in_out) {
 	constexpr model::Count w_down_bytes = model::hc_lowrank * model::hc_hidden * static_cast<model::Count>(DenseDecoder::bits_per_element) / 8;
-	nvlink_reduce_inject_and_prefetch<PostInjectMode::InjectAndNorm, NvlinkSlot>(exec, workspace, next_hc.norm, expected_gen, active_rows,
+	nvlink_reduce_inject_and_prefetch<PostInjectMode::InjectAndNorm, Layer>(exec, workspace, next_hc.norm, active_rows,
 	                                                                             next_hc.w_down, w_down_bytes);
 	mix_from_normalized<DenseDecoder, TapMode, InjectMode>(exec, workspace, next_hc, active_rows, tap_slot, sub_in_out);
 }
 
-template<prims::WeightTileDecoder DenseDecoder, unsigned NvlinkSlot>
+template<prims::WeightTileDecoder DenseDecoder, Sublayer Layer>
 __attribute__((device, always_inline)) inline void fused_inject_and_final_mix(MegaExec& exec, unsigned char* workspace,
-                                                                              HcWeights const& final_hc, unsigned expected_gen,
+                                                                              HcWeights const& final_hc,
                                                                               unsigned active_rows) {
-	fused_inject_and_pre_mix<DenseDecoder, DFlash2Tap::None, HcInjectMode::Disabled, NvlinkSlot>(
-	    exec, workspace, final_hc, expected_gen, active_rows, -1, ws_ptr<prims::Bf16>(workspace, mega_workspace.hc_final));
+	fused_inject_and_pre_mix<DenseDecoder, DFlash2Tap::None, HcInjectMode::Disabled, Layer>(
+	    exec, workspace, final_hc, active_rows, -1, ws_ptr<prims::Bf16>(workspace, mega_workspace.hc_final));
 }
 
 #endif

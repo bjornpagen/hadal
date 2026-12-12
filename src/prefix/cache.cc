@@ -48,7 +48,6 @@ export struct Entry {
 	std::vector<kv::BlockHandle> blocks;
 	kv::SnapshotHandle snapshot;
 	Mark mark;
-	Count pins;
 };
 
 export struct HostEntryView {
@@ -63,8 +62,8 @@ export struct HostEntryView {
 
 /**
  * Two-tier Qwen4 hybrid prefix cache: a VRAM radix tree holding counted KV block references and atomic 4-state
- * snapshots in `kv_format_` precision, backed by a pinned host-RAM LRU slab (`HostSlab`). Resting VRAM leaves demote
- * to `HostSlab` on eviction and `lookup_before(tokens, X)` recovers the deepest valid snapshot strictly before `X`.
+ * snapshots in `kv_format_` precision, backed by a pinned host-RAM LRU slab (`HostSlab`). VRAM leaves demote
+ * to `HostSlab` on eviction.
  */
 export template<kv::Geometry G>
 class BasicCache {
@@ -83,13 +82,10 @@ public:
 	[[nodiscard]] auto host_slab() const -> HostSlabType const& { return host_slab_; }
 	[[nodiscard]] auto nodes() const -> Count { return tree_.size(); }
 
-	/** Deepest valid 4-state snapshot prefixing `tokens` strictly below `min(tokens.size(), ceiling_token_idx)`. */
-	[[nodiscard]] auto lookup_before(std::span<Token const> tokens, std::size_t ceiling_token_idx) const -> Match {
+	/** Prefill must still read the last prompt token to sample a reply. */
+	[[nodiscard]] auto lookup(std::span<Token const> tokens) const -> Match {
 		core::invariant(!tokens.empty());
-		if (ceiling_token_idx <= 1 || tokens.size() <= 1) {
-			return {};
-		}
-		auto const limit = std::min(tokens.size() - 1, ceiling_token_idx - 1);
+		auto const limit = tokens.size() - 1;
 		auto hit = tree_.deepest(tokens, limit).transform([&](NodeHandle node) {
 			auto const& found = tree_.get(node);
 			return Hit{.length = found.end(), .blocks = tree_.path(node), .snapshot = found.snapshot->handle, .mark = found.snapshot->mark, .node = node};
@@ -100,20 +96,19 @@ public:
 		return {.hit = std::move(hit), .host_hit = std::move(host_hit), .wait = prefills_.deepest(tokens, above, limit)};
 	}
 
-	[[nodiscard]] auto lookup(std::span<Token const> prompt) const -> Match { return lookup_before(prompt, prompt.size()); }
-
 	template<kv::Device D>
 	auto resume(D& device, kv::BasicPool<G>& pool, kv::Slot slot, Hit const& hit) -> void {
-		core::invariant(tree_.live(hit.node) && !pins_[slot.index()]);
-		core::invariant(tree_.get(hit.node).end() == hit.length && tree_.get(hit.node).snapshot->handle == hit.snapshot);
-		bind_slot(device, pool, slot, hit.node, hit.blocks, hit.snapshot);
+		auto const& node = tree_.get(hit.node);
+		core::invariant(node.end() == hit.length && node.snapshot && node.snapshot->handle == hit.snapshot);
+		touch(hit.node);
+		bind_slot(device, pool, slot, hit.blocks, hit.snapshot);
 	}
 
-	/** Promotes a `HostSlab`-parked 4-state snapshot back into VRAM, mounts it in the radix tree, and pins `slot`. */
+	/** Promotes a parked snapshot into VRAM and loads its state into the slot. */
 	template<kv::Device D>
 	[[nodiscard]] auto restore(D& device, kv::BasicPool<G>& pool, kv::Slot slot, HostHit const& host_hit)
 	    -> core::Result<Count, kv::RestoreRefused> {
-		core::invariant(!pins_[slot.index()] && host_slab_.try_get(host_hit.snapshot).has_value());
+		core::invariant(host_slab_.try_get(host_hit.snapshot).has_value());
 		auto const needed = host_hit.state.kv_blocks(G.block_tokens) + G.snapshot_blocks;
 		while (pool.free_blocks() < needed || pool.snapshots() == G.snapshot_capacity) {
 			if (!evict_one(device, pool, host_hit.snapshot)) {
@@ -130,7 +125,7 @@ public:
 		    entry.tokens, restored->snapshot, entry.mark,
 		    [&](Count i) { pool.release(restored->kv_blocks[i]); },
 		    [&](Count i) { return restored->kv_blocks[i]; });
-		bind_slot(device, pool, slot, leaf, tree_.path(leaf), restored->snapshot);
+		bind_slot(device, pool, slot, tree_.path(leaf), restored->snapshot);
 		return entry.tokens.size();
 	}
 
@@ -138,14 +133,14 @@ public:
 		prefills_.announce(slot, prompt, points, from);
 	}
 
-	/** Caches `sequence` at its end in `kv_format_`, demoting resting VRAM leaves to `HostSlab` if needed. */
+	/** Caches `sequence` at its end in `kv_format_`, demoting VRAM leaves to `HostSlab` if needed. */
 	template<kv::Device D>
 	[[nodiscard]] auto insert(D& device, kv::BasicPool<G>& pool, kv::Slot slot, std::span<Token const> sequence, Mark mark)
 	    -> core::Result<Insertion, kv::SnapshotRefused> {
 		core::invariant(!sequence.empty() && model::divide_up(sequence.size(), G.block_tokens) <= pool.table_size(slot));
 		prefills_.reached(slot, sequence.size());
 		if (auto const present = tree_.find(sequence); present && tree_.get(*present).snapshot) {
-			pin(slot, *present);
+			touch(*present);
 			return Insertion::Present;
 		}
 		auto const state = kv::SnapshotState::for_tokens(sequence, kv_format_, model::GdnStateFormat::Fp32);
@@ -158,7 +153,7 @@ public:
 		}
 		// Keep a newly VRAM-resident sequence unique across VRAM and HostSlab, built post-eviction.
 		erase_host_sequence(sequence);
-		pin(slot, mount(sequence, *saved, mark, [](Count) {}, [&](Count i) { return pool.retain(slot, i); }));
+		std::ignore = mount(sequence, *saved, mark, [](Count) {}, [&](Count i) { return pool.retain(slot, i); });
 		return Insertion::Saved;
 	}
 
@@ -172,9 +167,6 @@ public:
 
 	auto abandon(kv::BasicPool<G>& pool, kv::Slot slot) -> void {
 		prefills_.withdraw(slot);
-		if (auto const pinned = std::exchange(pins_[slot.index()], std::nullopt)) {
-			unpin(*pinned);
-		}
 		pool.trim(slot, 0);
 	}
 
@@ -196,13 +188,9 @@ public:
 
 	[[nodiscard]] auto entries() const -> std::vector<Entry> {
 		auto out = std::vector<Entry>{};
-		for (auto const handle : tree_.handles()) {
+		for (auto const handle : recency_) {
 			auto const& node = tree_.get(handle);
-			if (!node.snapshot) {
-				continue;
-			}
-			auto const pins = core::alternative<Pinned>(node.snapshot->use).transform([](Pinned const& p) { return p.slots; }).value_or(0);
-			out.push_back({.tokens = tree_.sequence(handle), .blocks = tree_.path(handle), .snapshot = node.snapshot->handle, .mark = node.snapshot->mark, .pins = pins});
+			out.push_back({.tokens = tree_.sequence(handle), .blocks = tree_.path(handle), .snapshot = node.snapshot->handle, .mark = node.snapshot->mark});
 		}
 		return out;
 	}
@@ -226,7 +214,6 @@ public:
 	}
 
 private:
-	using Recency = std::pair<std::uint64_t, std::uint64_t>;
 	enum class EvictOutcome : std::uint8_t { ParkedToHost, Discarded };
 
 	struct ParkedRecord {
@@ -237,11 +224,12 @@ private:
 	};
 
 	template<kv::Device D>
-	auto bind_slot(D& device, kv::BasicPool<G>& pool, kv::Slot slot, NodeHandle leaf, std::span<kv::BlockHandle const> blocks,
-	               kv::SnapshotHandle snap) -> void {
+	static auto bind_slot(D& device, kv::BasicPool<G>& pool, kv::Slot slot, std::span<kv::BlockHandle const> blocks,
+	                      kv::SnapshotHandle snap) -> void {
+		// The table owns its KV references. Each card's transfer stream loads slot state before any reuse of the
+		// snapshot pages and orders compute after both operations, so the cache can evict this leaf immediately.
 		pool.attach(device, slot, blocks);
 		pool.load_snapshot(device, snap, slot);
-		pin(slot, leaf);
 	}
 
 	template<class OnExisting, class OnMissing>
@@ -260,7 +248,8 @@ private:
 		}
 		auto& snap = tree_.get(*node).snapshot;
 		core::invariant(!snap.has_value());
-		snap = Snapshot{.handle = snap_handle, .mark = mark, .use = Pinned{.slots = 0}};
+		snap = Snapshot{.handle = snap_handle, .mark = mark};
+		recency_.push_back(*node);
 		return *node;
 	}
 
@@ -293,72 +282,54 @@ private:
 		return best;
 	}
 
-	auto pin(kv::Slot slot, NodeHandle node) -> void {
-		auto const previous = pins_[slot.index()];
-		if (previous == node) {
-			return;
-		}
-		auto& use = tree_.get(node).snapshot->use;
-		if (auto const resting = core::alternative<Resting>(use)) {
-			resting_.erase({resting->stamp, node.bits});
-			use = Pinned{.slots = 1};
-		} else {
-			std::get<Pinned>(use).slots += 1;
-		}
-		pins_[slot.index()] = node;
-		if (previous) {
-			unpin(*previous);
-		}
-	}
-
-	auto unpin(NodeHandle node) -> void {
-		auto& use = tree_.get(node).snapshot->use;
-		core::invariant(std::holds_alternative<Pinned>(use));
-		if (--std::get<Pinned>(use).slots == 0) {
-			use = Resting{.stamp = ++clock_};
-			resting_.insert({clock_, node.bits});
-		}
-	}
-
-	[[nodiscard]] auto victim() const -> std::optional<NodeHandle> {
-		auto const found = std::ranges::find_if(
-		    resting_, [&](Recency const& r) { return tree_.get(NodeHandle{r.second}).children.empty(); });
-		return found == resting_.end() ? std::nullopt : std::optional{NodeHandle{found->second}};
+	auto touch(NodeHandle node) -> void {
+		auto const found = std::ranges::find(recency_, node);
+		core::invariant(found != recency_.end());
+		std::ranges::rotate(found, std::next(found), recency_.end());
 	}
 
 	template<kv::Device D>
 	[[nodiscard]] auto evict_one(D& device, kv::BasicPool<G>& pool, std::optional<kv::HostSnapshotHandle> protected_host)
 	    -> std::optional<EvictOutcome> {
-		auto const leaf = victim();
-		if (!leaf) {
+		auto const found = std::ranges::find_if(recency_, [&](NodeHandle h) { return tree_.get(h).children.empty(); });
+		if (found == recency_.end()) {
 			return std::nullopt;
 		}
-		auto& snapshot = tree_.get(*leaf).snapshot;
+		auto const leaf = *found;
+		recency_.erase(found);
+		auto& snapshot = tree_.get(leaf).snapshot;
 		auto const snap_handle = snapshot->handle;
 		auto const mark = snapshot->mark;
-		resting_.erase({std::get<Resting>(snapshot->use).stamp, leaf->bits});
-		auto const tokens = tree_.sequence(*leaf);
-		auto const kv_blocks = tree_.path(*leaf);
+		auto const tokens = tree_.sequence(leaf);
+		auto const kv_blocks = tree_.path(leaf);
 		auto const state = pool.snapshot_state(snap_handle);
 		core::invariant(state.has_value());
 		erase_host_sequence(tokens);
-		if (host_slab_.full()) {
-			if (auto const lru = host_slab_.oldest(protected_host)) {
-				std::ignore = extract_host_entry(*lru);
-				host_slab_.release(*lru);
-			}
+		auto parked = pool.park_snapshot(device, host_slab_, snap_handle, kv_blocks);
+		// Eviction cannot make room across the host run being restored.
+		auto largest = kv::host_dma_blocks(G);
+		if (protected_host) {
+			auto const held = host_slab_.try_get(*protected_host);
+			core::invariant(held.has_value());
+			auto const end = held->slot + held->state.kv_blocks(G.block_tokens) + G.snapshot_blocks;
+			largest = std::max<Count>(held->slot, largest - end);
+		}
+		while (!parked && kv_blocks.size() + G.snapshot_blocks <= largest) {
+			auto const lru = host_slab_.oldest(protected_host);
+			if (!lru) { break; }
+			std::ignore = extract_host_entry(*lru);
+			host_slab_.release(*lru);
+			parked = pool.park_snapshot(device, host_slab_, snap_handle, kv_blocks);
 		}
 		auto outcome = EvictOutcome::Discarded;
-		if (!host_slab_.full()) {
-			auto parked = pool.park_snapshot(device, host_slab_, snap_handle, kv_blocks);
-			core::invariant(parked.has_value());
+		if (parked) {
 			host_entries_.push_back({.tokens = tokens, .handle = *parked, .state = *state, .mark = mark});
 			outcome = EvictOutcome::ParkedToHost;
 		} else {
 			pool.drop_snapshot(snap_handle);
 		}
 		snapshot.reset();
-		for (auto bare = std::optional{*leaf}; bare && !tree_.get(*bare).snapshot && tree_.get(*bare).children.empty();) {
+		for (auto bare = std::optional{leaf}; bare && !tree_.get(*bare).snapshot && tree_.get(*bare).children.empty();) {
 			auto const parent = tree_.get(*bare).parent;
 			pool.release(tree_.remove(*bare));
 			bare = parent;
@@ -371,9 +342,7 @@ private:
 	Prefills prefills_;
 	HostSlabType host_slab_;
 	std::vector<ParkedRecord> host_entries_;
-	std::array<std::optional<NodeHandle>, model::slots> pins_{};
-	std::set<Recency> resting_;
-	std::uint64_t clock_ = 0;
+	std::vector<NodeHandle> recency_;
 };
 
 export using Cache = BasicCache<kv::model_geometry>;

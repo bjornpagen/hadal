@@ -377,7 +377,7 @@ auto vmm_transfers_refuse_out_of_bounds_and_unmapped_peer(t::Context& ctx) -> vo
 	ctx.expect(fake.nothing_live() && fake.violations().empty(), "bounds checks leave zero leaks or violations");
 }
 
-auto qwen4_all_36_kernels_load_and_launch(t::Context& ctx) -> void {
+auto qwen4_all_kernels_load_and_launch(t::Context& ctx) -> void {
 	auto const fake = dd::Fake{dd::Machine{}};
 	auto const api = fake.driver().cuda;
 	{
@@ -389,14 +389,13 @@ auto qwen4_all_36_kernels_load_and_launch(t::Context& ctx) -> void {
 		auto mega_prog = mega::load(*ctx0);
 		auto pref_prog = prefill::load(*ctx0);
 		auto draft_prog = draft::load(*ctx0);
-		if (!ctx.expect(stream && mega_prog && pref_prog && draft_prog, "all 3 Qwen4 PTX programs load and verify all 36 ABI signatures")) {
+		if (!ctx.expect(stream && mega_prog && pref_prog && draft_prog, "all 3 Qwen4 PTX programs load and verify all ABI signatures")) {
 			return;
 		}
 
 		// Exercise all 7 mega kernels (both `launch_*` callables and generic `launch<Spec>` / `driver::launch<Spec>`).
 		auto mega_params = mega::MegaParams{};
 		mega_params.active_rows = 4;
-		mega_params.step_epoch = 77;
 		auto gdn_commit = mega::GdnCommitParams{};
 		gdn_commit.accepted_rows = 3;
 		ctx.expect(mega::launch_mega_step_tier_a_bf16kv(*ctx0, *mega_prog, *stream, mega_params).has_value(), "mega tier a bf16kv");
@@ -415,7 +414,6 @@ auto qwen4_all_36_kernels_load_and_launch(t::Context& ctx) -> void {
 		ctx.expect(prefill::launch_gdn_wy(*ctx0, *pref_prog, *stream, prefill::GdnWyParams{}).has_value(), "prefill 5");
 		ctx.expect(prefill::launch_qsa_fa2_bf16kv(*ctx0, *pref_prog, *stream, prefill::QsaFa2Params{}).has_value(), "prefill 6");
 		ctx.expect(prefill::launch_qsa_fa2_fp8kv(*ctx0, *pref_prog, *stream, prefill::QsaFa2Params{}).has_value(), "prefill 7");
-		ctx.expect(prefill::launch_d3_handoff(*ctx0, *pref_prog, *stream, prefill::D3HandoffParams{}).has_value(), "prefill 8");
 		ctx.expect(prefill::launch_embed_hc_init(*ctx0, *pref_prog, *stream, prefill::PrefillEmbedParams{}).has_value(), "prefill 9");
 		ctx.expect(prefill::launch_hc_pre_norm(*ctx0, *pref_prog, *stream, prefill::PrefillHcNormParams{}).has_value(), "prefill 10");
 		ctx.expect(prefill::launch_hc_z_silu(*ctx0, *pref_prog, *stream, prefill::PrefillHcZParams{}).has_value(), "prefill 11");
@@ -431,18 +429,13 @@ auto qwen4_all_36_kernels_load_and_launch(t::Context& ctx) -> void {
 		ctx.expect(prefill::launch_lm_head_last(*ctx0, *pref_prog, *stream, prefill::PrefillLmHeadParams{}).has_value(), "prefill 21");
 
 		// Exercise all 8 draft kernels.
-		ctx.expect(draft::launch_dflash2_inject(*ctx0, *draft_prog, *stream, draft::Dflash2Params{}).has_value(), "draft 1");
-		ctx.expect(draft::launch_dflash2_draft(*ctx0, *draft_prog, *stream, draft::Dflash2Params{}).has_value(), "draft 2");
-		ctx.expect(draft::launch_mtp_catchup(*ctx0, *draft_prog, *stream, draft::MtpParams{}).has_value(), "draft 3");
-		ctx.expect(draft::launch_mtp_catchup_bf16dense(*ctx0, *draft_prog, *stream, draft::MtpParams{}).has_value(), "draft 4");
-		ctx.expect(draft::launch_mtp_draft_tier_a(*ctx0, *draft_prog, *stream, draft::MtpParams{}).has_value(), "draft 5");
-		ctx.expect(draft::launch_mtp_draft_tier_b(*ctx0, *draft_prog, *stream, draft::MtpParams{}).has_value(), "draft 6");
-		ctx.expect(draft::launch_mtp_draft_tier_a_bf16dense(*ctx0, *draft_prog, *stream, draft::MtpParams{}).has_value(), "draft 7");
-		ctx.expect(draft::launch<draft::MtpDraftTierBBf16DenseKernel>(*ctx0, *draft_prog, *stream, draft::MtpParams{}).has_value(), "draft 8");
+		ctx.expect(draft::launch_dflash2_inject(*ctx0, *draft_prog, *stream, draft::Dflash2InjectParams{}).has_value(), "draft 1");
+		ctx.expect(draft::launch_dflash2_draft(*ctx0, *draft_prog, *stream, draft::Dflash2DraftParams{}).has_value(), "draft 2");
 
 		auto const launches = fake.launches();
-		ctx.expect_eq(launches.size(), std::size_t{36});
-		if (launches.size() == 36) {
+		constexpr auto count = mega::MegaProgram::kernel_count + prefill::PrefillProgram::kernel_count + draft::DraftProgram::kernel_count;
+		ctx.expect_eq(launches.size(), count);
+		if (launches.size() == count) {
 			ctx.expect_eq(launches[0].entry, "hadal_mega_step_tier_a_bf16kv");
 			ctx.expect_eq(launches[0].grid.x, mega::mega_grid_blocks);
 			ctx.expect_eq(launches[0].residency, driver::Residency::CoResident);
@@ -453,15 +446,13 @@ auto qwen4_all_36_kernels_load_and_launch(t::Context& ctx) -> void {
 			ctx.expect_eq(launches[6].residency, driver::Residency::Ordinary);
 			ctx.expect_eq(launches[11].entry, "hadal_prefill_gdn_wy");
 			ctx.expect_eq(launches[11].grid.x, prefill::prefill_gdn_wy_grid_blocks);
-			ctx.expect_eq(launches[24].entry, "hadal_prefill_moe_route_csr");
-			ctx.expect_eq(launches[24].grid.x, std::uint32_t{1});
-			ctx.expect_eq(launches[28].entry, "hadal_dflash2_inject_taps");
-			ctx.expect_eq(launches[28].grid.x, draft::df2_grid_blocks);
-			ctx.expect_eq(launches[35].entry, "hadal_mtp_draft_step_tier_b_bf16dense");
-			ctx.expect_eq(launches[35].grid.x, draft::mtp_draft_grid_blocks);
+			ctx.expect_eq(launches[23].entry, "hadal_prefill_moe_route_csr");
+			ctx.expect_eq(launches[23].grid.x, std::uint32_t{1});
+			ctx.expect_eq(launches[27].entry, "hadal_dflash2_inject_taps");
+			ctx.expect_eq(launches[27].grid.x, draft::df2_grid_blocks);
 		}
 	}
-	ctx.expect(fake.nothing_live() && fake.violations().empty(), "36-kernel load/launch clean");
+	ctx.expect(fake.nothing_live() && fake.violations().empty(), "kernel load/launch clean");
 }
 
 auto jit_rejection_and_exhaustive_fault_injection(t::Context& ctx) -> void {
@@ -533,7 +524,7 @@ auto main(int argc, char** argv) -> int {
 	                  t::test("device_array_transfers_events_and_ring", device_array_transfers_events_and_ring),
 	                  t::test("vmm_transfers_roundtrip_overlap_peer_and_memset", vmm_transfers_roundtrip_overlap_peer_and_memset),
 	                  t::test("vmm_transfers_refuse_out_of_bounds_and_unmapped_peer", vmm_transfers_refuse_out_of_bounds_and_unmapped_peer),
-	                  t::test("qwen4_all_36_kernels_load_and_launch", qwen4_all_36_kernels_load_and_launch),
+	                  t::test("qwen4_all_kernels_load_and_launch", qwen4_all_kernels_load_and_launch),
 	                  t::test("jit_rejection_and_exhaustive_fault_injection", jit_rejection_and_exhaustive_fault_injection),
 	              });
 }

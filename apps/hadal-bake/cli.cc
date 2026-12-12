@@ -100,8 +100,13 @@ export struct PlanOptions {
 	model::DenseFormat dense;
 	model::KvFormat kv;
 	bake::PleFormat ple;
-	model::MtpMode mtp;
-	Dflash2Mode dflash2;
+	bake::DraftInclusion drafts;
+	[[nodiscard]] constexpr auto budget() const -> model::VramBudget const& {
+		auto const mtp = drafts == bake::DraftInclusion::CoreOnly ? model::MtpMode::Omitted : model::MtpMode::Included;
+		auto const& entry = bake::budget_table.at(bake::budget_index(tier, dense, kv, mtp));
+		core::invariant(entry.has_value());
+		return entry.value();
+	}
 	[[nodiscard]] constexpr auto operator==(PlanOptions const&) const -> bool = default;
 };
 
@@ -110,12 +115,7 @@ export struct BakeOptions {
 	std::optional<std::filesystem::path> dflash2_dir;
 	std::optional<std::filesystem::path> ple_from_dir;
 	std::filesystem::path output_path;
-	model::WeightTier tier;
-	model::DenseFormat dense;
-	model::KvFormat kv;
-	bake::PleFormat ple;
-	model::MtpMode mtp;
-	Dflash2Mode dflash2;
+	PlanOptions profile;
 	CardSelection cards;
 	std::optional<std::size_t> threads;
 	[[nodiscard]] auto operator==(BakeOptions const&) const -> bool = default;
@@ -134,14 +134,6 @@ export using CliAction = std::variant<HelpRequested, VersionRequested, PlanOptio
 // @limitKind provisional; @guards default/max offline bake worker pool sizing; @measure sweep 8..128 on dual EPYC 7v13
 export inline constexpr std::size_t default_bake_threads = 8;
 export inline constexpr std::size_t max_bake_threads = 256;
-
-export [[nodiscard]] auto resolve_draft_inclusion(model::MtpMode mtp, Dflash2Mode dflash2) -> core::Result<bake::DraftInclusion, Error> {
-	if (mtp == model::MtpMode::Omitted && dflash2 == Dflash2Mode::Included) {
-		return fail(Failure::InvalidArguments, "--dflash2 included requires --mtp included (pass --mtp included or --dflash2 omitted)");
-	}
-	if (mtp == model::MtpMode::Omitted) { return bake::DraftInclusion::CoreOnly; }
-	return dflash2 == Dflash2Mode::Included ? bake::DraftInclusion::WithMtpAndDflash2 : bake::DraftInclusion::WithMtp;
-}
 
 constexpr auto command_map = core::EnumMap<BakeCommand, 3>{{{{"plan", BakeCommand::Plan}, {"bake", BakeCommand::Bake}, {"verify", BakeCommand::Verify}}}};
 constexpr auto dense_map = core::EnumMap<model::DenseFormat, 2>{{{{"int8", model::DenseFormat::Int8PerChan}, {"bf16", model::DenseFormat::Bf16}}}};
@@ -188,6 +180,26 @@ struct CommonPrecisionArgs {
 	std::optional<Dflash2Mode> dflash2;
 };
 
+[[nodiscard]] auto resolve_precision(CommonPrecisionArgs const& args, bake::PleFormat default_ple)
+    -> core::Result<PlanOptions, Error> {
+	auto const mtp = args.mtp.value_or(model::MtpMode::Included);
+	auto const df2 = args.dflash2.value_or(mtp == model::MtpMode::Omitted ? Dflash2Mode::Omitted : Dflash2Mode::Included);
+	// The baker has no DFlash2-only checkpoint inventory.
+	if (mtp == model::MtpMode::Omitted && df2 == Dflash2Mode::Included) {
+		return fail(Failure::InvalidArguments, "--dflash2 included requires --mtp included");
+	}
+	auto const tier = args.tier.value_or(model::WeightTier::TierA_NvFp4);
+	auto const dense = args.dense.value_or(model::DenseFormat::Int8PerChan);
+	auto const kv = args.kv.value_or(model::KvFormat::Bf16);
+	// The server cannot start an image without a compiled target kernel for its default KV format.
+	if (!bake::budget_table.at(bake::budget_index(tier, dense, kv, mtp))) {
+		return fail(Failure::InvalidArguments, "Tier A requires --kv bf16");
+	}
+	return PlanOptions{.tier = tier, .dense = dense, .kv = kv, .ple = args.ple.value_or(default_ple),
+	                   .drafts = df2 == Dflash2Mode::Included ? bake::DraftInclusion::WithMtpAndDflash2
+	                             : mtp == model::MtpMode::Included ? bake::DraftInclusion::WithMtp : bake::DraftInclusion::CoreOnly};
+}
+
 [[nodiscard]] auto try_parse_common(cli::ArgCursor& cur, std::string_view flag, CommonPrecisionArgs& dst)
     -> std::optional<core::Result<void, Error>> {
 	auto constexpr once = cli::RepeatPolicy::Once;
@@ -208,13 +220,7 @@ struct CommonPrecisionArgs {
 	});
 	if (!early) { return std::unexpected(early.error()); }
 	if (*early) { return std::move(**early); }
-	auto const mtp = common.mtp.value_or(model::MtpMode::Included);
-	// Omitting --mtp without explicitly naming --dflash2 omits DFlash2 too; explicit contradictions fail closed.
-	auto const df2 = common.dflash2.value_or(mtp == model::MtpMode::Omitted ? Dflash2Mode::Omitted : Dflash2Mode::Included);
-	if (auto const ok = resolve_draft_inclusion(mtp, df2); !ok) { return std::unexpected(ok.error()); }
-	return PlanOptions{.tier = common.tier.value_or(model::WeightTier::TierA_NvFp4), .dense = common.dense.value_or(model::DenseFormat::Int8PerChan),
-	                   .kv = common.kv.value_or(model::KvFormat::Bf16), .ple = common.ple.value_or(bake::PleFormat::Fp8E4m3),
-	                   .mtp = mtp, .dflash2 = df2};
+	return resolve_precision(common, bake::PleFormat::Fp8E4m3);
 }
 
 [[nodiscard]] auto parse_bake_args(std::span<std::string_view const> args) -> core::Result<CliAction, Error> {
@@ -245,20 +251,18 @@ struct CommonPrecisionArgs {
 	if (*early) { return std::move(**early); }
 	if (!input_dir) { return fail(Failure::InvalidArguments, "subcommand 'bake' requires --input <hf-model-dir>"); }
 	if (!output_path) { return fail(Failure::InvalidArguments, "subcommand 'bake' requires --output <path.qw4i>"); }
-	auto const mtp = common.mtp.value_or(model::MtpMode::Included);
-	auto const df2 = common.dflash2.value_or(
-	    dflash2_dir.has_value() ? Dflash2Mode::Included : (mtp == model::MtpMode::Omitted ? Dflash2Mode::Omitted : Dflash2Mode::Included));
-	if (dflash2_dir.has_value() && df2 == Dflash2Mode::Omitted) {
-		return fail(Failure::InvalidArguments, "--dflash2-dir cannot be combined with --dflash2 omitted");
+	// A separate checkpoint supplies DFlash2 and cannot be silently ignored.
+	if (dflash2_dir) {
+		if (common.dflash2 == Dflash2Mode::Omitted) {
+			return fail(Failure::InvalidArguments, "--dflash2-dir cannot be combined with --dflash2 omitted");
+		}
+		common.dflash2 = Dflash2Mode::Included;
 	}
-	if (auto const ok = resolve_draft_inclusion(mtp, df2); !ok) { return std::unexpected(ok.error()); }
-	// Default --ple to bf16 when --ple-from supplies separate BF16 shards, while honoring explicit --ple everywhere.
-	auto const ple = common.ple.value_or(ple_from_dir.has_value() ? bake::PleFormat::Bf16 : bake::PleFormat::Fp8E4m3);
+	auto const profile = resolve_precision(common, ple_from_dir ? bake::PleFormat::Bf16 : bake::PleFormat::Fp8E4m3);
+	if (!profile) { return std::unexpected(profile.error()); }
 	return BakeOptions{
 	    .input_dir = std::move(*input_dir), .dflash2_dir = std::move(dflash2_dir), .ple_from_dir = std::move(ple_from_dir),
-	    .output_path = std::move(*output_path), .tier = common.tier.value_or(model::WeightTier::TierA_NvFp4),
-	    .dense = common.dense.value_or(model::DenseFormat::Int8PerChan), .kv = common.kv.value_or(model::KvFormat::Bf16),
-	    .ple = ple, .mtp = mtp, .dflash2 = df2, .cards = cards.value_or(CardSelection::Both), .threads = threads};
+	    .output_path = std::move(*output_path), .profile = *profile, .cards = cards.value_or(CardSelection::Both), .threads = threads};
 }
 
 [[nodiscard]] auto parse_verify_args(std::span<std::string_view const> args) -> core::Result<CliAction, Error> {

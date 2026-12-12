@@ -8,8 +8,6 @@ import engine.kv;
 import engine.model;
 import engine.prefix;
 import engine.sampling;
-import engine.tokenizer;
-import :replay;
 import :types;
 
 namespace engine::sched {
@@ -32,7 +30,6 @@ struct Request {
 	std::vector<Token> context;
 	Count prompt_tokens;
 	prefix::Points points;
-	std::optional<Count> divergence_ceiling;
 	sampling::Rule rule;
 	Count draft_depth;
 	Count limit;
@@ -40,7 +37,6 @@ struct Request {
 	std::optional<Count> cached;
 	std::uint64_t arrival;
 	std::optional<std::uint64_t> admitted;
-	Count held;
 	Wanted wanted;
 };
 
@@ -86,10 +82,9 @@ public:
 	auto operator=(BasicScheduler&&) noexcept -> BasicScheduler& = default;
 	~BasicScheduler() = default;
 
-	[[nodiscard]] auto submit(tokenizer::Tokenizer const& tokenizer, Submission submission) -> core::Result<Submitted, SubmitError> {
+	[[nodiscard]] auto submit(Submission submission) -> core::Result<Submitted, SubmitError> {
 		core::invariant(!submission.prompt.empty());
-		auto replayed = replay_.apply(tokenizer, std::move(submission.prompt), submission.marks);
-		auto const length = replayed.prompt.size();
+		auto const length = submission.prompt.size();
 		auto const most = room<G>(length);
 		auto const limit = core::match(
 		    submission.limit,
@@ -102,18 +97,17 @@ public:
 			return std::unexpected(SubmitError{.cause = PromptTooLong{.prompt_tokens = length}});
 		}
 		auto marked = std::vector<prefix::Point>{{.kind = prefix::PointKind::PromptEnd, .position = length - 1}};
-		for (auto const [pos, kind] : std::array{std::pair{replayed.marks.system_end, prefix::PointKind::SystemEnd},
-		                                         std::pair{replayed.marks.last_user_start, prefix::PointKind::LastUserStart},
-		                                         std::pair{replayed.marks.generation_start, prefix::PointKind::GenerationStart}}) {
+		for (auto const [pos, kind] : std::array{std::pair{submission.marks.system_end, prefix::PointKind::SystemEnd},
+		                                         std::pair{submission.marks.last_user_start, prefix::PointKind::LastUserStart},
+		                                         std::pair{submission.marks.generation_start, prefix::PointKind::GenerationStart}}) {
 			if (pos) {
 				marked.push_back({.kind = kind, .position = *pos});
 			}
 		}
 		auto const handle = requests_.insert(Request{
-		    .context = std::move(replayed.prompt),
+		    .context = std::move(submission.prompt),
 		    .prompt_tokens = length,
 		    .points = prefix::Points::of(length, marked),
-		    .divergence_ceiling = replayed.divergence_ceiling,
 		    .rule = sampling::rule(submission.sampling, 0),
 		    .draft_depth = VerifyRows - 1,
 		    .limit = limit,
@@ -121,7 +115,6 @@ public:
 		    .cached = std::nullopt,
 		    .arrival = ++arrivals_,
 		    .admitted = std::nullopt,
-		    .held = 0,
 		    .wanted = Wanted::Run,
 		});
 		if (!handle) {
@@ -211,14 +204,15 @@ public:
 			    },
 			    [](Leaving const& l) -> SlotFacts { return Finishing{.request = l.request}; });
 		});
-		auto const cached = pool_->held_only_blocks() + pool_->snapshots() * G.snapshot_blocks;
+		auto const cached = cached_blocks();
 		out.pool = {.blocks = G.pool_blocks, .used_blocks = G.pool_blocks - pool_->free_blocks() - cached, .cached_blocks = cached};
 		return out;
 	}
 
 	[[nodiscard]] auto pool() const -> kv::BasicPool<G> const& { return *pool_; }
 	[[nodiscard]] auto cache() const -> prefix::BasicCache<G> const& { return *cache_; }
-	[[nodiscard]] auto replay() const -> Replay const& { return replay_; }
+	[[nodiscard]] auto context(RequestHandle request) const -> std::span<Token const> { return look(request).context; }
+	[[nodiscard]] auto contains(RequestHandle request) const -> bool { return requests_.try_get(request).has_value(); }
 
 private:
 	using Requests = handle::Table<Request, RequestHandle, max_requests, handle::generation_bits_for(max_requests)>;
@@ -330,7 +324,6 @@ private:
 		auto ending = [&] -> Ending {
 			switch (reason) {
 			case Reason::Stop:
-				replay_.finished(std::span{req.context}.first(req.prompt_tokens), std::span{req.context}.subspan(req.prompt_tokens));
 				return Stopped{.sequence = std::move(req.context)};
 			case Reason::Length:
 				return Truncated{.sequence = std::move(req.context)};
@@ -361,11 +354,21 @@ private:
 		});
 	}
 
+	[[nodiscard]] auto cached_blocks() const -> Count {
+		return pool_->held_only_blocks() + pool_->snapshots() * G.snapshot_blocks;
+	}
+
 	[[nodiscard]] auto fits(Request const& req) const -> bool {
-		auto const running = live();
-		auto const resting = pool_->snapshots() - std::min(pool_->snapshots(), running);
-		auto const available = pool_->free_blocks() + pool_->held_only_blocks() + resting * G.snapshot_blocks;
-		return model::divide_up(req.context.size() + 1, G.block_tokens) + running + req.held <= available;
+		// Reserve each outstanding prefill and one growth page per slot. A paused table owns no blocks, and
+		// ignoring another reader's unallocated suffix would readmit the same victim before that reader advances.
+		auto needed = model::divide_up(req.context.size(), G.block_tokens) + 1;
+		for_each_slot([&](kv::Slot slot, Occupancy const& occ) {
+			if (auto const handle = occupant(occ)) {
+				auto const blocks = model::divide_up(look(*handle).context.size(), G.block_tokens);
+				needed += blocks - std::min(blocks, pool_->table_size(slot)) + 1;
+			}
+		});
+		return needed <= pool_->free_blocks() + cached_blocks();
 	}
 
 	template<kv::Device D>
@@ -373,7 +376,7 @@ private:
 		for (auto pos = Count{0}; pos < queue_.size() && live() < model::slots;) {
 			auto const handle = queue_[pos];
 			auto& req = look(handle);
-			auto match = req.divergence_ceiling ? cache_->lookup_before(req.context, *req.divergence_ceiling) : cache_->lookup(req.context);
+			auto match = cache_->lookup(req.context);
 			if (match.wait) {
 				pos += 1;
 				continue;
@@ -388,6 +391,9 @@ private:
 			if (match.host_hit) {
 				if (auto restored = cache_->restore(device, *pool_, slot, *match.host_hit)) {
 					from = *restored;
+				} else {
+					// A failed promotion can still have evicted the original VRAM hit.
+					match = cache_->lookup(req.context);
 				}
 			}
 			if (from == 0 && match.hit) {
@@ -406,10 +412,8 @@ private:
 	auto pause(D& device, kv::Slot slot, std::vector<Event>& events) -> void {
 		auto const handle = occupant(slots_[slot.index()]);
 		core::invariant(handle.has_value());
-		auto const held = pool_->table_size(slot);
 		auto& req = look(*handle);
 		req.parked = vacate(device, slot);
-		req.held = held;
 		queue_.push_front(*handle);
 		counters_.preemptions += 1;
 		events.emplace_back(Paused{.request = *handle});
@@ -547,16 +551,18 @@ private:
 		core::invariant(done.rows.size() == batch.rows.size());
 		counters_.cycles += 1;
 		for (auto const [row, accepted] : std::views::zip(batch.rows, done.rows)) {
-			core::invariant(accepted.count >= 1 && accepted.count <= row.most);
-			counters_.drafted_tokens += row.draft_depth;
-			counters_.accepted_tokens += accepted.count - 1;
+			core::invariant(!accepted.tokens.empty() && accepted.tokens.size() <= row.most);
+			core::invariant(accepted.accepted_drafts <= accepted.drafted_count && accepted.drafted_count <= row.draft_depth);
+			// The scheduler reserves headroom. Only the verifier knows the proposal count and whether EOS omitted the bonus.
+			counters_.drafted_tokens += accepted.drafted_count;
+			counters_.accepted_tokens += accepted.accepted_drafts;
 			auto& req = look(row.request);
 			core::invariant(req.context.size() == row.position + 1);
-			req.context.append_range(accepted.view());
+			req.context.append_range(accepted.tokens);
 			if (auto leaving = core::alternative<Leaving>(slots_[row.slot.index()])) {
 				leaving->read = req.context.size() - 1;
 			}
-			commit(device, row.slot, row.request, accepted.view(), events);
+			commit(device, row.slot, row.request, accepted.tokens, events);
 		}
 	}
 
@@ -596,7 +602,6 @@ private:
 	std::deque<RequestHandle> queue_;
 	std::array<Occupancy, model::slots> slots_{};
 	std::optional<Cycle> flight_;
-	Replay replay_;
 	std::chrono::nanoseconds owed_{0};
 	std::uint64_t rounds_ = 0;
 	std::uint64_t arrivals_ = 0;

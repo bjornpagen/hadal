@@ -35,19 +35,17 @@ public:
 
 	/** Any thread. Wakes the owner when the queue was empty; a nonempty queue already has a wake pending. */
 	[[nodiscard]] auto post(T message) -> Posted {
-		auto first = false;
-		{
-			auto const guard = std::lock_guard{lock_};
-			if (queue_.size() == Capacity) {
-				return Posted::Full;
-			}
-			first = queue_.empty();
-			queue_.push_back(std::move(message));
-		}
-		if (first) {
-			waker_.wake();
-		}
+		auto guard = std::unique_lock{lock_};
+		if (queue_.size() == Capacity) { return Posted::Full; }
+		enqueue(std::move(message), std::move(guard));
 		return Posted::Accepted;
+	}
+
+	/** Worker only. Stopping must unblock the producer even when the reactor has stopped draining. */
+	auto post_until_stopped(T message, std::stop_token const& stop) -> void {
+		auto guard = std::unique_lock{lock_};
+		if (queue_.size() == Capacity && !room_.wait(guard, stop, [this] { return queue_.size() < Capacity; })) { return; }
+		enqueue(std::move(message), std::move(guard));
 	}
 
 	/** Owner thread only: hands every message posted so far to `each`, oldest first. */
@@ -58,6 +56,7 @@ public:
 			auto const guard = std::lock_guard{lock_};
 			std::swap(queue_, taken_);
 		}
+		if (taken_.size() == Capacity) { room_.notify_all(); }
 		for (auto& message : taken_) {
 			each(std::move(message));
 		}
@@ -65,7 +64,15 @@ public:
 	}
 
 private:
+	auto enqueue(T message, std::unique_lock<std::mutex> guard) -> void {
+		auto const first = queue_.empty();
+		queue_.push_back(std::move(message));
+		guard.unlock();
+		if (first) { waker_.wake(); }
+	}
+
 	std::mutex lock_;
+	std::condition_variable_any room_;
 	std::vector<T> queue_;
 	std::vector<T> taken_;
 	Waker waker_;
@@ -82,6 +89,10 @@ public:
 
 	[[nodiscard]] auto post(T message) const -> Posted {
 		return mailbox_->post(std::move(message));
+	}
+
+	auto post_until_stopped(T message, std::stop_token const& stop) const -> void {
+		mailbox_->post_until_stopped(std::move(message), stop);
 	}
 
 private:

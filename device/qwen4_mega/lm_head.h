@@ -20,18 +20,16 @@ token_presence_penalty(MegaParams const& params, unsigned row, unsigned slot, un
 	bool present = params.presence_bitsets != nullptr &&
 	               (((params.presence_bitsets[static_cast<model::Count>(slot) * lm_head_mask_words_u32 + (local_r >> 5U)] >> (local_r & 31U)) &
 	                 1U) != 0U);
-	if (!present && params.draft_tokens != nullptr && params.draft_depth > 0U) {
-		unsigned const prefix = row < params.draft_depth ? row : params.draft_depth;
-		for (unsigned prev = 0U; prev < prefix; ++prev) {
-			if (params.draft_tokens[prev] == static_cast<int>(global_tok)) { present = true; break; }
-		}
+	// The committed bitset covers the anchor. Each later row consumes one proposal before predicting the next.
+	for (unsigned i = row; !present && i > 0U && row_is_active(params.active_row_mask, i - 1U) && params.row_slots[i - 1U] == slot; --i) {
+		present = params.token_ids[i] == global_tok;
 	}
 	return present ? params.presence_penalties[slot] : 0.0F;
 }
 
-/** 4-row-tiled 3-plane screened exact TP2 `lm_head`, 512 B NVLink4 top-64 exchange, and SMEM verification & sampling. */
-__attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaExec& exec, MegaParams const& params, unsigned nvlink_gen) {
-	constexpr unsigned row_tile = 4U, top_k = static_cast<unsigned>(lm_head_top_k);
+/** 4-row-tiled 3-plane screened exact TP2 `lm_head`, 512 B NVLink4 top-64 push, and SMEM verification & sampling. */
+__attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaExec& exec, MegaParams const& params) {
+	constexpr unsigned row_tile = lm_head_row_tile, top_k = static_cast<unsigned>(lm_head_top_k);
 	struct LmHeadShared {
 		alignas(128) float h[row_tile][model::hidden];
 		double norm_l1_warp[8], norm_l2_warp[8];
@@ -56,11 +54,10 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 	auto* const merged_top64_buf = ws.template operator()<sampling::Candidate>(mega_workspace.lm_head_merged_top64);
 	auto* const threshold_buf = ws.template operator()<float>(mega_workspace.lm_head_threshold);
 
-	auto ranks_before = [] __attribute__((always_inline)) (sampling::Candidate a, sampling::Candidate b) -> bool { return sampling::ranks_before(a, b); };
 	auto publish_tile_to_grid = [&] __attribute__((always_inline)) (unsigned nb) {
 		if (exec.tid == 0U) {
 			for (unsigned b = 0U; b < nb; ++b) {
-				qwen4::reduce_cta_topk<top_k>(sh.cta_top64, sh.tmp_top64, &sh.warp_top64[b][0][0], 8U, ranks_before);
+				qwen4::reduce_cta_topk<top_k>(sh.cta_top64, sh.tmp_top64, &sh.warp_top64[b][0][0], 8U);
 				sampling::Candidate* const dst = cta_top64_buf + (static_cast<model::Count>(exec.cta) * model::max_verify_rows + sh.tile_rows[b]) * lm_head_top_k;
 				for (unsigned i = 0U; i < top_k; ++i) { dst[i] = sh.cta_top64[i]; }
 			}
@@ -73,10 +70,10 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 			constexpr model::Count stride = model::max_verify_rows * lm_head_top_k;
 			qwen4::reduce_cta_topk_strided<top_k>(sh.warp_top64[0][exec.warp], sh.warp_top64[1][exec.warp],
 			                                      cta_top64_buf + (static_cast<model::Count>(exec.warp) * model::max_verify_rows + row) * lm_head_top_k,
-			                                      (static_cast<unsigned>(persistent_ctas) - exec.warp + 7U) / 8U, 8 * stride, ranks_before);
+			                                      (static_cast<unsigned>(persistent_ctas) - exec.warp + 7U) / 8U, 8 * stride);
 		}
 		exec.sync_cta();
-		if (exec.tid == 0U) { qwen4::reduce_cta_topk<top_k>(sh.cta_top64, sh.tmp_top64, &sh.warp_top64[0][0][0], 8U, ranks_before); }
+		if (exec.tid == 0U) { qwen4::reduce_cta_topk<top_k>(sh.cta_top64, sh.tmp_top64, &sh.warp_top64[0][0][0], 8U); }
 		exec.sync_cta();
 	};
 	auto score_exact = [&] __attribute__((always_inline)) (unsigned b, unsigned row, unsigned slot, unsigned local_r, unsigned global_tok) -> float {
@@ -118,7 +115,7 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 				unsigned const global_tok = card_vocab_base + local_r;
 				if (global_tok >= static_cast<unsigned>(model::sampled_vocabulary)) {
 					if (exec.lane == 0U) {
-						for (unsigned b = 0U; b < nb; ++b) { row_upper[static_cast<model::Count>(sh.tile_rows[b]) * model::vocab_per_card + local_r] = -__builtin_inff(); }
+						for (unsigned b = 0U; b < nb; ++b) { row_upper[b * model::vocab_per_card + local_r] = -__builtin_inff(); }
 					}
 					continue;
 				}
@@ -133,8 +130,8 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 						float approx = -__builtin_inff(), upper = -__builtin_inff();
 						qwen4::compute_sound_screen_bounds(qsum[b], meta, sh.norm_l1[b], sh.norm_l2[b],
 						                                   token_presence_penalty(params, row, params.row_slots[row], local_r, global_tok), approx, upper);
-						row_upper[static_cast<model::Count>(row) * model::vocab_per_card + local_r] = upper;
-						qwen4::insert_topk_sorted<top_k>(sh.warp_top64[b][exec.warp], {.logit = approx, .id = static_cast<int>(local_r)}, ranks_before);
+						row_upper[b * model::vocab_per_card + local_r] = upper;
+						qwen4::insert_topk_sorted<top_k>(sh.warp_top64[b][exec.warp], {.logit = approx, .id = static_cast<int>(local_r)});
 					}
 				}
 			}
@@ -158,7 +155,7 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 						float tau = __builtin_inff();
 #pragma unroll
 						for (unsigned wi = 0U; wi < 8U; ++wi) { tau = __builtin_fminf(tau, static_cast<float>(sh.norm_l1_warp[wi])); }
-						threshold_buf[static_cast<model::Count>(row) * (l2_line_bytes / sizeof(float))] = tau;
+						threshold_buf[b] = tau;
 					}
 					exec.sync_cta();
 				}
@@ -167,15 +164,15 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 
 			for (unsigned b = 0U; b < nb; ++b) {
 				unsigned const row = sh.tile_rows[b], slot = params.row_slots[row];
-				float const* const upper_row = row_upper + static_cast<model::Count>(row) * model::vocab_per_card;
-				float const tau = threshold_buf[static_cast<model::Count>(row) * (l2_line_bytes / sizeof(float))];
+				float const* const upper_row = row_upper + b * model::vocab_per_card;
+				float const tau = threshold_buf[b];
 				for (unsigned i = exec.lane; i < top_k; i += 32U) { sh.warp_top64[b][exec.warp][i] = qwen4::padding; }
 				exec.sync_cta();
 				for (unsigned local_r = global_warp; local_r < static_cast<unsigned>(model::vocab_per_card); local_r += total_warps) {
 					unsigned const global_tok = card_vocab_base + local_r;
 					if (upper_row[local_r] < tau || global_tok >= static_cast<unsigned>(model::sampled_vocabulary)) { continue; }
 					float const exact_logit = score_exact(b, row, slot, local_r, global_tok);
-					if (exec.lane == 0U) { qwen4::insert_topk_sorted<top_k>(sh.warp_top64[b][exec.warp], {.logit = exact_logit, .id = static_cast<int>(global_tok)}, ranks_before); }
+					if (exec.lane == 0U) { qwen4::insert_topk_sorted<top_k>(sh.warp_top64[b][exec.warp], {.logit = exact_logit, .id = static_cast<int>(global_tok)}); }
 				}
 				exec.sync_cta();
 			}
@@ -188,7 +185,7 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 						unsigned const local_r = g * 32U + static_cast<unsigned>(__builtin_ctz(m)), global_tok = card_vocab_base + local_r;
 						if (global_tok >= static_cast<unsigned>(model::sampled_vocabulary)) { continue; }
 						float const exact_logit = score_exact(b, row, slot, local_r, global_tok);
-						if (exec.lane == 0U) { qwen4::insert_topk_sorted<top_k>(sh.warp_top64[b][exec.warp], {.logit = exact_logit, .id = static_cast<int>(global_tok)}, ranks_before); }
+						if (exec.lane == 0U) { qwen4::insert_topk_sorted<top_k>(sh.warp_top64[b][exec.warp], {.logit = exact_logit, .id = static_cast<int>(global_tok)}); }
 					}
 				}
 				exec.sync_cta();
@@ -200,79 +197,64 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 			for (unsigned b = 0U; b < nb; ++b) {
 				unsigned const row = sh.tile_rows[b];
 				reduce_all_ctas_row(row);
-				if (exec.tid == 0U) {
-					model::Count const r_off = static_cast<model::Count>(row) * lm_head_top_k, f_off = static_cast<model::Count>(row) * (l2_line_bytes / sizeof(unsigned));
-					qwen4::nvlink_exchange_and_merge_top64(
-					    sh.cta_top64, ws.template operator()<sampling::Candidate>(mega_workspace.lm_head_local_top64) + r_off,
-					    ws_ptr<sampling::Candidate>(params.peer_workspace, mega_workspace.lm_head_peer_top64) + r_off,
-					    ws.template operator()<sampling::Candidate>(mega_workspace.lm_head_peer_top64) + r_off,
-					    ws_ptr<unsigned>(params.peer_workspace, mega_workspace.lm_head_peer_flag) + f_off,
-					    ws.template operator()<unsigned>(mega_workspace.lm_head_peer_flag) + f_off, nvlink_gen, merged_top64_buf + r_off);
+				// Consecutive tiles advance the same sentinel. A later publication also covers every earlier row in its own inbox.
+				unsigned const generation = static_cast<unsigned>(exec.gpu_epoch * model::max_verify_rows + row);
+				model::Count const off = static_cast<model::Count>(row) * lm_head_top_k;
+				if (exec.warp == 0U) {
+					auto* const sampler = params.card == model::Card::One ? params.peer_workspace : params.workspace;
+					qwen4::merge_top64_on_sampler(params.card, exec.lane, sh.cta_top64,
+					                              ws_ptr<sampling::Candidate>(sampler, mega_workspace.lm_head_peer_top64) + off,
+					                              ws_ptr<unsigned>(sampler, model::decode_flags.lm_head_peer_flag), generation, merged_top64_buf + off);
 				}
 				exec.sync_cta();
 			}
 		}
 	}
 
-	if (exec.cta == 0U && exec.tid == 0U && params.sampling_rules != nullptr && params.settled_out != nullptr && params.active_rows > 0U) {
-		auto draw_u = [] __attribute__((always_inline)) (sampling::Rule const& rule, unsigned pos, unsigned step, sampling::Purpose purpose) -> double {
-			return sampling::uniform(sampling::key(rule, pos, step, purpose));
-		};
-		unsigned const depth = params.draft_tokens != nullptr ? params.draft_depth : 0U;
-		if (depth > 0U) {
-			unsigned const slot = params.row_slots[0], base_pos = params.row_positions[0];
-			sh.rule_smem = params.sampling_rules[slot];
-			bool rejected = false;
-			int settled_accepted = static_cast<int>(depth), settled_token = 0;
-			for (unsigned step = 0U; step < depth; ++step) {
-				sampling::Candidate const* const top64 = merged_top64_buf + static_cast<model::Count>(step) * lm_head_top_k;
-				int const drafted_tok = params.draft_tokens[step];
-				if (sh.rule_smem.filter.top_k <= 1) { sampling::write_point_mass(top64[0].id, sh.target_surv); }
-				else { sampling::write_survivors(top64, static_cast<int>(lm_head_top_k), sh.rule_smem.filter, sh.target_surv); }
-				int draft_idx = 0;
-				if (params.draft_candidates == nullptr || sh.rule_smem.filter.top_k <= 1) {
-					sampling::write_point_mass(drafted_tok, sh.draft_surv);
-				} else {
-					sampling::write_survivors(params.draft_candidates + static_cast<model::Count>(step) * params.draft_candidate_stride,
-					                          static_cast<int>(params.draft_candidate_stride), sh.rule_smem.filter, sh.draft_surv);
-					for (int idx = 0; idx < sh.draft_surv.count; ++idx) {
-						if (sh.draft_surv.id[idx] == drafted_tok) { draft_idx = idx; break; }
-					}
-				}
-				double const proposed = sh.draft_surv.weight[draft_idx] / sh.draft_surv.total;
-				if (!(draw_u(sh.rule_smem, base_pos + step, step, sampling::Purpose::Accept) * proposed < sampling::probability_of(sh.target_surv, drafted_tok))) {
-					sampling::write_residual(sh.target_surv, sh.draft_surv, sh.residual_surv);
-					if (sh.residual_surv.total >= 0x1p-1022) {
-						settled_accepted = static_cast<int>(step);
-						settled_token = sampling::draw_from_survivors(sh.residual_surv, draw_u(sh.rule_smem, base_pos + step, step, sampling::Purpose::Residual));
-						rejected = true;
-						break;
-					}
-				}
-			}
-			if (!rejected) {
-				settled_token = qwen4::sample_top64_from_rule(
-				    sh.rule_smem, merged_top64_buf + static_cast<model::Count>(depth) * lm_head_top_k, base_pos + depth, depth, sh.target_surv);
-			}
-			params.settled_out[slot] = {.accepted = settled_accepted, .token = settled_token};
+	// Only the sampler owns the merged rows and mapped results.
+	if (exec.cta != 0U || exec.tid != 0U || params.card != model::Card::Zero || params.sampling_rules == nullptr || params.settled_out == nullptr) {
+		return;
+	}
+	auto settle = [&] __attribute__((always_inline)) (unsigned first, unsigned end) -> sampling::Settled {
+		for (unsigned row = first; ; ++row) {
+			unsigned const step = row - first, pos = params.row_positions[row];
+			model::Count const offset = static_cast<model::Count>(row) * lm_head_top_k;
+			auto const* const top64 = merged_top64_buf + offset;
 			if (params.top64_out != nullptr) {
-				model::Count const emitted_cands = static_cast<model::Count>(static_cast<unsigned>(settled_accepted) + 1U) * lm_head_top_k;
-				for (model::Count i = 0; i < emitted_cands; ++i) { params.top64_out[i] = merged_top64_buf[i]; }
+				for (unsigned i = 0U; i < top_k; ++i) { params.top64_out[offset + i] = top64[i]; }
 			}
-		} else {
-			for (unsigned row = 0U; row < params.active_rows; ++row) {
-				if (!row_is_active(params.active_row_mask, row)) { continue; }
-				unsigned const slot = params.row_slots[row];
-				sh.rule_smem = params.sampling_rules[slot];
-				model::Count const r_off = static_cast<model::Count>(row) * lm_head_top_k;
-				params.settled_out[slot] = {.accepted = 0,
-				                            .token = qwen4::sample_top64_from_rule(sh.rule_smem, merged_top64_buf + r_off,
-				                                                                   params.row_positions[row], 0U, sh.target_surv)};
-				if (params.top64_out != nullptr) {
-					for (model::Count i = 0; i < lm_head_top_k; ++i) { params.top64_out[r_off + i] = merged_top64_buf[r_off + i]; }
+			// The final row predicts the bonus even for a one-row group with no proposals.
+			if (row + 1U == end) {
+				return {.accepted = static_cast<int>(step), .token = qwen4::sample_top64_from_rule(sh.rule_smem, top64, pos, step, sh.target_surv)};
+			}
+			// All proposal sources are deterministic, so q(proposal) is one at every target temperature.
+			unsigned const proposal = params.token_ids[row + 1U];
+			int const token = static_cast<int>(proposal);
+			if (sh.rule_smem.filter.top_k <= 1) { sampling::write_point_mass(top64[0].id, sh.target_surv); }
+			else { sampling::write_survivors(top64, static_cast<int>(top_k), sh.rule_smem.filter, sh.target_surv); }
+			auto draw = [&] __attribute__((always_inline)) (sampling::Purpose purpose) {
+				return sampling::uniform(sampling::key(sh.rule_smem, pos, step, purpose));
+			};
+			if (!(draw(sampling::Purpose::Accept) < sampling::probability_of(sh.target_surv, token))) {
+				sampling::write_point_mass(token, sh.draft_surv);
+				sampling::write_residual(sh.target_surv, sh.draft_surv, sh.residual_surv);
+				if (sh.residual_surv.total >= 0x1p-1022) {
+					return {.accepted = static_cast<int>(step), .token = sampling::draw_from_survivors(sh.residual_surv, draw(sampling::Purpose::Residual))};
 				}
+			}
+			if (proposal == model::eos_token || proposal == model::im_end_token) {
+				return {.accepted = static_cast<int>(step + 1U), .token = token};
 			}
 		}
+	};
+	for (unsigned first = 0U; first < params.active_rows;) {
+		if (!row_is_active(params.active_row_mask, first)) { ++first; continue; }
+		unsigned const slot = params.row_slots[first];
+		unsigned end = first + 1U;
+		while (end < params.active_rows && row_is_active(params.active_row_mask, end) && params.row_slots[end] == slot) { ++end; }
+		sh.rule_smem = params.sampling_rules[slot];
+		params.settled_out[slot] = settle(first, end);
+		first = end;
 	}
 }
 

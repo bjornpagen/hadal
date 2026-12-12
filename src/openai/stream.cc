@@ -10,51 +10,7 @@ import :error;
 import :assembly;
 import :validate;
 
-/**
- * Unified SSE streaming for Responses and Chat Completions: `CoalescingBacklog<Wire>` merges adjacent text deltas
- * under backpressure, and `StreamSession<Wire>` drives UTF-8-safe delta splitting and SSE framing (`event: <type>`
- * for Responses, unnamed chunks + `[DONE]` for Chat).
- */
 namespace engine::openai {
-
-// @limitKind published: RFC 8259 §7 worst-case JSON string escape expansion (`\u00XX` = 6 bytes per input byte).
-constexpr std::size_t max_json_escape_bytes = 6;
-
-[[nodiscard]] consteval auto decimal_digits(std::uint64_t value) -> std::size_t {
-	auto digits = std::size_t{1};
-	for (; value >= 10; value /= 10) { ++digits; }
-	return digits;
-}
-
-// @limitKind derived: exact max empty-delta JSON envelope across Responses `TextDelta` and Chat `ChatCompletionChunk`.
-export inline constexpr std::size_t max_delta_envelope_bytes = [] {
-	constexpr auto hex_id = sizeof(std::uint64_t) * 4;
-	constexpr auto u32_w = decimal_digits(std::numeric_limits<std::uint32_t>::max());
-	constexpr auto u64_w = decimal_digits(std::numeric_limits<std::uint64_t>::max());
-	constexpr auto i64_w = 1 + decimal_digits(std::uint64_t{1} << 63U);
-	constexpr auto r_base = std::string_view{"ctc_"}.size() + hex_id + u32_w + u64_w;
-	constexpr auto c_base = std::string_view{"chatcmpl_"}.size() + hex_id + i64_w + model_id.size();
-	return std::max({
-	    std::string_view{R"({"type":"response.output_text.delta","item_id":"","output_index":,"content_index":0,"delta":"","logprobs":[],"sequence_number":})"}.size() + r_base,
-	    std::string_view{R"({"type":"response.reasoning_text.delta","item_id":"","output_index":,"content_index":0,"delta":"","sequence_number":})"}.size() + r_base,
-	    std::string_view{R"({"type":"response.function_call_arguments.delta","item_id":"","output_index":,"delta":"","sequence_number":})"}.size() + r_base,
-	    std::string_view{R"({"type":"response.custom_tool_call_input.delta","item_id":"","output_index":,"delta":"","sequence_number":})"}.size() + r_base,
-	    std::string_view{R"({"id":"","object":"chat.completion.chunk","created":,"model":"","choices":[{"index":0,"delta":{"tool_calls":[{"index":,"function":{"arguments":""}}]},"logprobs":null,"finish_reason":null}]})"}.size() + c_base + u32_w,
-	    std::string_view{R"({"id":"","object":"chat.completion.chunk","created":,"model":"","choices":[{"index":0,"delta":{"reasoning_content":""},"logprobs":null,"finish_reason":null}]})"}.size() + c_base,
-	    std::string_view{R"({"id":"","object":"chat.completion.chunk","created":,"model":"","choices":[{"index":0,"delta":{"content":""},"logprobs":null,"finish_reason":null}]})"}.size() + c_base,
-	});
-}();
-
-// @limitKind derived: unescaped UTF-8 bytes guaranteed to fit in one SSE delta event under worst-case `\u00XX` escaping.
-export inline constexpr std::size_t delta_room = (http::max_event_bytes - max_delta_envelope_bytes) / max_json_escape_bytes;
-static_assert(max_delta_envelope_bytes < http::max_event_bytes);
-static_assert(delta_room > 0 && (delta_room * max_json_escape_bytes) + max_delta_envelope_bytes <= http::max_event_bytes);
-
-[[nodiscard]] auto character_prefix(std::string_view text, std::size_t bytes) -> std::size_t {
-	if (bytes >= text.size()) { return text.size(); }
-	while (bytes > 0 && (std::bit_cast<std::uint8_t>(text[bytes]) & 0xc0U) == 0x80U) { bytes -= 1; }
-	return bytes;
-}
 
 [[nodiscard]] auto event_too_large() -> ApiError {
 	return ApiError{.code = Code::ResponseTooLarge, .message = "the response grew past what one event may carry", .param = std::nullopt};
@@ -62,7 +18,7 @@ static_assert(delta_room > 0 && (delta_room * max_json_escape_bytes) + max_delta
 
 export enum class Flowing : std::uint8_t { Moving, Blocked };
 enum class Pumped : std::uint8_t { Idle, Blocked, Outgrown, Ended, Gone };
-struct Rendered { http::Event event; std::size_t taken; std::size_t taken_logprobs = 0; };
+enum class StopState : std::uint8_t { Open, Matched };
 
 [[nodiscard]] auto logprob_cost(std::span<json::TokenLogprob const> items) -> std::size_t {
 	auto total = std::size_t{0};
@@ -82,20 +38,7 @@ template<class Measure, class Append>
 	return std::move(buffer).take();
 }
 
-template<class Encode>
-[[nodiscard]] auto render_split(std::string_view text, std::optional<std::string_view> event_name, Encode const& encode) -> Rendered {
-	auto const make = [&](std::string data, std::size_t taken) {
-		return Rendered{.event = {.data = std::move(data), .event = event_name ? std::optional{std::string{*event_name}} : std::nullopt},
-		                .taken = taken};
-	};
-	if (auto data = encode(text)) { return make(*std::move(data), text.size()); }
-	auto const taken = character_prefix(text, delta_room);
-	auto data = encode(text.substr(0, taken));
-	core::invariant(data.has_value() && taken > 0);
-	return make(std::move(data).value(), taken);
-}
-
-/** Bounded-accounted FIFO of pending stream pieces that coalesces adjacent splittable text deltas in place. */
+/** Adjacent deltas can share one event while the peer is blocked. */
 template<class Wire>
 class CoalescingBacklog {
 public:
@@ -109,39 +52,42 @@ public:
 
 	auto push(Piece piece) -> void {
 		core::invariant(!closed());
+		bytes_ += payload_bytes(piece);
 		if (!empty() && try_coalesce(pieces_.back(), piece)) { return; }
-		bytes_ += piece_cost + payload_bytes(piece);
+		bytes_ += piece_cost;
 		pieces_.push_back(std::move(piece));
 	}
 
 	auto clear() -> void { pieces_.clear(); head_ = 0; bytes_ = 0; }
 
-	auto advance(std::size_t count, std::size_t lp_count) -> void {
-		auto const consumed = std::visit(
-		    [&](auto& item) -> bool {
-			    if constexpr (requires { item.text; }) {
-				    auto more_lp = false;
-				    if constexpr (requires { item.logprobs; }) { more_lp = lp_count < item.logprobs.size(); }
-				    if (count < item.text.size() || more_lp) {
-					    auto const dt = std::min(count, item.text.size());
-					    item.text.erase(0, dt);
-					    bytes_ -= dt;
-					    if constexpr (requires { item.logprobs; }) {
-						    auto const dl = std::min(lp_count, item.logprobs.size());
-						    bytes_ -= logprob_cost(std::span{item.logprobs}.first(dl));
-						    item.logprobs.erase(item.logprobs.begin(), item.logprobs.begin() + core::narrow<std::ptrdiff_t>(dl));
-					    }
-					    return false;
-				    }
-				    bytes_ -= piece_cost + item.text.size();
-				    if constexpr (requires { item.logprobs; }) { bytes_ -= logprob_cost(item.logprobs); }
-				    return true;
-			    }
-			    bytes_ -= piece_cost;
-			    return true;
-		    },
-		    pieces_[head_]);
-		if (!consumed) { return; }
+	// A final stop-prefix flush can exceed one event after escaping. Only deltas are divisible.
+	[[nodiscard]] auto split_front() -> bool {
+		auto prefix = std::visit([](auto& item) -> std::optional<Piece> {
+			if constexpr (requires { item.text; }) {
+				auto cut = item.text.size() / 2;
+				while (cut > 0 && (std::bit_cast<std::uint8_t>(item.text[cut]) & 0xc0U) == 0x80U) { --cut; }
+				if (cut == 0) { return std::nullopt; }
+				if constexpr (requires { item.take_prefix(cut, StopState::Open); }) {
+					auto part = item.take_prefix(cut, StopState::Open);
+					if (part.text.empty()) { return std::nullopt; }
+					return part;
+				} else {
+					auto part = item;
+					part.text.resize(cut);
+					item.text.erase(0, cut);
+					return part;
+				}
+			}
+			return std::nullopt;
+		}, pieces_[head_]);
+		if (!prefix) { return false; }
+		bytes_ += piece_cost;
+		pieces_.insert(pieces_.begin() + core::narrow<std::ptrdiff_t>(head_), *std::move(prefix));
+		return true;
+	}
+
+	auto pop() -> void {
+		bytes_ -= piece_cost + payload_bytes(front());
 		if (++head_ == pieces_.size()) { pieces_.clear(); head_ = 0; }
 		else if (head_ >= 64 && head_ * 2 >= pieces_.size()) { pieces_.erase(pieces_.begin(), pieces_.begin() + core::narrow<std::ptrdiff_t>(head_)); head_ = 0; }
 	}
@@ -149,14 +95,13 @@ public:
 private:
 	[[nodiscard]] static auto payload_bytes(Piece const& piece) -> std::size_t {
 		return std::visit([](auto const& item) -> std::size_t {
-			auto n = std::size_t{0};
-			if constexpr (requires { item.text; }) { n += item.text.size(); }
-			if constexpr (requires { item.logprobs; }) { n += logprob_cost(item.logprobs); }
-			return n;
+			if constexpr (requires { item.payload_bytes(); }) { return item.payload_bytes(); }
+			else if constexpr (requires { item.text; }) { return item.text.size(); }
+			else { return 0; }
 		}, piece);
 	}
 
-	[[nodiscard]] auto try_coalesce(Piece& back, Piece& incoming) -> bool {
+	[[nodiscard]] static auto try_coalesce(Piece& back, Piece& incoming) -> bool {
 		if (back.index() != incoming.index()) { return false; }
 		return std::visit(
 		    [&](auto& dst) -> bool {
@@ -164,13 +109,8 @@ private:
 			    if constexpr (requires { dst.text; }) {
 				    auto const& src = std::get<T>(incoming);
 				    if constexpr (requires { dst.index; }) { if (dst.index != src.index) { return false; } }
-				    dst.text += src.text;
-				    bytes_ += src.text.size();
-				    if constexpr (requires { dst.logprobs; }) {
-					    auto& src_lp = std::get<T>(incoming).logprobs;
-					    bytes_ += logprob_cost(src_lp);
-					    dst.logprobs.insert(dst.logprobs.end(), std::make_move_iterator(src_lp.begin()), std::make_move_iterator(src_lp.end()));
-				    }
+				    if constexpr (requires { dst.append(std::get<T>(std::move(incoming))); }) { dst.append(std::get<T>(std::move(incoming))); }
+				    else { dst.text += src.text; }
 				    return true;
 			    }
 			    return false;
@@ -203,17 +143,18 @@ public:
 			auto const last = Wire::is_terminal(piece);
 			auto rendered = wire.render(piece, sequence_);
 			if (!rendered) {
+				if (backlog_.split_front()) { continue; }
 				backlog_.clear();
 				Wire::push_outgrown(backlog_);
 				return Pumped::Outgrown;
 			}
-			switch (port.send(exchange, std::move(rendered->event))) {
+			switch (port.send(exchange, *rendered)) {
 			case http::Flow::Full: flowing_ = Flowing::Blocked; return Pumped::Blocked;
 			case http::Flow::Gone: return Pumped::Gone;
 			case http::Flow::Accepted: break;
 			}
 			++sequence_;
-			backlog_.advance(rendered->taken, rendered->taken_logprobs);
+			backlog_.pop();
 			if (last) {
 				return port.finish(exchange) == http::Delivery::Accepted ? Pumped::Ended : Pumped::Gone;
 			}
@@ -268,28 +209,27 @@ struct ResponsesWire {
 	}
 	static auto push_outgrown(CoalescingBacklog<ResponsesWire>& backlog) -> void { backlog.push(Fault{.error = event_too_large()}); }
 
-	[[nodiscard]] auto render(Piece const& piece, std::uint64_t sequence) const -> std::optional<Rendered> {
-		auto const whole = [sequence](std::string_view name, json::StreamEvent const& event) -> std::optional<Rendered> {
+	[[nodiscard]] auto render(Piece const& piece, std::uint64_t sequence) const -> std::optional<http::Event> {
+		auto const whole = [sequence](std::string_view name, json::StreamEvent const& event) -> std::optional<http::Event> {
 			return written(event, sequence).transform([name](std::string data) {
-				return Rendered{.event = {.data = std::move(data), .event = std::string{name}}, .taken = 0};
+				return http::Event{.data = std::move(data), .event = std::string{name}};
 			});
 		};
 		return core::match(
 		    piece,
-		    [sequence](Written const& w) -> std::optional<Rendered> {
+		    [sequence](Written const& w) -> std::optional<http::Event> {
 			    core::invariant(w.sequence == sequence);
-			    return Rendered{.event = {.data = w.data, .event = std::string{w.event}}, .taken = 0};
+			    return http::Event{.data = w.data, .event = std::string{w.event}};
 		    },
 		    [&](Added const& p) { return whole("response.output_item.added", json::ItemAdded{.output_index = p.index, .item = assembly.item(p.index)}); },
 		    [&](PartOpened const& p) {
 			    auto const [s, id] = assembly.facts(p.index);
 			    return whole("response.content_part.added", json::PartAdded{.item_id = id, .output_index = p.index, .kind = part_of(s)});
 		    },
-		    [&](Delta const& p) -> std::optional<Rendered> {
+		    [&](Delta const& p) {
 			    auto const [s, id] = assembly.facts(p.index);
-			    return render_split(p.text, stream_event_names[std::to_underlying(s)].first, [&](std::string_view slice) {
-				    return written(json::TextDelta{.stream = s, .item_id = id, .output_index = p.index, .delta = slice}, sequence);
-			    });
+			    return whole(stream_event_names[std::to_underlying(s)].first,
+			                 json::TextDelta{.stream = s, .item_id = id, .output_index = p.index, .delta = p.text});
 		    },
 		    [&](TextClosed const& p) {
 			    auto const [s, id] = assembly.facts(p.index);
@@ -308,11 +248,11 @@ struct ResponsesWire {
 			    return whole(ok ? "response.completed" : "response.incomplete",
 			                 json::ResponseEvent{.lifecycle = ok ? json::Lifecycle::Completed : json::Lifecycle::Incomplete, .response = resp});
 		    },
-		    [sequence](Fault const& f) -> std::optional<Rendered> {
+		    [sequence](Fault const& f) -> std::optional<http::Event> {
 			    auto const param = f.error.param ? std::optional<std::string_view>{*f.error.param} : std::nullopt;
 			    auto data = written(json::ErrorEvent{.code = spelling(f.error.code), .message = f.error.message, .param = param}, sequence);
 			    core::invariant(data.has_value());
-			    return Rendered{.event = {.data = std::move(data).value(), .event = std::string{"error"}}, .taken = 0};
+			    return http::Event{.data = std::move(data).value(), .event = std::string{"error"}};
 		    },
 		    [&](Failing const& f) {
 			    return whole("response.failed",
@@ -325,7 +265,44 @@ using ResponseStream = StreamSession<ResponsesWire>;
 
 struct ChatRolePiece {};
 struct ChatReasoningPiece { std::string text; };
-struct ChatContentPiece { std::string text; std::vector<json::TokenLogprob> logprobs; };
+struct ChatContentPiece {
+	std::string text;
+	std::vector<json::TokenLogprob> logprobs;
+
+	[[nodiscard]] auto payload_bytes() const -> std::size_t { return text.size() + logprob_cost(logprobs); }
+
+	auto append(ChatContentPiece piece) -> void {
+		text.append(piece.text);
+		logprobs.append_range(std::move(piece.logprobs) | std::views::as_rvalue);
+	}
+
+	// A token may end inside a code point and its display label may be a replacement character.
+	// Only a confirmed stop can expose part of a token, whose score then belongs to the discarded tail.
+	[[nodiscard]] auto take_prefix(std::size_t end, StopState state) -> ChatContentPiece {
+		if (end == text.size()) { return std::exchange(*this, {}); }
+		auto count = 0UZ, cut = 0UZ;
+		auto remaining = std::string_view{text}.substr(0, end);
+		for (auto const [index, score] : std::views::enumerate(logprobs)) {
+			auto const raw = score.bytes | std::views::transform([](std::uint8_t b) { return std::bit_cast<char>(b); });
+			// Split UTF-8 retains the original bytes. A malformed token can instead be displayed as U+FFFD.
+			if (!score.bytes.empty() && std::ranges::starts_with(remaining, raw)) { remaining.remove_prefix(score.bytes.size()); }
+			else if (!score.token.empty() && remaining.starts_with(score.token)) { remaining.remove_prefix(score.token.size()); }
+			else { break; }
+			auto const bytes = end - remaining.size();
+			if ((std::bit_cast<std::uint8_t>(text[bytes]) & 0xc0U) != 0x80U) {
+				count = core::narrow<std::size_t>(index) + 1;
+				cut = bytes;
+			}
+		}
+		if (state == StopState::Open && !logprobs.empty()) { end = cut; }
+		auto prefix = ChatContentPiece{.text = text.substr(0, end), .logprobs = {}};
+		prefix.logprobs.append_range(std::span{logprobs}.first(count) | std::views::as_rvalue);
+		text.erase(0, end);
+		logprobs.erase(logprobs.begin(), logprobs.begin() + core::narrow<std::ptrdiff_t>(count));
+		return prefix;
+	}
+};
+
 struct ChatCallStartPiece { std::uint32_t index; std::string id; std::string name; };
 struct ChatCallArgsPiece { std::uint32_t index; std::string text; };
 struct ChatFinishPiece { json::FinishReason reason; };
@@ -352,55 +329,27 @@ struct ChatWire {
 		backlog.push(ChatDonePiece{});
 	}
 
-	[[nodiscard]] auto render(Piece const& piece, std::uint64_t /*sequence*/) const -> std::optional<Rendered> {
-		auto const chunk = [&](json::ChatChunkDelta delta) -> std::optional<Rendered> {
-			return encode_chunk({.id = id, .created = created, .model = model_id, .delta = delta}).transform([](std::string data) {
-				return Rendered{.event = {.data = std::move(data), .event = std::nullopt}, .taken = 0};
-			});
-		};
-		auto const split = [&](std::string_view text, auto const& make) -> std::optional<Rendered> {
-			return render_split(text, std::nullopt, [&](std::string_view s) {
-				return encode_chunk({.id = id, .created = created, .model = model_id, .delta = make(s)});
-			});
+	[[nodiscard]] auto render(Piece const& piece, std::uint64_t /*sequence*/) const -> std::optional<http::Event> {
+		auto const chunk = [&](json::ChatChunkDelta delta, std::optional<std::span<json::TokenLogprob const>> scores) {
+			return encode_chunk({.id = id, .created = created, .model = model_id, .delta = delta, .logprobs = scores})
+			    .transform([](std::string data) { return http::Event{.data = std::move(data), .event = std::nullopt}; });
 		};
 		return core::match(
 		    piece,
-		    [&](ChatRolePiece const&) { return chunk(json::ChatRoleDelta{}); },
-		    [&](ChatReasoningPiece const& p) { return split(p.text, [](std::string_view s) { return json::ChatChunkDelta{json::ChatReasoningDelta{.text = s}}; }); },
-		    [&](ChatContentPiece const& p) -> std::optional<Rendered> {
-			    auto const encode_lp = [&](std::string_view s, std::optional<std::span<json::TokenLogprob const>> lp) {
-				    return encode_chunk({.id = id, .created = created, .model = model_id, .delta = json::ChatContentDelta{.text = s}, .logprobs = lp});
-			    };
-			    if (logprobs == json::Logprobs::Off || p.logprobs.empty()) {
-				    auto const empty_lp = logprobs == json::Logprobs::On ? std::optional<std::span<json::TokenLogprob const>>{std::span<json::TokenLogprob const>{}} : std::nullopt;
-				    return render_split(p.text, std::nullopt, [&](std::string_view s) { return encode_lp(s, empty_lp); });
-			    }
-			    auto const try_n = [&](std::size_t text_n, std::size_t lp_n) -> std::optional<Rendered> {
-				    return encode_lp(std::string_view{p.text}.substr(0, text_n), std::span{p.logprobs}.first(lp_n))
-				        .transform([text_n, lp_n](std::string data) {
-					        return Rendered{.event = {.data = std::move(data), .event = std::nullopt}, .taken = text_n, .taken_logprobs = lp_n};
-				        });
-			    };
-			    if (auto whole = try_n(p.text.size(), p.logprobs.size())) { return whole; }
-			    auto best = std::optional<Rendered>{};
-			    for (auto lo = std::size_t{1}, hi = p.logprobs.size(); lo <= hi;) {
-				    auto const mid = lo + ((hi - lo) / 2);
-				    auto bytes = std::size_t{0};
-				    for (auto const& e : std::span{p.logprobs}.first(mid)) { bytes += e.token.size(); }
-				    if (auto fit = try_n(character_prefix(p.text, std::min(bytes, p.text.size())), mid)) { best = std::move(fit); lo = mid + 1; }
-				    else if (mid == 1) { break; }
-				    else { hi = mid - 1; }
-			    }
-			    return best;
+		    [&](ChatRolePiece const&) { return chunk(json::ChatRoleDelta{}, std::nullopt); },
+		    [&](ChatReasoningPiece const& p) { return chunk(json::ChatReasoningDelta{.text = p.text}, std::nullopt); },
+		    [&](ChatContentPiece const& p) {
+			    auto const scores = logprobs == json::Logprobs::On ? std::optional{std::span{p.logprobs}} : std::nullopt;
+			    return chunk(json::ChatContentDelta{.text = p.text}, scores);
 		    },
-		    [&](ChatCallStartPiece const& p) { return chunk(json::ChatToolCallStartDelta{.index = p.index, .id = p.id, .name = p.name}); },
-		    [&](ChatCallArgsPiece const& p) {
-			    return split(p.text, [idx = p.index](std::string_view s) { return json::ChatChunkDelta{json::ChatToolCallArgumentsDelta{.index = idx, .arguments = s}}; });
+		    [&](ChatCallStartPiece const& p) {
+			    return chunk(json::ChatToolCallStartDelta{.index = p.index, .id = p.id, .name = p.name}, std::nullopt);
 		    },
-		    [&](ChatFinishPiece const& p) { return chunk(json::ChatFinishDelta{.finish_reason = p.reason}); },
-		    [&](ChatUsagePiece const& p) { return chunk(json::ChatUsageDelta{.usage = p.usage}); },
-		    [](ChatErrorPiece const& p) -> std::optional<Rendered> { return Rendered{.event = {.data = error_body(p.error), .event = std::nullopt}, .taken = 0}; },
-		    [](ChatDonePiece const&) -> std::optional<Rendered> { return Rendered{.event = {.data = std::string{json::chat_stream_done}, .event = std::nullopt}, .taken = 0}; });
+		    [&](ChatCallArgsPiece const& p) { return chunk(json::ChatToolCallArgumentsDelta{.index = p.index, .arguments = p.text}, std::nullopt); },
+		    [&](ChatFinishPiece const& p) { return chunk(json::ChatFinishDelta{.finish_reason = p.reason}, std::nullopt); },
+		    [&](ChatUsagePiece const& p) { return chunk(json::ChatUsageDelta{.usage = p.usage}, std::nullopt); },
+		    [](ChatErrorPiece const& p) -> std::optional<http::Event> { return http::Event{.data = error_body(p.error), .event = std::nullopt}; },
+		    [](ChatDonePiece const&) -> std::optional<http::Event> { return http::Event{.data = std::string{json::chat_stream_done}, .event = std::nullopt}; });
 	}
 };
 
@@ -408,9 +357,7 @@ using ChatStream = StreamSession<ChatWire>;
 struct Waiting { json::Delivery delivery; };
 struct Gathering {};
 template<class Wire> using PhaseOf = std::variant<Waiting, Gathering, StreamSession<Wire>>;
-enum class StopState : std::uint8_t { Open, Matched };
-struct FilteredContent { std::string text; std::vector<json::TokenLogprob> logprobs; };
-struct HeldLogprob { std::size_t end_offset; json::TokenLogprob entry; };
+struct Filtered { ChatContentPiece content; StopState state; };
 
 /** One live `POST /v1/chat/completions` exchange with stop-sequence filtering and whole/streamed assembly. */
 struct ChatSession {
@@ -421,77 +368,51 @@ struct ChatSession {
 	json::Logprobs logprobs;
 	std::vector<std::string> stop;
 	std::string reasoning;
-	std::string content;
-	std::vector<json::TokenLogprob> content_logprobs;
-	std::string stop_buffer;
-	std::vector<HeldLogprob> stop_logprobs;
-	StopState stop_state = StopState::Open;
+	ChatContentPiece content;
+	ChatContentPiece pending;
 	std::vector<json::ChatCompletionToolCall> calls;
 	std::size_t text_bytes = 0;
 	PhaseOf<ChatWire> phase;
 
 	[[nodiscard]] static auto from(AdmittedChat a) -> ChatSession {
 		return ChatSession{.id = std::move(a.completion_id), .created = a.created, .max_tokens = a.max_tokens, .include_usage = a.include_usage,
-		                   .logprobs = a.logprobs, .stop = std::move(a.stop), .reasoning = {}, .content = {}, .content_logprobs = {},
-		                   .stop_buffer = {}, .stop_logprobs = {}, .stop_state = StopState::Open, .calls = {}, .text_bytes = 0,
-		                   .phase = Waiting{.delivery = a.delivery}};
+		                   .logprobs = a.logprobs, .stop = std::move(a.stop), .reasoning = {}, .content = {}, .pending = {},
+		                   .calls = {}, .text_bytes = 0, .phase = Waiting{.delivery = a.delivery}};
 	}
 
-	[[nodiscard]] auto filter_content(std::string_view piece, std::span<json::TokenLogprob const> incoming) -> FilteredContent {
-		if (stop.empty()) {
-			return {.text = std::string{piece}, .logprobs = logprobs == json::Logprobs::On ? std::vector<json::TokenLogprob>{incoming.begin(), incoming.end()} : std::vector<json::TokenLogprob>{}};
-		}
-		auto const drain_lp = [&](std::size_t cut) {
-			auto out = std::vector<json::TokenLogprob>{};
-			auto kept = std::size_t{0};
-			while (kept < stop_logprobs.size() && stop_logprobs[kept].end_offset <= cut) { out.push_back(std::move(stop_logprobs[kept++].entry)); }
-			stop_logprobs.erase(stop_logprobs.begin(), stop_logprobs.begin() + core::narrow<std::ptrdiff_t>(kept));
-			for (auto& rem : stop_logprobs) { rem.end_offset -= cut; }
-			return out;
-		};
-		auto const base = stop_buffer.size();
-		stop_buffer.append(piece);
-		if (logprobs == json::Logprobs::On && !incoming.empty()) {
-			for (auto i = std::size_t{0}, cursor = base; i < incoming.size(); ++i) {
-				cursor = i + 1 == incoming.size() ? stop_buffer.size() : std::min(stop_buffer.size(), cursor + incoming[i].token.size());
-				stop_logprobs.push_back(HeldLogprob{.end_offset = cursor, .entry = incoming[i]});
+	[[nodiscard]] auto filter_content(Content incoming) -> Filtered {
+		auto piece = ChatContentPiece{.text = std::move(incoming.text), .logprobs = {}};
+		if (logprobs == json::Logprobs::On && incoming.logprobs) { piece.logprobs = *std::move(incoming.logprobs); }
+		// A long unresolved stop prefix already owns its scores, even if the reply ends before it can be released.
+		text_bytes += piece.payload_bytes();
+		if (stop.empty()) { return {.content = std::move(piece), .state = StopState::Open}; }
+		if (pending.text.empty()) { pending = std::move(piece); }
+		else { pending.append(std::move(piece)); }
+
+		auto const text = std::string_view{pending.text};
+		auto match = std::string_view::npos, safe = text.size();
+		for (auto const& seq : stop) {
+			match = std::min(match, text.find(seq));
+			// Only a suffix that starts a stop sequence can depend on a future token.
+			auto const start = text.size() - std::min(text.size(), seq.size() - 1);
+			for (auto at = start; at < safe; ++at) {
+				if (seq.starts_with(text.substr(at))) { safe = at; }
 			}
 		}
-		auto earliest = std::string_view::npos;
-		auto max_len = std::size_t{0};
-		for (auto const& seq : stop) {
-			max_len = std::max(max_len, seq.size());
-			if (auto const at = stop_buffer.find(seq); at != std::string::npos) { earliest = std::min(earliest, at); }
-		}
-		if (earliest != std::string_view::npos) {
-			auto out = FilteredContent{.text = stop_buffer.substr(0, earliest), .logprobs = drain_lp(earliest)};
-			stop_buffer.clear();
-			stop_logprobs.clear();
-			stop_state = StopState::Matched;
-			return out;
-		}
-		auto const hold = max_len > 1 ? max_len - 1 : std::size_t{0};
-		if (stop_buffer.size() <= hold) { return {.text = {}, .logprobs = {}}; }
-		auto const cut = character_prefix(stop_buffer, stop_buffer.size() - hold);
-		auto emitted = stop_buffer.substr(0, cut);
-		stop_buffer.erase(0, cut);
-		return {.text = std::move(emitted), .logprobs = drain_lp(cut)};
+		if (match == std::string_view::npos) { return {.content = pending.take_prefix(safe, StopState::Open), .state = StopState::Open}; }
+		auto visible = pending.take_prefix(match, StopState::Matched);
+		text_bytes -= pending.payload_bytes();
+		pending = {};
+		return {.content = std::move(visible), .state = StopState::Matched};
 	}
 
-	[[nodiscard]] auto flush_stop() -> FilteredContent {
-		auto out = FilteredContent{.text = std::exchange(stop_buffer, {}), .logprobs = {}};
-		for (auto& held : stop_logprobs) { out.logprobs.push_back(std::move(held.entry)); }
-		stop_logprobs.clear();
-		return out;
-	}
-
-	[[nodiscard]] auto build_completion(json::FinishReason reason, json::Usage usage) const -> json::ChatCompletion {
+	[[nodiscard]] auto build_completion(json::FinishReason reason, json::Usage usage) && -> json::ChatCompletion {
 		return json::ChatCompletion{
 		    .id = id, .created = created, .model = std::string{model_id},
-		    .reasoning_content = reasoning.empty() ? std::optional<std::string>{} : std::optional<std::string>{reasoning},
-		    .content = content.empty() && !calls.empty() ? std::optional<std::string>{} : std::optional<std::string>{content},
-		    .tool_calls = calls, .finish_reason = reason, .usage = usage,
-		    .logprobs = logprobs == json::Logprobs::On ? std::optional{content_logprobs} : std::nullopt,
+		    .reasoning_content = reasoning.empty() ? std::optional<std::string>{} : std::optional{std::move(reasoning)},
+		    .content = content.text.empty() && !calls.empty() ? std::nullopt : std::optional{std::move(content.text)},
+		    .tool_calls = std::move(calls), .finish_reason = reason, .usage = usage,
+		    .logprobs = logprobs == json::Logprobs::On ? std::optional{std::move(content.logprobs)} : std::nullopt,
 		};
 	}
 };

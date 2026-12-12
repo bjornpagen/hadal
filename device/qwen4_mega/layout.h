@@ -49,7 +49,8 @@ using qwen4::ws_ptr;
 
 inline constexpr model::Count persistent_ctas = static_cast<model::Count>(prims::sm86.sms);
 inline constexpr model::Count l2_line_bytes = qwen4::l2_line_bytes;
-inline constexpr model::Count nvlink_tiles = 8, nvlink_tile_cols = model::hidden / nvlink_tiles, nvlink_slots = 2;
+using model::nvlink_tiles, model::nvlink_slots;
+inline constexpr model::Count nvlink_tile_cols = model::hidden / nvlink_tiles;
 inline constexpr model::Count nvlink_tile_bytes_m1 = nvlink_tile_cols * sizeof(prims::Bf16);
 inline constexpr model::Count nvlink_tile_bytes_max = model::max_verify_rows * nvlink_tile_cols * sizeof(prims::Bf16);
 
@@ -68,6 +69,7 @@ inline constexpr model::Count qsa_kv_splits = 8;
 // @measure Compare 2-stage vs 3-stage StageRing latency on sm_86 MoE and dense projections.
 inline constexpr int mma_ring_stages = 3;
 
+inline constexpr unsigned lm_head_row_tile = 4;
 inline constexpr model::Count lm_head_top_k = static_cast<model::Count>(sampling::top_k_bound);
 inline constexpr model::Count lm_head_mask_words_u32 = model::vocab_per_card / 32;
 inline constexpr model::Count qsa_max_compressed_blocks = model::max_positions / model::idx_compress_ratio;
@@ -95,8 +97,8 @@ using MmaStageRing =
     prims::StageRing<mma_ring_stages, static_cast<unsigned>(ProducerRole::threads), static_cast<unsigned>(ConsumerRole::count)>;
 #endif
 using ActTile8x64 = prims::fragment::XorSwizzle<128, 8>;
-using ActTile64x64 = prims::fragment::XorSwizzle<128, 64>;
-static_assert(prims::fragment::conflict_free<ActTile8x64>() && prims::fragment::conflict_free<ActTile64x64>());
+using ActTile16x64 = prims::fragment::XorSwizzle<128, 16>;
+static_assert(prims::fragment::conflict_free<ActTile8x64>() && prims::fragment::conflict_free<ActTile16x64>());
 
 enum class DFlash2Tap : unsigned char { None = 0, Capture = 1 };
 
@@ -127,7 +129,7 @@ static_assert(__is_trivially_copyable(SelectedBlocks));
 
 class AscendingBlockWriter {
 public:
-	explicit constexpr AscendingBlockWriter(SelectedBlocks& target) : target_{&target}, count_{0U}, min_next_id_{0U} { target_->count_ = 0U; }
+	explicit constexpr AscendingBlockWriter(SelectedBlocks& target) : target_{&target}, count_{0U}, min_next_id_{0U} {}
 	[[nodiscard]] constexpr auto try_push(unsigned block_id) -> bool {
 		if (count_ >= SelectedBlocks::capacity || block_id < min_next_id_) { return false; }
 		target_->ids_[count_++] = block_id;
@@ -155,7 +157,7 @@ struct alignas(4) MoeRoutePair { unsigned short row, top_k_slot; };
 struct alignas(8) RouterChoice { unsigned expert_id; float weight; };
 struct alignas(16) QsaSplitPartial { float max_logit, sum_exp, pad[2], acc[model::qsa_head_dim]; };
 
-static_assert(sizeof(GdnReplayEntry) * model::gdn_layers * model::max_verify_rows == model::gdn_replay_bytes_per_slot() &&
+static_assert(sizeof(GdnReplayEntry) * model::gdn_layers * model::max_verify_rows == model::gdn_replay_bytes() &&
               sizeof(MoeRoutePair) == 4 && sizeof(RouterChoice) == 8 &&
               sizeof(QsaSplitPartial) == (4 + model::qsa_head_dim) * sizeof(float));
 
@@ -216,22 +218,21 @@ struct MegaWeights {
 struct MegaWorkspaceLayout {
 	model::Count hc_stream, hc_norm_scratch, hc_z_scratch, hc_sub_in, hc_inj, hc_final, df2_mix_taps;
 	model::Count ple_staging, ple_k_buf, ple_v_buf, ple_gv, ple_conv_in_ring;
-	model::Count sublayer_local_partial, nvlink_peer_inbox, nvlink_tile_flags, local_tile_ready_flags;
-	model::Count cta_phase_epochs, cta_broadcast_epoch;
+	model::Count sublayer_local_partial, nvlink_peer_inbox;
 	model::Count gdn_qkv_raw_ring, gdn_qkv_act, gdn_z_buf, gdn_ab_buf, gdn_out_buf, gdn_replay_ring;
 	model::Count qsa_q_gate_buf, qsa_k_buf, qsa_v_buf, qsa_idx_qk_buf;
-	model::Count qsa_idx_k_raw_ring, qsa_idx_k_staged, qsa_idx_k_staged_blk, qsa_idx_k_staged_slot;
+	model::Count qsa_idx_k_raw_ring;
 	model::Count qsa_idx_scores, qsa_selected_blocks, qsa_split_kv, qsa_attn_out;
 	model::Count moe_router_topk, moe_csr_offsets, moe_csr_active_experts, moe_csr_active_count, moe_csr_pairs, moe_shared_scalars;
-	model::Count moe_gate_buf, moe_up_buf, moe_hidden_buf;
-	model::Count moe_shared_gate, moe_shared_up, moe_shared_hidden, moe_shared_out, moe_slot_out, moe_work_counter;
+	model::Count moe_gate_buf, moe_up_buf;
+	model::Count moe_shared_gate, moe_shared_up, moe_shared_out, moe_slot_out, moe_work_counter;
 	model::Count lm_head_row_upper, lm_head_cta_top64;
-	model::Count lm_head_local_top64, lm_head_peer_top64, lm_head_peer_flag, lm_head_merged_top64, lm_head_threshold, total_bytes;
+	model::Count lm_head_peer_top64, lm_head_merged_top64, lm_head_threshold, total_bytes;
 };
 
 [[nodiscard]] consteval auto compute_workspace_layout() -> MegaWorkspaceLayout {
 	MegaWorkspaceLayout l{};
-	qwen4::BumpCursor b{};
+	model::BumpCursor b{};
 	constexpr model::Count M = model::max_verify_rows, H = model::hidden, bf = sizeof(prims::Bf16), f32 = sizeof(float), u32 = sizeof(unsigned);
 	l.hc_stream = b.reserve(M * model::hc_hidden * bf);                           l.hc_norm_scratch = b.reserve(M * model::hc_hidden * bf);
 	l.hc_z_scratch = b.reserve(M * model::hc_lowrank * bf);                       l.hc_sub_in = b.reserve(M * H * bf);
@@ -239,19 +240,16 @@ struct MegaWorkspaceLayout {
 	l.df2_mix_taps = b.reserve(model::df2_layers * M * H * bf);                   l.ple_staging = b.reserve(M * H * bf);
 	l.ple_k_buf = b.reserve(M * model::hc_hidden * bf);                           l.ple_v_buf = b.reserve(M * H * bf);
 	l.ple_gv = b.reserve(M * model::hc_hidden * bf);                              l.ple_conv_in_ring = b.reserve(M * model::hc_hidden * bf);
-	l.sublayer_local_partial = b.reserve(nvlink_slots * M * H * bf);              l.nvlink_peer_inbox = b.reserve(nvlink_slots * M * H * bf);
-	l.nvlink_tile_flags = b.reserve(nvlink_slots * nvlink_tiles * l2_line_bytes); l.local_tile_ready_flags = b.reserve(nvlink_slots * nvlink_tiles * l2_line_bytes);
-	l.cta_phase_epochs = b.reserve(persistent_ctas * sizeof(unsigned long long)); l.cta_broadcast_epoch = b.reserve(l2_line_bytes);
+	// HC ends with a local grid barrier. Only the peer can start the other sublayer before this card finishes reading.
+	l.sublayer_local_partial = b.reserve(M * H * bf);                             l.nvlink_peer_inbox = b.reserve(nvlink_slots * M * H * bf);
 	l.gdn_qkv_raw_ring = b.reserve(model::gdn_layers * M * model::gdn_conv_channels_per_card * bf);
 	l.gdn_qkv_act = b.reserve(M * model::gdn_conv_channels_per_card * bf);        l.gdn_z_buf = b.reserve(M * model::gdn_v_heads_per_card * model::gdn_head_dim * bf);
 	l.gdn_ab_buf = b.reserve(M * 2 * model::gdn_v_heads_per_card * f32);          l.gdn_out_buf = b.reserve(M * model::gdn_v_heads_per_card * model::gdn_head_dim * bf);
-	l.gdn_replay_ring = b.reserve(model::gdn_replay_bytes_per_slot());            l.qsa_q_gate_buf = b.reserve(M * 2 * model::qsa_q_heads_per_card * model::qsa_head_dim * bf);
+	l.gdn_replay_ring = b.reserve(model::gdn_replay_bytes());            l.qsa_q_gate_buf = b.reserve(M * 2 * model::qsa_q_heads_per_card * model::qsa_head_dim * bf);
 	l.qsa_k_buf = b.reserve(M * model::qsa_kv_heads_per_card * model::qsa_head_dim * bf);
 	l.qsa_v_buf = b.reserve(M * model::qsa_kv_heads_per_card * model::qsa_head_dim * bf);
 	l.qsa_idx_qk_buf = b.reserve(M * (model::idx_q_heads + model::idx_kv_heads) * model::idx_head_dim * bf);
 	l.qsa_idx_k_raw_ring = b.reserve(model::qsa_layers * M * model::idx_head_dim * bf);
-	l.qsa_idx_k_staged = b.reserve(model::qsa_layers * M * model::idx_head_dim * bf);
-	l.qsa_idx_k_staged_blk = b.reserve(model::qsa_layers * M * u32);              l.qsa_idx_k_staged_slot = b.reserve(model::qsa_layers * M * u32);
 	l.qsa_idx_scores = b.reserve(M * qsa_max_compressed_blocks * u32);            l.qsa_selected_blocks = b.reserve(M * sizeof(SelectedBlocks));
 	l.qsa_split_kv = b.reserve(M * model::qsa_q_heads_per_card * qsa_kv_splits * sizeof(QsaSplitPartial));
 	l.qsa_attn_out = b.reserve(M * model::qsa_q_heads_per_card * model::qsa_head_dim * bf);
@@ -261,21 +259,20 @@ struct MegaWorkspaceLayout {
 	l.moe_shared_scalars = b.reserve(M * f32);
 	l.moe_gate_buf = b.reserve(M * model::top_k_experts * model::moe_inter_per_card * bf);
 	l.moe_up_buf = b.reserve(M * model::top_k_experts * model::moe_inter_per_card * bf);
-	l.moe_hidden_buf = b.reserve(M * model::top_k_experts * model::moe_inter_per_card * bf);
 	l.moe_shared_gate = b.reserve(M * model::shared_inter_per_card * bf);         l.moe_shared_up = b.reserve(M * model::shared_inter_per_card * bf);
-	l.moe_shared_hidden = b.reserve(M * model::shared_inter_per_card * bf);       l.moe_shared_out = b.reserve(M * H * bf);
+	l.moe_shared_out = b.reserve(M * H * bf);
 	l.moe_slot_out = b.reserve(M * model::top_k_experts * H * bf);                l.moe_work_counter = b.reserve(l2_line_bytes);
-	l.lm_head_row_upper = b.reserve(M * model::vocab_per_card * f32);
+	// All warps finish rescoring a tile at its grid publication before the next tile can reuse the bounds.
+	l.lm_head_row_upper = b.reserve(lm_head_row_tile * model::vocab_per_card * f32);
 	l.lm_head_cta_top64 = b.reserve(persistent_ctas * M * lm_head_top_k * sizeof(sampling::Candidate));
-	l.lm_head_local_top64 = b.reserve(M * lm_head_top_k * sizeof(sampling::Candidate));
 	l.lm_head_peer_top64 = b.reserve(M * lm_head_top_k * sizeof(sampling::Candidate));
-	l.lm_head_peer_flag = b.reserve(M * l2_line_bytes);                           l.lm_head_merged_top64 = b.reserve(M * lm_head_top_k * sizeof(sampling::Candidate));
-	l.lm_head_threshold = b.reserve(M * l2_line_bytes);                           l.total_bytes = b.total_bytes();
+	l.lm_head_merged_top64 = b.reserve(M * lm_head_top_k * sizeof(sampling::Candidate));
+	l.lm_head_threshold = b.reserve(lm_head_row_tile * f32);                      l.total_bytes = b.total_bytes();
 	return l;
 }
 
 inline constexpr MegaWorkspaceLayout mega_workspace = compute_workspace_layout();
-static_assert(mega_workspace.total_bytes <= model::workspace_bytes && mega_workspace.hc_stream % l2_line_bytes == 0 &&
+static_assert(mega_workspace.total_bytes <= model::prefill_workspace.reduction_flags.offset && mega_workspace.hc_stream % l2_line_bytes == 0 &&
               mega_workspace.moe_shared_scalars + model::max_verify_rows * sizeof(float) <= mega_workspace.moe_gate_buf &&
               mega_workspace.gdn_replay_ring % l2_line_bytes == 0 && mega_workspace.nvlink_peer_inbox % l2_line_bytes == 0 &&
               mega_workspace.lm_head_peer_top64 % l2_line_bytes == 0);
@@ -285,25 +282,19 @@ struct MegaParams {
 	unsigned char *workspace, *peer_workspace;
 	prims::Bf16 const* embed_tokens;
 	void const* ple_staging_host;
-	unsigned long long const* ple_ready_flag;
-	unsigned long long ple_ready_epoch;
 	void* gdn_states;
 	prims::Bf16 *gdn_conv_states, *ple_conv_states;
 	void* kv_pool;
 	prims::Bf16 *idx_k_pool, *idx_k_tail;
 	unsigned const *block_tables, *token_ids, *row_slots, *row_positions;
 	unsigned long long active_row_mask;
-	unsigned active_rows, step_epoch;
+	unsigned active_rows;
 	unsigned const *grammar_mask, *presence_bitsets;
 	float const* presence_penalties;
 	sampling::Rule const* sampling_rules;
-	int const* draft_tokens;
-	sampling::Candidate const* draft_candidates;
-	unsigned draft_depth, draft_candidate_stride;
 	float ple_weight_scale;
 	sampling::Settled* settled_out;
 	sampling::Candidate* top64_out;
-	unsigned long long* completion_flag;
 	model::Card card;
 	PleStorageFormat ple_format;
 	model::GdnStateFormat gdn_state_format;
@@ -312,8 +303,8 @@ struct MegaParams {
 struct GdnCommitParams {
 	unsigned char const* workspace;
 	void* gdn_states;
-	prims::Bf16 *gdn_conv_states, *ple_conv_states, *idx_k_pool, *idx_k_tail;
-	unsigned const *block_tables, *row_slots, *row_positions;
+	prims::Bf16 *gdn_conv_states, *ple_conv_states, *idx_k_tail;
+	unsigned const *row_slots, *row_positions;
 	unsigned long long active_row_mask;
 	unsigned accepted_rows;
 	model::GdnStateFormat state_format;
@@ -334,7 +325,7 @@ struct MegaSchedule {
 	static constexpr int stages = mma_ring_stages;
 	using Producers = ProducerRole;
 	using Consumers = ConsumerRole;
-	using ActSwizzle = ActTile64x64;
+	using ActSwizzle = ActTile16x64;
 };
 
 static_assert(prims::WarpSpecializedSchedule<MegaSchedule> && alignof(MegaShared) == 128);
@@ -355,7 +346,6 @@ struct MegaExec {
 	MmaStageRing::Producer prod_cursor;
 	MmaStageRing::Consumer cons_cursor;
 	unsigned long long gpu_epoch;
-	unsigned nvlink_gen;
 
 	__attribute__((device, always_inline)) void sync_cta() {
 		prims::NamedBarrier<1, 8>::sync();
@@ -365,7 +355,7 @@ struct MegaExec {
 	__attribute__((device, always_inline)) void broadcast_from_cta0(unsigned char* workspace) {
 		sync_cta();
 		unsigned long long const ep = ++gpu_epoch;
-		auto* const bcast_flag = ws_ptr<unsigned long long>(workspace, mega_workspace.cta_broadcast_epoch);
+		auto* const bcast_flag = ws_ptr<unsigned long long>(workspace, model::decode_flags.cta_broadcast_epoch);
 		if (cta == 0U && tid == 0U) { prims::store_release<prims::Scope::Gpu>(bcast_flag, ep); }
 		else if (cta != 0U && tid == 0U) { prims::EpochReader<prims::Scope::Gpu>{.flag = bcast_flag}.await(ep, prims::remote_backoff); }
 		sync_cta();
@@ -375,8 +365,8 @@ struct MegaExec {
 	__attribute__((device, always_inline)) void sync_grid(unsigned char* workspace) {
 		sync_cta();
 		unsigned long long const ep = ++gpu_epoch;
-		auto* const cta_flags = ws_ptr<unsigned long long>(workspace, mega_workspace.cta_phase_epochs);
-		auto* const bcast_flag = ws_ptr<unsigned long long>(workspace, mega_workspace.cta_broadcast_epoch);
+		auto* const cta_flags = ws_ptr<unsigned long long>(workspace, model::decode_flags.cta_phase_epochs);
+		auto* const bcast_flag = ws_ptr<unsigned long long>(workspace, model::decode_flags.cta_broadcast_epoch);
 		if (tid == 0U) { prims::store_release<prims::Scope::Gpu>(cta_flags + cta, ep); }
 		if (cta == 0U) {
 			if (warp == 0U) {
@@ -393,6 +383,8 @@ struct MegaExec {
 					prims::nanosleep(sleep);
 					sleep = sleep * 2U < prims::remote_backoff.ceiling_ns ? sleep * 2U : prims::remote_backoff.ceiling_ns;
 				}
+				// The vote reports readiness. Lane zero must also inherit every other lane's acquires before publishing.
+				prims::sync_warp();
 				if (lane == 0U) { prims::store_release<prims::Scope::Gpu>(bcast_flag, ep); }
 			}
 		} else if (tid == 0U) {
@@ -406,6 +398,37 @@ struct MegaExec {
 	}
 };
 static_assert(qwen4::SyncPolicy<MegaExec>);
+
+enum class Sublayer : unsigned char { Attention, Moe };
+
+// Each card must consume the opposite inbox before it can publish to this inbox again.
+template<Sublayer Layer>
+struct Reduction {
+	static constexpr model::Count slot = static_cast<model::Count>(Layer);
+	static constexpr unsigned producers = Layer == Sublayer::Attention ? model::hidden / 64U : nvlink_tiles;
+	static constexpr model::Count inbox = mega_workspace.nvlink_peer_inbox + slot * model::max_verify_rows * model::hidden * sizeof(prims::Bf16);
+	static constexpr model::Count flags = slot * nvlink_tiles * l2_line_bytes;
+	static constexpr model::Count stride = nvlink_tiles * l2_line_bytes / producers;
+	static_assert(slot < nvlink_slots && producers <= 32U && stride % sizeof(unsigned long long) == 0U);
+
+	__attribute__((device, always_inline)) static void publish(MegaExec const& exec, MegaParams const& params) {
+		auto const offset = flags + exec.cta * stride;
+		auto* const peer = ws_ptr<unsigned>(params.peer_workspace, model::decode_flags.nvlink_tile_flags + offset);
+		auto* const local = ws_ptr<unsigned long long>(params.workspace, model::decode_flags.local_tile_ready_flags + offset);
+		[[maybe_unused]] auto const sent = prims::nvlink::publish_ready(peer, static_cast<unsigned>(exec.gpu_epoch));
+		prims::store_release<prims::Scope::Gpu>(local, exec.gpu_epoch);
+	}
+
+	[[nodiscard]] __attribute__((device, always_inline)) static auto await(MegaExec& exec, unsigned char const* workspace) -> prims::PeerArrived {
+		if (exec.warp == 0U && exec.lane < producers) {
+			auto const* const local = ws_ptr<unsigned long long>(workspace, model::decode_flags.local_tile_ready_flags + flags + exec.lane * stride);
+			prims::EpochReader<prims::Scope::Gpu>{.flag = local}.await(exec.gpu_epoch, prims::block_backoff);
+		}
+		auto const* const peer = ws_ptr<unsigned>(workspace, model::decode_flags.nvlink_tile_flags + flags);
+		return prims::nvlink::await_peer_tiles_cta<producers>(peer, stride / sizeof(unsigned), static_cast<unsigned>(exec.gpu_epoch),
+		                                                     exec.warp, exec.lane, exec);
+	}
+};
 
 template<class ActSwizzle, qwen4::StepScaleLayout ScaleLayout = qwen4::StepScaleLayout::Absent>
 struct MegaGemmStage {
@@ -440,7 +463,7 @@ mega_tile_gemm_step(MegaExec& exec,
 	constexpr unsigned k_chunk_stride = static_cast<unsigned>(Decoder::tile_k_per_chunk), act_chunks_per_row = k_chunk_stride / 8U,
 	                   k_iters = InCols / k_chunk_stride;
 	constexpr bool with_step_scales = prims::HasGroup16StepScale<Decoder>;
-	static_assert(act_chunks_per_row <= static_cast<unsigned>(ActSwizzle::chunks_per_row));
+	static_assert(ActSwizzle::rows == MaxSubTiles * mma_tile_n && act_chunks_per_row <= static_cast<unsigned>(ActSwizzle::chunks_per_row));
 
 	auto const [once, reused] = qwen4::policies();
 	auto const ring = MmaStageRing::at(exec.smem->mma_barriers);
@@ -509,14 +532,16 @@ mega_tile_gemm_step(MegaExec& exec,
 						step_scale = {.row_top = stage.scales[cw][step][g], .row_bottom = stage.scales[cw][step][g + 8U]};
 					}
 					prims::AFragment const a_frag = Decoder::apply_step_scale(decoded.step[step], step_scale);
-					if constexpr (MaxSubTiles == 1U) {
-						prims::BFragment const b0 = prims::ldmatrix_b1<ActSwizzle, prims::fragment::Transpose::Plain>(act_addr, 0, step * 16, exec.lane);
-						prims::mma(acc0, a_frag, b0);
-					} else {
-						prims::Matrices4 const m01 = prims::ldmatrix_b2<ActSwizzle, prims::fragment::Transpose::Plain>(act_addr, 0, step * 16, exec.lane);
-						prims::mma(acc0, a_frag, {.reg = {m01.reg[0], m01.reg[1]}});
-						if (nt_active == 2U) { prims::mma(acc1, a_frag, {.reg = {m01.reg[2], m01.reg[3]}}); }
+					// A final single subtile has no producer writes to the second eight rows.
+					if constexpr (MaxSubTiles == 2U) {
+						if (nt_active == 2U) {
+							auto const m = prims::ldmatrix_b2<ActSwizzle, prims::fragment::Transpose::Plain>(act_addr, 0, step * 16, exec.lane);
+							prims::mma(acc0, a_frag, {.reg = {m.reg[0], m.reg[1]}});
+							prims::mma(acc1, a_frag, {.reg = {m.reg[2], m.reg[3]}});
+							continue;
+						}
 					}
+					prims::mma(acc0, a_frag, prims::ldmatrix_b1<ActSwizzle, prims::fragment::Transpose::Plain>(act_addr, 0, step * 16, exec.lane));
 				}
 			}
 			exec.cons_cursor = ring.release_drained_warp(prims::move(rt), exec.lane);
@@ -612,19 +637,17 @@ warp_specialized_dense_gemm(MegaExec& exec, prims::Bf16 const* input_bf16, prims
  */
 template<prims::WeightTileDecoder Decoder, unsigned InCols>
 __attribute__((device, always_inline)) inline void
-warp_specialized_dense_gemm_and_nvlink_push(MegaExec& exec, unsigned char* workspace, unsigned char* peer_workspace,
-                                            prims::Bf16 const* input_bf16, prims::Chunk const* weights, float const* scales,
-                                            unsigned active_rows, unsigned nvlink_slot, unsigned generation) {
-	constexpr unsigned out_row_tiles = static_cast<unsigned>(model::hidden / 64);
-	static_assert(out_row_tiles == 32U);
-	if (exec.cta >= out_row_tiles) {
+warp_specialized_dense_gemm_and_nvlink_push(MegaExec& exec, MegaParams const& params, prims::Bf16 const* input_bf16,
+                                            prims::Chunk const* weights, float const* scales) {
+	using Tiles = Reduction<Sublayer::Attention>;
+	if (exec.cta >= Tiles::producers) {
 		return;
 	}
 	auto& sh = arena_as<MegaGemmShared<ActTile8x64>>(*exec.smem);
 	auto const reused = prims::policy<prims::Eviction::Last>();
-	model::Count const slot_off = static_cast<model::Count>(nvlink_slot) * model::max_verify_rows * model::hidden;
-	auto* const local_base = ws_ptr<prims::Bf16>(workspace, mega_workspace.sublayer_local_partial) + slot_off;
-	auto* const peer_base = ws_ptr<prims::Bf16>(peer_workspace, mega_workspace.nvlink_peer_inbox) + slot_off;
+	auto* const local_base = ws_ptr<prims::Bf16>(params.workspace, mega_workspace.sublayer_local_partial);
+	auto* const peer_base = ws_ptr<prims::Bf16>(params.peer_workspace, Tiles::inbox);
+	unsigned const active_rows = params.active_rows;
 	unsigned const rtile = exec.cta, out_row_base = rtile * 64U;
 	unsigned const n_tiles = (active_rows + static_cast<unsigned>(mma_tile_n) - 1U) / static_cast<unsigned>(mma_tile_n);
 	for (unsigned nt = 0U; nt < n_tiles; ++nt) {
@@ -644,16 +667,7 @@ warp_specialized_dense_gemm_and_nvlink_push(MegaExec& exec, unsigned char* works
 			                             });
 		    });
 	}
-	if (exec.tid == 0U) {
-		auto* const peer_flag = ws_ptr<unsigned>(peer_workspace, mega_workspace.nvlink_tile_flags) +
-		                        static_cast<model::Count>(nvlink_slot) * nvlink_tiles * (l2_line_bytes / sizeof(unsigned)) +
-		                        static_cast<model::Count>(rtile) * 8U;
-		auto* const local_ready_flag = ws_ptr<unsigned long long>(workspace, mega_workspace.local_tile_ready_flags) +
-		                               static_cast<model::Count>(nvlink_slot) * nvlink_tiles * (l2_line_bytes / sizeof(unsigned long long)) +
-		                               static_cast<model::Count>(rtile) * 4U;
-		[[maybe_unused]] prims::PeerDrained const sent = prims::nvlink::publish_ready(peer_flag, generation);
-		prims::EpochWriter<prims::Scope::Gpu>{.flag = local_ready_flag}.publish(generation);
-	}
+	if (exec.tid == 0U) { Tiles::publish(exec, params); }
 }
 
 #endif

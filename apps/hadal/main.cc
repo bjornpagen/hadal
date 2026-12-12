@@ -389,7 +389,7 @@ template<class Handle>
 	};
 	std::println("QW4I Bundle Inspection (complete 3-file bundle): {}", b->stem.string());
 	print_meta(b->host.header);
-	std::print("  PLE Format:    {} (weight_scale={:.6g})\n  Native MTP:    {}\n  DFlash2:       {}\n",
+	std::print("  PLE Format:    {} (weight_scale={:.6g})\n  MTP weights:   {}\n  DFlash2:       {}\n",
 	           eng::ple_format_name(b->ple_format), b->ple_weight_scale, eng::mtp_mode_name(b->mtp), eng::dflash2_mode_name(b->dflash2));
 	show_file("Card 0:", b->cards[0]);
 	show_file("Card 1:", b->cards[1]);

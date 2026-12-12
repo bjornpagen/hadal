@@ -23,6 +23,8 @@ export struct Geometry {
 	Count snapshot_blocks;
 	Count snapshot_capacity;
 	Count host_slab_capacity = model_host_slab_capacity;
+
+	[[nodiscard]] constexpr auto operator==(Geometry const&) const -> bool = default;
 };
 
 export [[nodiscard]] constexpr auto sound(Geometry g) -> bool {
@@ -33,16 +35,25 @@ export [[nodiscard]] constexpr auto sound(Geometry g) -> bool {
 
 export [[nodiscard]] constexpr auto table_positions(Geometry g) -> Count { return g.table_blocks * g.block_tokens; }
 
-export inline constexpr Geometry model_geometry = {
-    .block_tokens = model::kv_block_tokens,
-    .pool_blocks = model::pool_blocks,
-    .table_blocks = model::kv_table_blocks,
-    .snapshot_blocks = model::snapshot_blocks,
-    .snapshot_capacity = model::snapshot_capacity,
-    .host_slab_capacity = model_host_slab_capacity,
-};
+// @limitKind provisional
+// @guards Host DMA pages for snapshot state plus a shared KV budget on the dual-EPYC machine.
+// @measure Resident bytes and host hits under long-context sessions.
+export [[nodiscard]] consteval auto host_dma_blocks(Geometry g) -> Count {
+	return g.host_slab_capacity * g.snapshot_blocks + std::min(g.pool_blocks, Count{2048});
+}
+
+export [[nodiscard]] constexpr auto geometry_for(model::VramBudget const& budget) -> Geometry {
+	return {.block_tokens = model::kv_block_tokens,
+	        .pool_blocks = budget.pool_blocks,
+	        .table_blocks = std::min(model::kv_table_blocks, budget.pool_blocks),
+	        .snapshot_blocks = budget.snapshot_blocks,
+	        .snapshot_capacity = budget.snapshot_capacity};
+}
+
+export inline constexpr auto model_geometry = geometry_for(model::tier_a_budget);
 
 static_assert(sound(model_geometry) && table_positions(model_geometry) >= model::max_positions);
+static_assert(host_dma_blocks(model_geometry) >= model_geometry.table_blocks + model_geometry.snapshot_blocks);
 
 export using BlockIndex = std::uint32_t;
 export using HostSlotIndex = std::uint32_t;

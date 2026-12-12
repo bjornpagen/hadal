@@ -20,13 +20,6 @@ __attribute__((device, always_inline)) inline void run_ple_engram(MegaExec& exec
 	struct PleShared { float warp_scratch[32]; };
 	auto const [once, reused] = qwen4::policies();
 
-	if (params.ple_ready_flag != nullptr) {
-		if (exec.cta == 0U && exec.tid == 0U) {
-			prims::EpochReader<prims::Scope::System>{.flag = params.ple_ready_flag}.await(params.ple_ready_epoch, prims::remote_backoff);
-		}
-		exec.broadcast_from_cta0(params.workspace);
-	}
-
 	auto ws = [&] __attribute__((always_inline)) <class T>(model::Count off) -> T* { return ws_ptr<T>(params.workspace, off); };
 	auto* const staging_bf16 = ws.template operator()<prims::Bf16>(mega_workspace.ple_staging);
 	auto* const k_buf = ws.template operator()<prims::Bf16>(mega_workspace.ple_k_buf);

@@ -14,13 +14,7 @@ export enum class Failure : std::uint8_t { TokenOutOfRange, TableSizeMismatch, R
 
 export struct [[nodiscard]] PleError {
 	Failure failure;
-	[[nodiscard]] constexpr auto retry() const -> core::Retry {
-		switch (failure) {
-		case Failure::TokenOutOfRange: case Failure::TableSizeMismatch: case Failure::RowOutOfRange: case Failure::DestinationTooSmall:
-			return core::Retry::Permanent;
-		}
-		std::unreachable();
-	}
+	[[nodiscard]] constexpr auto retry() const -> core::Retry { return core::Retry::Permanent; }
 	[[nodiscard]] constexpr auto operator==(PleError const&) const -> bool = default;
 };
 
@@ -45,17 +39,11 @@ export inline constexpr auto multipliers = narrow_model_array<std::int64_t>(mode
 export inline constexpr std::uint32_t unpadded_rows = core::narrow<std::uint32_t>(model::ple_unpadded_rows);
 export inline constexpr std::uint32_t padded_rows = core::narrow<std::uint32_t>(model::ple_total_rows);
 
-static_assert([] consteval {
-	auto constexpr half_bound = (((std::uint64_t{1} << 63U) - 1ULL) / std::uint64_t{vocab_size}) / 2ULL;
-	for (auto pos = std::size_t{0}; pos < ngram_size; ++pos) {
-		auto const mixed = core::splitmix64(std::uint64_t{model::ple_seed} + (model::ple_splitmix_gamma * (pos + 2)));
-		if (core::narrow<std::int64_t>((2ULL * (mixed % half_bound)) + 1ULL) != multipliers.at(pos)) { return false; }
-	}
-	for (auto h = std::size_t{0}; h < num_heads; ++h) {
-		if (std::uint64_t{head_offsets.at(h)} + std::uint64_t{primes.at(h)} > std::numeric_limits<std::uint32_t>::max()) { return false; }
-	}
-	return unpadded_rows <= padded_rows;
-}());
+// Fused gathers skip row validation because every residue lands in the unpadded table.
+static_assert(unpadded_rows <= padded_rows);
+static_assert(std::ranges::all_of(std::views::iota(std::size_t{0}, num_heads), [](std::size_t h) {
+	return primes[h] > 0 && std::uint64_t{head_offsets[h]} + primes[h] <= unpadded_rows;
+}));
 
 /** Two-token causal n-gram history with EOS-reset semantics; initialized to `{eos_id, eos_id}`. */
 export struct PleHistory {
@@ -68,11 +56,11 @@ export struct PleHistory {
 /** The 16 PLE table row indices (8 bigram heads followed by 8 trigram heads) for one token. */
 export using RowIds = std::array<std::uint32_t, num_heads>;
 
-[[nodiscard]] constexpr auto hash_triple(std::uint32_t tok, std::uint32_t prev1, std::uint32_t prev2) -> RowIds {
+[[nodiscard]] constexpr auto hash_rows(PleHistory history, std::uint32_t tok) -> RowIds {
 	// Any token preceding an EOS boundary belongs to a prior document and is replaced by EOS.
-	auto const t2 = std::uint64_t{prev1 == eos_id ? eos_id : prev2};
+	auto const t2 = std::uint64_t{history.prev1 == eos_id ? eos_id : history.prev2};
 	auto const mix2 = (std::uint64_t{tok} * static_cast<std::uint64_t>(multipliers[0])) ^
-	                  (std::uint64_t{prev1} * static_cast<std::uint64_t>(multipliers[1]));
+	                  (std::uint64_t{history.prev1} * static_cast<std::uint64_t>(multipliers[1]));
 	auto const mix3 = mix2 ^ (t2 * static_cast<std::uint64_t>(multipliers[2]));
 	// Pack-unrolling keeps every prime divisor a compile-time constant so codegen emits magic-multiplier multiplies, never divq.
 	return [&]<std::size_t... H>(std::index_sequence<H...>) {
@@ -80,23 +68,19 @@ export using RowIds = std::array<std::uint32_t, num_heads>;
 	}(std::make_index_sequence<num_heads>{});
 }
 
-[[nodiscard]] constexpr auto history_at(PleHistory initial, std::span<std::uint32_t const> tokens, std::size_t idx) -> PleHistory {
-	return PleHistory{
-	    .prev1 = idx >= 1 ? tokens[idx - 1] : initial.prev1,
-	    .prev2 = idx >= 2 ? tokens[idx - 2] : (idx == 1 ? initial.prev1 : initial.prev2),
-	};
+export [[nodiscard]] constexpr auto history_after(PleHistory initial, std::span<std::uint32_t const> prefix) -> PleHistory {
+	// Only the last two IDs can affect a trigram, even when the prefix crosses a batch boundary.
+	if (prefix.size() >= 2) { initial.prev1 = prefix[prefix.size() - 2]; }
+	if (!prefix.empty()) { initial.advance(prefix.back()); }
+	return initial;
 }
 
-[[nodiscard]] constexpr auto advance_history(PleHistory initial, std::span<std::uint32_t const> tokens) -> PleHistory {
-	if (tokens.empty()) { return initial; }
-	auto const last = tokens.back();
-	auto const before = tokens.size() >= 2 ? tokens[tokens.size() - 2] : initial.prev1;
-	return PleHistory{.prev1 = last, .prev2 = last == eos_id ? eos_id : before};
+[[nodiscard]] constexpr auto hash_at(PleHistory initial, std::span<std::uint32_t const> tokens, std::size_t index) -> RowIds {
+	return hash_rows(history_after(initial, tokens.first(index)), tokens[index]);
 }
 
-[[nodiscard]] auto all_tokens_valid(std::span<std::uint32_t const> tokens) -> bool {
-	if (tokens.empty()) { return true; }
-	auto max_tok = std::uint32_t{0};
+[[nodiscard]] auto all_tokens_valid(PleHistory history, std::span<std::uint32_t const> tokens) -> bool {
+	auto max_tok = std::max(history.prev1, history.prev2);
 	for (auto const tok : tokens) { max_tok = std::max(max_tok, tok); }
 	return max_tok < vocab_size;
 }
@@ -104,7 +88,7 @@ export using RowIds = std::array<std::uint32_t, num_heads>;
 /** Computes the 16 exact PLE row IDs for `tok` against `history`, then advances `history` with EOS-reset semantics. */
 export [[nodiscard]] constexpr auto hash_token(PleHistory& history, std::uint32_t tok) -> RowIds {
 	core::invariant(tok < vocab_size && history.prev1 < vocab_size && history.prev2 < vocab_size);
-	auto const rows = hash_triple(tok, history.prev1, history.prev2);
+	auto const rows = hash_rows(history, tok);
 	history.advance(tok);
 	return rows;
 }
@@ -112,17 +96,14 @@ export [[nodiscard]] constexpr auto hash_token(PleHistory& history, std::uint32_
 /** Validates every token ID first (failure-transparent), then hashes the batch and updates `history`. */
 export [[nodiscard]] auto hash_batch(PleHistory& history, std::span<std::uint32_t const> tokens)
     -> core::Result<std::vector<RowIds>, PleError> {
-	if (history.prev1 >= vocab_size || history.prev2 >= vocab_size || !all_tokens_valid(tokens)) {
+	if (!all_tokens_valid(history, tokens)) {
 		return std::unexpected(PleError{.failure = Failure::TokenOutOfRange});
 	}
-	auto const initial = history;
-	auto rows = std::vector<RowIds>{};
-	rows.reserve(tokens.size());
-	for (auto idx = std::size_t{0}; idx < tokens.size(); ++idx) {
-		auto const h = history_at(initial, tokens, idx);
-		rows.push_back(hash_triple(tokens[idx], h.prev1, h.prev2));
-	}
-	history = advance_history(initial, tokens);
+	// The sized range constructs each 16-head row directly in the final allocation.
+	auto rows = std::views::iota(std::size_t{0}, tokens.size()) |
+	            std::views::transform([history, tokens](std::size_t i) { return hash_at(history, tokens, i); }) |
+	            std::ranges::to<std::vector>();
+	history = history_after(history, tokens);
 	return rows;
 }
 
@@ -164,10 +145,11 @@ constexpr auto dispatch_stride(PleFormat fmt, Fn&& fn) -> decltype(auto) {
 }
 
 template<std::size_t Stride>
-[[nodiscard]] constexpr auto staging_fits(std::size_t tokens, std::span<std::byte> staging) noexcept -> bool {
+[[nodiscard]] constexpr auto staging_bytes(std::size_t tokens, std::size_t capacity) -> core::Result<std::size_t, PleError> {
+	constexpr auto limit = core::narrow<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max());
 	constexpr auto per_token = num_heads * Stride;
-	constexpr auto max_tokens = static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max()) / per_token;
-	return tokens <= max_tokens && staging.size() >= tokens * per_token;
+	if (tokens > std::min(capacity, limit) / per_token) { return std::unexpected(PleError{.failure = Failure::DestinationTooSmall}); }
+	return tokens * per_token;
 }
 
 template<std::size_t Stride>
@@ -184,56 +166,52 @@ auto gather_token_fixed(std::span<std::byte const> table, RowIds const& rows,
 	}
 }
 
-template<std::size_t Stride, class Policy>
-[[nodiscard]] auto gather_rows_fixed(Policy const& policy, std::span<std::byte const> table,
-                                     std::span<RowIds const> batch_rows, std::span<std::byte> staging)
+template<std::size_t Stride, class Policy, class Storage>
+[[nodiscard]] auto gather_rows_fixed(Policy&& policy, std::span<std::byte const> table, std::span<RowIds const> rows, Storage& out)
     -> core::Result<std::size_t, PleError> {
 	if (table.size() % Stride != 0) { return std::unexpected(PleError{.failure = Failure::TableSizeMismatch}); }
-	if (!staging_fits<Stride>(batch_rows.size(), staging)) { return std::unexpected(PleError{.failure = Failure::DestinationTooSmall}); }
-	auto const table_rows = table.size() / Stride;
-	if (!batch_rows.empty() && table_rows <= std::numeric_limits<std::uint32_t>::max()) {
-		// Max-reduction lets codegen SIMD-vectorize bounds validation across all 16 heads with zero inner branches.
-		auto max_row = std::uint32_t{0};
-		for (auto const& rows : batch_rows) {
-			for (auto const r : rows) { max_row = std::max(max_row, r); }
-		}
-		if (max_row >= static_cast<std::uint32_t>(table_rows)) { return std::unexpected(PleError{.failure = Failure::RowOutOfRange}); }
+	constexpr auto resizable = requires { out.max_size(); out.resize(std::size_t{}); };
+	auto const capacity = [&] {
+		if constexpr (resizable) { return out.max_size(); }
+		else { return out.size(); }
+	}();
+	auto const bytes = staging_bytes<Stride>(rows.size(), capacity);
+	if (!bytes) { return bytes; }
+	// Validate the entire batch before allocating or writing any destination bytes.
+	auto max_row = std::uint32_t{0};
+	for (auto const& ids : rows) {
+		for (auto const r : ids) { max_row = std::max(max_row, r); }
 	}
-	policy.run(batch_rows.size(), [table, batch_rows, staging](std::size_t idx) {
-		gather_token_fixed<Stride>(table, batch_rows[idx], staging, idx);
+	if (!rows.empty() && max_row >= table.size() / Stride) { return std::unexpected(PleError{.failure = Failure::RowOutOfRange}); }
+	if constexpr (resizable) { out.resize(*bytes); }
+	std::forward<Policy>(policy).share(rows.size(), [table, rows, staging = std::span{out}](std::size_t idx) {
+		gather_token_fixed<Stride>(table, rows[idx], staging, idx);
 	});
-	return batch_rows.size() * num_heads * Stride;
+	return bytes;
 }
 
 template<std::size_t Stride, class Policy>
-[[nodiscard]] auto gather_fixed(Policy const& policy, std::span<std::byte const> table,
+[[nodiscard]] auto gather_fixed(Policy&& policy, std::span<std::byte const> table,
                                 std::span<std::uint32_t const> tokens, PleHistory& history,
                                 std::span<std::byte> staging) -> core::Result<std::size_t, PleError> {
 	if (table.size() < std::size_t{padded_rows} * Stride || table.size() % Stride != 0) {
 		return std::unexpected(PleError{.failure = Failure::TableSizeMismatch});
 	}
-	if (history.prev1 >= vocab_size || history.prev2 >= vocab_size || !all_tokens_valid(tokens)) {
+	if (!all_tokens_valid(history, tokens)) {
 		return std::unexpected(PleError{.failure = Failure::TokenOutOfRange});
 	}
-	if (!staging_fits<Stride>(tokens.size(), staging)) { return std::unexpected(PleError{.failure = Failure::DestinationTooSmall}); }
-	auto const initial = history;
-	policy.run(tokens.size(), [table, tokens, initial, staging](std::size_t idx) {
-		auto const h = history_at(initial, tokens, idx);
-		gather_token_fixed<Stride>(table, hash_triple(tokens[idx], h.prev1, h.prev2), staging, idx);
+	auto const bytes = staging_bytes<Stride>(tokens.size(), staging.size());
+	if (!bytes) { return bytes; }
+	std::forward<Policy>(policy).share(tokens.size(), [table, tokens, history, staging](std::size_t idx) {
+		gather_token_fixed<Stride>(table, hash_at(history, tokens, idx), staging, idx);
 	});
-	history = advance_history(initial, tokens);
-	return tokens.size() * num_heads * Stride;
+	history = history_after(history, tokens);
+	return bytes;
 }
 
 struct SerialPolicy {
 	template<class Fn>
-	auto run(std::size_t n, Fn fn) const -> void { for (auto i = std::size_t{0}; i < n; ++i) { fn(i); } }
-};
-
-struct ParallelPolicy {
-	thread_pool::Pool& pool;
-	template<class Fn>
-	auto run(std::size_t n, Fn fn) const -> void { pool.share(n, std::move(fn)); }
+	auto share(std::size_t n, Fn const& fn) const -> void { for (auto i = std::size_t{0}; i < n; ++i) { fn(i); } }
 };
 
 /** Stateless Layer-2 PLE gather engine borrowing disjoint table and staging storage for one synchronous call. */
@@ -248,7 +226,7 @@ public:
 	}
 	[[nodiscard]] auto gather_rows_parallel(thread_pool::Pool& pool, std::span<std::byte const> table, std::span<RowIds const> rows,
 	                                        std::span<std::byte> out) const -> core::Result<std::size_t, PleError> {
-		return dispatch_stride(format_, [&]<std::size_t S> { return gather_rows_fixed<S>(ParallelPolicy{pool}, table, rows, out); });
+		return dispatch_stride(format_, [&]<std::size_t S> { return gather_rows_fixed<S>(pool, table, rows, out); });
 	}
 	[[nodiscard]] auto gather(std::span<std::byte const> table, std::span<std::uint32_t const> tokens, PleHistory& history,
 	                          std::span<std::byte> out) const -> core::Result<std::size_t, PleError> {
@@ -256,7 +234,7 @@ public:
 	}
 	[[nodiscard]] auto gather_parallel(thread_pool::Pool& pool, std::span<std::byte const> table, std::span<std::uint32_t const> tokens,
 	                                   PleHistory& history, std::span<std::byte> out) const -> core::Result<std::size_t, PleError> {
-		return dispatch_stride(format_, [&]<std::size_t S> { return gather_fixed<S>(ParallelPolicy{pool}, table, tokens, history, out); });
+		return dispatch_stride(format_, [&]<std::size_t S> { return gather_fixed<S>(pool, table, tokens, history, out); });
 	}
 
 private:
@@ -267,9 +245,10 @@ private:
 export [[nodiscard]] auto gather_owned_sender(PleFormat format, std::vector<std::byte> table, std::vector<RowIds> batch_rows) {
 	return exec::from_result<std::vector<std::byte>, PleError>(
 	    [format, owned_table = std::move(table), rows = std::move(batch_rows)] -> core::Result<std::vector<std::byte>, PleError> {
-		    auto staging = std::vector<std::byte>(rows.size() * token_bytes(format));
-		    auto const ok = Prefetcher{format}.gather_rows(owned_table, rows, staging);
-		    return ok ? core::Result<std::vector<std::byte>, PleError>{std::move(staging)} : std::unexpected(ok.error());
+		    auto staging = std::vector<std::byte>{};
+		    auto const ok = dispatch_stride(format, [&]<std::size_t S> { return gather_rows_fixed<S>(SerialPolicy{}, owned_table, rows, staging); });
+		    if (!ok) { return std::unexpected(ok.error()); }
+		    return staging;
 	    });
 }
 

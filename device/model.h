@@ -108,6 +108,7 @@ inline constexpr Count sampled_vocabulary = 248'078;
 inline constexpr Count max_positions = 1'048'576;
 inline constexpr Count bos_token = 248'044;
 inline constexpr Count eos_token = 248'044;
+inline constexpr Count im_end_token = 248'046;
 inline constexpr float rms_eps = 1e-6F;
 
 /** Token mixer kind of a decoder layer. */
@@ -508,10 +509,6 @@ inline constexpr Count max_verify_rows = 8 * df2_block_size;
 // @limitKind derived: maximum drafted tokens accompanying 1 committed anchor row in Solo Wide-64 (64 - 1 = 63).
 inline constexpr Count max_draft_tokens = max_verify_rows - 1;
 // @limitKind provisional
-// @guards Serial Native MTP (blk.40) draft depth versus target verify amortization in multi-stream and prose turns.
-// @measure Measure live 2x RTX 3090 tok/s across k=1..6 on c1 prose and c2..c16 multi-stream batches.
-inline constexpr Count mtp_max_draft_depth = 6;
-// @limitKind provisional
 // @guards Maximum tokens processed in one prefill chunk before recycling per-card scratch buffers.
 // @measure Sweep M_max in {1024, 2048, 4096, 8192} on Linux 2x RTX 3090 + Zagitta/gpu-unlock for peak cold prefill tok/s.
 inline constexpr Count prefill_max_chunk_tokens = 8192;
@@ -524,7 +521,7 @@ static_assert(kv_block_tokens == 64 && kv_block_tokens % idx_compress_ratio == 0
               "every KV block holds 4 MMA M-tiles and whole 4-token compressed indexer blocks");
 static_assert(kv_table_blocks == 16'384);
 static_assert(max_verify_rows == 64 && max_verify_rows >= slots && max_verify_rows % df2_block_size == 0);
-static_assert(max_draft_tokens == 63 && mtp_max_draft_depth >= 1 && mtp_max_draft_depth < max_verify_rows);
+static_assert(max_draft_tokens == 63);
 
 [[nodiscard]] consteval auto routed_expert_bytes_per_card(WeightTier tier, MtpMode mtp) -> Count {
 	Count const moe_layers = layers + (mtp == MtpMode::Included ? mtp_layers : Count{0});
@@ -614,24 +611,25 @@ static_assert(max_draft_tokens == 63 && mtp_max_draft_depth >= 1 && mtp_max_draf
 	return ple_conv_state_len * hc_hidden * 2;
 }
 
-/** Compact DFlash2 W=2,048 sliding-window BF16 KV ring + position ring per card (~10 MiB/card, ~20 MiB across TP2). */
-[[nodiscard]] constexpr auto df2_ring_bytes_per_slot() -> Count {
-	return df2_layers * df2_window * df2_kv_heads * 2 * df2_head_dim * 2 + df2_window * 4;
+[[nodiscard]] constexpr auto idx_k_tail_bytes_per_slot() -> Count {
+	return qsa_layers * idx_compress_ratio * idx_head_dim * 2;
 }
 
-[[nodiscard]] constexpr auto gdn_replay_bytes_per_slot() -> Count {
+// The committed prefix length determines the valid positions in every layer.
+[[nodiscard]] constexpr auto df2_ring_bytes_per_slot() -> Count {
+	return df2_layers * df2_window * df2_kv_heads * 2 * df2_head_dim * 2;
+}
+
+[[nodiscard]] constexpr auto gdn_replay_bytes() -> Count {
 	Count const per_token =
 	    gdn_layers * ((gdn_k_heads_per_card * gdn_head_dim + gdn_v_heads_per_card * gdn_head_dim) * 2 + 2 * gdn_v_heads_per_card * 4);
 	return max_verify_rows * per_token;
 }
 
-/**
- * Persistent per-slot non-KV session state parked atomically in 4-state snapshots:
- * 30-layer GDN recurrent + conv1d(k=4), Layer-2 PLE dilated conv1d(k=4, d=3, state_len=9),
- * and the compact DFlash2 W=2,048 sliding-window KV ring (QSA KV + 4-token Indexer K live in the paged KV blocks).
- */
+// Paged indexer keys cover complete groups only. A resumed prefix also needs its unfinished group's raw keys.
 [[nodiscard]] constexpr auto snapshot_state_bytes_per_slot(GdnStateFormat format) -> Count {
-	return gdn_state_bytes_per_slot(format) + gdn_conv_bytes_per_slot() + ple_conv_bytes_per_slot() + df2_ring_bytes_per_slot();
+	return gdn_state_bytes_per_slot(format) + gdn_conv_bytes_per_slot() + ple_conv_bytes_per_slot() + idx_k_tail_bytes_per_slot() +
+	       df2_ring_bytes_per_slot();
 }
 
 [[nodiscard]] constexpr auto kv_bytes_per_token_per_card(KvFormat format) -> Count {
@@ -645,152 +643,147 @@ static_assert(max_draft_tokens == 63 && mtp_max_draft_depth >= 1 && mtp_max_draf
 
 static_assert(gdn_state_bytes_per_slot(GdnStateFormat::Fp32) == Count{30} * 1024 * 1024, "30 MiB/slot/card FP32 GDN state");
 static_assert(gdn_state_bytes_per_slot(GdnStateFormat::Fp16) == Count{15} * 1024 * 1024, "15 MiB/slot/card FP16 GDN state");
-static_assert(df2_ring_bytes_per_slot() == Count{10} * 1024 * 1024 + df2_window * 4, "10 MiB/card (~20 MiB TP2) DFlash2 W=2048 ring");
+static_assert(df2_ring_bytes_per_slot() == Count{10} * 1024 * 1024, "10 MiB/card DFlash2 W=2048 ring");
 static_assert(kv_bytes_per_token_per_card(KvFormat::Bf16) == Count{10} * 1024, "10 KiB/tok/card lossless BF16 QSA KV");
 static_assert(kv_bytes_per_token_per_card(KvFormat::Fp8E4m3) == Count{5} * 1024, "5 KiB/tok/card software E4M3 FP8 QSA KV");
 static_assert(indexer_k_bytes_per_token_per_card() == 640, "640 B/tok/card compressed indexer K (640 MiB at 1M)");
 
-/** Exact 128-byte-aligned scratch upper bound for the 82-CTA persistent decode/verify megakernel (`qwen4_mega`). */
-[[nodiscard]] consteval auto mega_workspace_upper_bound_bytes() -> Count {
-	constexpr Count M = max_verify_rows;
-	constexpr Count H = hidden;
-	constexpr Count bf16 = 2;
-	constexpr Count f32 = 4;
-	constexpr Count u32 = 4;
-	constexpr Count u64 = 8;
-	constexpr Count nvlink_slots = 2;
-	constexpr Count nvlink_tiles = 8;
-	constexpr Count qsa_kv_splits = 8;
-	constexpr Count lm_head_top_k = 64;
-	constexpr Count qsa_max_compressed_blocks = max_positions / idx_compress_ratio;
+/** 128-byte L2-line-aligned bump allocator for compile-time workspace layouts. */
+struct BumpCursor {
+	Count offset = 0;
 
-	constexpr Array<Count, 51> slices = {{
-	    // HC stream, taps, and PLE staging.
-	    M * hc_hidden * bf16,
-	    M * hc_hidden * bf16,
-	    M * hc_lowrank * bf16,
-	    M * H * bf16,
-	    M * hc_count * f32,
-	    M * H * bf16,
-	    df2_layers * M * H * bf16,
-	    M * H * bf16,
-	    M * hc_hidden * bf16,
-	    M * H * bf16,
-	    M * hc_hidden * bf16,
-	    // Inline NVLink4 one-sided exchange mailboxes and cross-CTA epoch flags.
-	    nvlink_slots * M * H * bf16,
-	    nvlink_slots * M * H * bf16,
-	    nvlink_slots * nvlink_tiles * l2_line_bytes,
-	    sm86_sms * u64,
-	    l2_line_bytes,
-	    // GDN scratch and ReplaySSM commit ring.
-	    gdn_layers * M * gdn_conv_channels_per_card * bf16,
-	    M * gdn_conv_channels_per_card * bf16,
-	    M * gdn_v_heads_per_card * gdn_head_dim * bf16,
-	    M * 2 * gdn_v_heads_per_card * f32,
-	    M * gdn_v_heads_per_card * gdn_head_dim * bf16,
-	    gdn_replay_bytes_per_slot(),
-	    // QSA projections, deterministic top-512 indexer scores/blocks, and Split-KV partials.
-	    M * 2 * qsa_q_heads_per_card * qsa_head_dim * bf16,
-	    M * 2 * qsa_kv_heads_per_card * qsa_head_dim * bf16,
-	    M * idx_q_heads * idx_head_dim * bf16,
-	    M * qsa_max_compressed_blocks * u32,
-	    M * (1 + idx_budget_blocks) * u32,
-	    M * qsa_q_heads_per_card * qsa_kv_splits * (4 + qsa_head_dim) * f32,
-	    M * qsa_q_heads_per_card * qsa_head_dim * bf16,
-	    // Deterministic route-order MoE CSR and expert/shared buffers.
-	    M * top_k_experts * 8,
-	    (num_experts + 1) * u32,
-	    num_experts * u32,
-	    l2_line_bytes,
-	    M * top_k_experts * 8,
-	    M * top_k_experts * moe_inter_per_card * bf16,
-	    M * top_k_experts * moe_inter_per_card * bf16,
-	    M * top_k_experts * moe_inter_per_card * bf16,
-	    M * shared_inter_per_card * bf16,
-	    M * shared_inter_per_card * bf16,
-	    M * shared_inter_per_card * bf16,
-	    M * H * bf16,
-	    M * top_k_experts * H * bf16,
-	    l2_line_bytes,
-	    // 3-plane screened exact TP2 lm_head scratch and 512 B NVLink top-64 merge buffers.
-	    M * vocab_per_card * f32,
-	    M * vocab_per_card * f32,
-	    sm86_sms * M * lm_head_top_k * 8,
-	    M * lm_head_top_k * 8,
-	    M * lm_head_top_k * 8,
-	    M * l2_line_bytes,
-	    M * lm_head_top_k * 8,
-	    M * l2_line_bytes,
-	}};
-
-	Count cursor = 0;
-	for (Count idx = 0; idx < slices.size(); ++idx) {
-		cursor = align_l2_line(cursor) + slices[idx];
+	[[nodiscard]] constexpr auto reserve(Count bytes) -> Count {
+		offset = align_l2_line(offset);
+		Count const start = offset;
+		offset += bytes;
+		return start;
 	}
-	return align_l2_line(cursor);
-}
 
-/** Exact 128-byte-aligned scratch upper bound for chunked prefill up to `m_max` tokens (`qwen4_prefill`). */
-[[nodiscard]] consteval auto prefill_workspace_upper_bound_bytes(Count m_max) -> Count {
-	constexpr Count bf16 = 2;
-	constexpr Count f32 = 4;
-	constexpr Count u32 = 4;
-	constexpr Count u64 = 8;
-	constexpr Count wy_chunk_size = 32;
-	constexpr Count gemm_tile = 128;
-
-	Count const half_m = m_max / 2;
-	Count const wy_chunks = m_max / wy_chunk_size;
-	Count const max_pov_tiles = (m_max / gemm_tile) * (hidden / gemm_tile);
-
-	Array<Count, 14> const slices = {{
-	    m_max * hc_hidden * bf16,
-	    m_max * hidden * bf16,
-	    m_max * hidden * bf16,
-	    m_max * gdn_conv_channels_per_card * bf16,
-	    gdn_v_heads_per_card * wy_chunks * wy_chunk_size * wy_chunk_size * f32,
-	    m_max * gdn_v_heads_per_card * gdn_head_dim * bf16,
-	    m_max * gdn_v_heads_per_card * gdn_head_dim * bf16,
-	    half_m * hidden * bf16,
-	    half_m * hidden * bf16,
-	    half_m * hidden * bf16,
-	    half_m * hidden * bf16,
-	    df2_layers * df2_window * hidden * bf16,
-	    max_pov_tiles * u32,
-	    sm86_sms * u64,
-	}};
-
-	Count cursor = 0;
-	for (Count idx = 0; idx < slices.size(); ++idx) {
-		cursor += align_l2_line(slices[idx]);
+	[[nodiscard]] constexpr auto total_bytes() const -> Count {
+		return align_l2_line(offset);
 	}
-	return cursor;
+};
+
+inline constexpr Count prefill_moe_subchunk_tokens = 2048;
+inline constexpr Count prefill_top_k = 64;
+inline constexpr Count prefill_candidate_bytes = 8;
+
+struct PrefillWorkspaceLayout {
+	struct Slice {
+		Count offset, bytes;
+	};
+	Slice hc_streams, df2_prompt_taps, hc_inj, phase_sync_counter, peer_rx, hidden_rows;
+	Slice hc_norm_scratch, hc_z_scratch, hc_sub_in_f32, ple_v, ple_sig_g;
+	Slice proj_scratch, gdn_z, gdn_a_buf, gdn_b_buf, qsa_k_buf, qsa_v_buf, qsa_idx_qk_buf, qsa_idx_scores_ws;
+	Slice local_out, moe_router_logits, moe_top8_ids, moe_top8_weights, moe_csr_offsets, moe_csr_tile_prefix;
+	Slice moe_csr_rows, moe_gate_buf, moe_up_buf;
+	Slice moe_shared_gate, moe_shared_up, moe_shared_out, moe_slot_out;
+	Slice lm_head_approx, lm_head_upper, lm_head_cta_top64, lm_head_peer_top64;
+	Slice reduction_flags, lm_head_peer_flag;
+	Count total_bytes;
+};
+
+[[nodiscard]] consteval auto make_prefill_workspace() -> PrefillWorkspaceLayout {
+	constexpr Count m = prefill_max_chunk_tokens, bf16 = 2, f32 = 4, u32 = 4;
+	constexpr Count rows = m * hidden * bf16, top = prefill_top_k * prefill_candidate_bytes;
+	PrefillWorkspaceLayout l{};
+	Count cursor = 0;
+	auto reserve = [&](Count bytes) {
+		PrefillWorkspaceLayout::Slice const slice{.offset = cursor, .bytes = align_l2_line(bytes)};
+		cursor += slice.bytes;
+		if (cursor > l.total_bytes) { l.total_bytes = cursor; }
+		return slice;
+	};
+
+	l.hc_streams = reserve(m * hc_hidden * bf16);
+	l.df2_prompt_taps = reserve(df2_layers * df2_window * hidden * bf16);
+	l.hc_inj = reserve(m * hc_count * f32);
+	l.phase_sync_counter = reserve(l2_line_bytes);
+	// A peer may write before this card finishes any of its earlier, stream-ordered phases.
+	l.peer_rx = reserve(rows);
+	l.lm_head_peer_top64 = reserve(top);
+	// HC overwrites the final lane in place. WY and FA2 may reuse its input only after all projections have consumed it.
+	static_assert(hidden == gdn_v_heads_per_card * gdn_head_dim && hidden == qsa_q_heads_per_card * qsa_head_dim);
+	l.hidden_rows = reserve(rows);
+	Count const phase = cursor;
+
+	l.hc_norm_scratch = reserve(m * hc_hidden * bf16);
+	// PLE uses the normalized-row region for its key, with the value and gate live only until HC begins.
+	Count const after_norm = cursor;
+	l.ple_v = reserve(rows);
+	l.ple_sig_g = reserve(m * hc_count * f32);
+	cursor = after_norm;
+	l.hc_sub_in_f32 = reserve(m * hidden * f32);
+	l.hc_z_scratch = reserve(m * hc_lowrank * bf16);
+
+	cursor = phase;
+	static_assert(gdn_conv_channels_per_card == 2 * qsa_q_heads_per_card * qsa_head_dim);
+	l.proj_scratch = reserve(m * gdn_conv_channels_per_card * bf16);
+	Count const after_proj = cursor;
+	l.gdn_z = reserve(rows);
+	l.gdn_a_buf = reserve(m * gdn_v_heads_per_card * bf16);
+	l.gdn_b_buf = reserve(m * gdn_v_heads_per_card * bf16);
+	cursor = after_proj;
+	l.qsa_k_buf = reserve(m * qsa_kv_heads_per_card * qsa_head_dim * bf16);
+	l.qsa_v_buf = reserve(m * qsa_kv_heads_per_card * qsa_head_dim * bf16);
+	l.qsa_idx_qk_buf = reserve(m * (idx_q_heads + idx_kv_heads) * idx_head_dim * bf16);
+	l.qsa_idx_scores_ws = reserve(sm86_sms * (max_positions / idx_compress_ratio) * u32);
+
+	// The output projection starts after WY or FA2. MoE combines its own partial into this same TP2 outbox.
+	cursor = phase;
+	l.local_out = reserve(rows);
+	constexpr Count sub = prefill_moe_subchunk_tokens, pairs = sub * top_k_experts;
+	l.moe_router_logits = reserve(sub * num_experts * bf16);
+	l.moe_top8_ids = reserve(pairs * u32);
+	l.moe_top8_weights = reserve(pairs * f32);
+	l.moe_csr_offsets = reserve((num_experts + 1) * u32);
+	l.moe_csr_tile_prefix = reserve((num_experts + 1) * u32);
+	l.moe_csr_rows = reserve(pairs * u32);
+	l.moe_gate_buf = reserve(pairs * moe_inter_per_card * bf16);
+	l.moe_up_buf = reserve(pairs * moe_inter_per_card * bf16);
+	l.moe_shared_gate = reserve(sub * shared_inter_per_card * bf16);
+	l.moe_shared_up = reserve(sub * shared_inter_per_card * bf16);
+	l.moe_shared_out = reserve(sub * hidden * bf16);
+	l.moe_slot_out = reserve(pairs * hidden * bf16);
+
+	cursor = phase;
+	l.lm_head_approx = reserve(vocab_per_card * f32);
+	l.lm_head_upper = reserve(vocab_per_card * f32);
+	l.lm_head_cta_top64 = reserve(sm86_sms * top);
+
+	// Neither prefill nor decode may overwrite a previous generation between launches.
+	cursor = l.total_bytes;
+	l.reduction_flags = reserve(sm86_sms * u32);
+	l.lm_head_peer_flag = reserve(l2_line_bytes);
+	return l;
 }
 
-/** Per-card workspace budget derived from the tighter of `qwen4_mega` and `qwen4_prefill`, rounded to 2 MiB VMM pages. */
-[[nodiscard]] consteval auto derive_workspace_bytes() -> Count {
-	Count const mega = mega_workspace_upper_bound_bytes();
-	Count const prefill = prefill_workspace_upper_bound_bytes(prefill_max_chunk_tokens);
-	return allocated(mega > prefill ? mega : prefill);
-}
+inline constexpr PrefillWorkspaceLayout prefill_workspace = make_prefill_workspace();
+inline constexpr Count nvlink_slots = 2, nvlink_tiles = 8;
+struct DecodeFlags {
+	Count nvlink_tile_flags, local_tile_ready_flags, cta_phase_epochs, cta_broadcast_epoch, lm_head_peer_flag, end;
+};
 
-// @limitKind derived: max(qwen4_mega scratch ~170.24 MiB, qwen4_prefill M_max=8192 scratch ~440.01 MiB) rounded to 2 MiB VMM pages.
-inline constexpr Count workspace_bytes = derive_workspace_bytes();
-
-static_assert(mega_workspace_upper_bound_bytes() <= workspace_bytes, "qwen4_mega scratch fits derived workspace_bytes");
-static_assert(prefill_workspace_upper_bound_bytes(prefill_max_chunk_tokens) <= workspace_bytes,
-              "qwen4_prefill M_max=8192 scratch fits derived workspace_bytes");
-static_assert(workspace_bytes == allocated(Count{442} * 1024 * 1024),
-              "derived per-card workspace budget rounds 440.01 MiB prefill upper bound to 442 MiB VMM pages");
+// Decode and prefill share their scratch, but an epoch must outlive both schedules.
+inline constexpr auto decode_flags = [] consteval {
+	BumpCursor flags{.offset = prefill_workspace.total_bytes};
+	constexpr Count tiles = nvlink_slots * nvlink_tiles * l2_line_bytes;
+	return DecodeFlags{.nvlink_tile_flags = flags.reserve(tiles), .local_tile_ready_flags = flags.reserve(tiles),
+	                   .cta_phase_epochs = flags.reserve(sm86_sms * sizeof(unsigned long long)),
+	                   .cta_broadcast_epoch = flags.reserve(l2_line_bytes), .lm_head_peer_flag = flags.reserve(l2_line_bytes),
+	                   .end = flags.total_bytes()};
+}();
+inline constexpr Count workspace_bytes = allocated(decode_flags.end);
+static_assert(workspace_bytes == Count{430} * 1024 * 1024, "shared scratch and persistent generations fit 215 VMM pages");
 
 [[nodiscard]] consteval auto vram_budget(VramConfig config) -> VramBudget {
 	Count const routed = routed_expert_bytes_per_card(config.weight_tier, config.mtp);
 	Count const dense = dense_body_bytes_per_card(config.dense_format, config.mtp);
 	Count const head = lm_head_bytes_per_card();
 	Count const df2 = dflash2_bytes_per_card();
-	Count const per_slot_live = snapshot_state_bytes_per_slot(config.gdn_state_format) + gdn_replay_bytes_per_slot();
-	Count const state = allocated(config.slot_count * per_slot_live);
+	// Replay lives once in decode scratch. The typed state layout proves that descriptors and control rows fit the last page.
+	Count const per_slot = snapshot_state_bytes_per_slot(config.gdn_state_format) + kv_table_blocks * sizeof(unsigned);
+	Count const state = allocated(config.slot_count * per_slot + df2_window * hidden * 2 + max_verify_rows * card_mask_words * 8);
 	Count const fixed = routed + dense + head + df2 + state + workspace_bytes + driver_reserve_bytes;
 	Count const free_kv = fixed < card_memory_bytes ? card_memory_bytes - fixed : Count{0};
 
@@ -832,7 +825,7 @@ static_assert(workspace_bytes == allocated(Count{442} * 1024 * 1024),
 	};
 }
 
-/** Per-card VRAM budget using default FP32 GDN recurrent state and native MTP enabled. */
+/** Per-card VRAM budget using default FP32 GDN recurrent state and the MTP weight inventory. */
 [[nodiscard]] consteval auto vram_budget(WeightTier tier, DenseFormat dense, KvFormat kv, Count slot_count) -> VramBudget {
 	return vram_budget(VramConfig{
 	    .weight_tier = tier,

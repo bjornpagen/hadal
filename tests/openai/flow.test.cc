@@ -306,19 +306,6 @@ enum class Departure : std::uint8_t { MidStream, WhileGathering, BeforeAcceptanc
 	return ans && ans->status == 500 && code_of(r, *ans) == "response_too_large" && h->service.engine().cancellations().size() == 1;
 }
 
-[[nodiscard]] auto delta_envelope_bound_is_exact() -> bool {
-	constexpr auto max_u32 = std::numeric_limits<std::uint32_t>::max();
-	constexpr auto max_u64 = std::numeric_limits<std::uint64_t>::max();
-	constexpr auto min_i64 = std::numeric_limits<std::int64_t>::min();
-	auto max_measured = std::size_t{0};
-	for (auto const s : {json::Stream::OutputText, json::Stream::ReasoningText, json::Stream::Arguments, json::Stream::CustomInput}) {
-		max_measured = std::max(max_measured, json::measure(json::TextDelta{.stream = s, .item_id = "ctc_0123456789abcdef0123456789abcdef", .output_index = max_u32, .delta = ""}, max_u64));
-	}
-	for (auto const& d : std::array<json::ChatChunkDelta, 3>{json::ChatReasoningDelta{.text = ""}, json::ChatContentDelta{.text = ""}, json::ChatToolCallArgumentsDelta{.index = max_u32, .arguments = ""}}) {
-		max_measured = std::max(max_measured, json::measure(json::ChatCompletionChunk{.id = "chatcmpl_0123456789abcdef0123456789abcdef", .created = min_i64, .model = openai::model_id, .delta = d}));
-	}
-	return max_measured == openai::max_delta_envelope_bytes && (openai::delta_room * 6) + max_measured <= http::max_event_bytes;
-}
 
 [[nodiscard]] auto hadal_lark_self_contained_hdt1(JsonReader& r) -> bool {
 	auto h_o = serving<small>(quick, Cancels::Answered);
@@ -390,7 +377,6 @@ auto main(int argc, char** argv) -> int {
 	suite.add("departing_client_before_acceptance_cancels", [](t::Context& c) { c.expect(departing_client_cancels_request(Departure::BeforeAcceptance), "pre-accept cancel"); });
 	add_r("overrun_grammar_ends_request", overrun_grammar_ends_request);
 	add_r("outgrown_whole_response_refused", outgrown_whole_response_refused);
-	suite.add("delta_envelope_bound_is_exact", [](t::Context& c) { c.expect(delta_envelope_bound_is_exact(), "delta envelope"); });
 	add_r("hadal_lark_self_contained_hdt1", hadal_lark_self_contained_hdt1);
 	return suite.run(argc, argv);
 }

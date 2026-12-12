@@ -15,20 +15,9 @@ export struct NodeHandle {
 	[[nodiscard]] constexpr auto operator==(NodeHandle const&) const -> bool = default;
 };
 
-struct Resting {
-	std::uint64_t stamp;
-};
-
-struct Pinned {
-	Count slots;
-};
-
-using Use = std::variant<Resting, Pinned>;
-
 struct Snapshot {
 	kv::SnapshotHandle handle;
 	Mark mark;
-	Use use;
 };
 
 /** One block of a cached sequence: full nodes (`size == block_tokens`) may branch; partial nodes end at a snapshot. */
@@ -62,9 +51,7 @@ public:
 	}
 
 	[[nodiscard]] auto get(NodeHandle node) -> Node<G>& { return nodes_.get(node); }
-	[[nodiscard]] auto live(NodeHandle node) const -> bool { return nodes_.try_get(node).has_value(); }
 	[[nodiscard]] auto size() const -> Count { return nodes_.live_count(); }
-	[[nodiscard]] auto handles() const { return nodes_.handles(); }
 
 	[[nodiscard]] auto children(std::optional<NodeHandle> parent) const -> std::span<NodeHandle const> {
 		return parent ? std::span<NodeHandle const>{get(*parent).children} : std::span<NodeHandle const>{roots_};

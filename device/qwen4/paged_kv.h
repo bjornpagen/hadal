@@ -1,7 +1,4 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//
-// Parameterized Qwen4 paged KV + 4-token compressed Indexer K pool (`NumLayers = 10` for trunk QSA, `NumLayers = 1`
-// for native MTP): unified logical->physical block resolution, BF16 and 5-op E4M3FN software FP8 KV load/store.
 #pragma once
 
 #include "prims/fp8_e4m3.h"
@@ -11,10 +8,8 @@ namespace engine::device::qwen4 {
 
 struct KvAddress { unsigned phys_block, in_block; };
 
-template<Count NumLayers>
-struct PagedKvPool {
-	static_assert(NumLayers == model::qsa_layers || NumLayers == model::mtp_layers);
-	static constexpr Count num_layers = NumLayers, head_dim = model::qsa_head_dim, idx_head_dim = model::idx_head_dim;
+struct TrunkPool {
+	static constexpr Count num_layers = model::qsa_layers, head_dim = model::qsa_head_dim, idx_head_dim = model::idx_head_dim;
 	static constexpr Count idx_compress = model::idx_compress_ratio, block_tokens = model::kv_block_tokens, sub_blocks_per_page = block_tokens / idx_compress;
 
 #if defined(__CUDA_ARCH__)
@@ -29,13 +24,6 @@ struct PagedKvPool {
 	                                                                                    unsigned is_v, unsigned in_block) -> Count {
 		constexpr Count vec_bytes = head_dim * (KvFmt == model::KvFormat::Bf16 ? sizeof(prims::Bf16) : Count{1}), lbb = 2U * block_tokens * vec_bytes;
 		return (static_cast<Count>(phys_block) * num_layers + layer) * lbb + (static_cast<Count>(is_v) * block_tokens + in_block) * vec_bytes;
-	}
-
-	[[nodiscard]] __attribute__((device, always_inline)) static auto kv_vec_byte_offset(unsigned phys_block, unsigned layer,
-	                                                                                    unsigned is_v, unsigned in_block,
-	                                                                                    model::KvFormat format) -> Count {
-		return format == model::KvFormat::Bf16 ? kv_vec_byte_offset<model::KvFormat::Bf16>(phys_block, layer, is_v, in_block)
-		                                       : kv_vec_byte_offset<model::KvFormat::Fp8E4m3>(phys_block, layer, is_v, in_block);
 	}
 
 	[[nodiscard]] __attribute__((device, always_inline)) static auto idx_k_elem_offset(unsigned phys_block, unsigned layer,

@@ -6,7 +6,6 @@ import engine.model;
 import engine.sched;
 import engine.sched_world;
 import engine.testing;
-import engine.tokenizer;
 
 namespace {
 
@@ -15,7 +14,6 @@ namespace kv = engine::kv;
 namespace model = engine::model;
 namespace sched = engine::sched;
 namespace t = engine::testing;
-namespace tokenizer = engine::tokenizer;
 namespace world = engine::sched_world;
 
 using core::narrow;
@@ -72,7 +70,7 @@ using Rng = std::mt19937_64;
 }
 
 template<Geometry G, Count VerifyRows>
-[[nodiscard]] auto simulate(tokenizer::Tokenizer const& tok, std::uint64_t seed, Sharing sharing)
+[[nodiscard]] auto simulate(std::uint64_t seed, Sharing sharing)
     -> std::pair<std::optional<std::string>, world::Reached> {
 	auto rng = Rng{seed};
 	auto plans = workload(rng, sharing, G.pool_blocks > 100 ? 90 : 60);
@@ -98,7 +96,7 @@ template<Geometry G, Count VerifyRows>
 			}
 		}
 		auto const len = p.script.prompt.size();
-		auto const res = run.submit(tok, p.script);
+		auto const res = run.submit(p.script);
 		submitted[idx] = true;
 		if (!res) {
 			auto const fits = core::match(
@@ -141,11 +139,11 @@ template<Geometry G, Count VerifyRows>
 }
 
 template<Geometry G, Count VerifyRows>
-[[nodiscard]] auto sweep(t::Context& ctx, tokenizer::Tokenizer const& tok, Sharing sharing, std::uint64_t first, std::uint64_t seeds)
+[[nodiscard]] auto sweep(t::Context& ctx, Sharing sharing, std::uint64_t first, std::uint64_t seeds)
     -> world::Reached {
 	auto total = world::Reached{};
 	for (auto seed = first; seed < first + seeds; ++seed) {
-		auto const [failure, reached] = simulate<G, VerifyRows>(tok, seed, sharing);
+		auto const [failure, reached] = simulate<G, VerifyRows>(seed, sharing);
 		if (failure) {
 			ctx.fail(std::format("seed {} failed: {}", seed, *failure));
 			return total;
@@ -158,30 +156,19 @@ template<Geometry G, Count VerifyRows>
 }
 
 auto main(int argc, char** argv) -> int {
-	auto loaded = std::optional<tokenizer::Tokenizer>{};
 	auto suite = t::Suite{"sched.sim"};
-	auto const add = [&](std::string_view name, auto fn) {
-		suite.add(name, [&, fn](t::Context& ctx) {
-			if (!loaded) {
-				auto res = tokenizer::load();
-				if (!ctx.expect(res.has_value(), "tokenizer loads")) { return; }
-				loaded.emplace(std::move(*res));
-			}
-			fn(ctx, *loaded);
-		});
-	};
 	constexpr auto seeds = std::uint64_t{40};
-	add("roomy_wide64_shared_seeds_0_to_39", [&](t::Context& ctx, tokenizer::Tokenizer const& tok) {
-		auto const r = sweep<roomy, sched::max_verify_rows>(ctx, tok, Sharing::Some, 0, seeds);
+	suite.add("roomy_wide64_shared_seeds_0_to_39", [&](t::Context& ctx) {
+		auto const r = sweep<roomy, sched::max_verify_rows>(ctx, Sharing::Some, 0, seeds);
 		ctx.expect(r.most_live == model::slots && r.shared_cycles > 0 && r.hits > 0 && r.stops > 0 && r.lengths > 0 && r.cancels > 0,
 		           "Wide-64 sweep reached full occupancy and every outcome");
 	});
-	add("roomy_32_rows_shared_seeds_1000_to_1039", [&](t::Context& ctx, tokenizer::Tokenizer const& tok) {
-		std::ignore = sweep<roomy, 32>(ctx, tok, Sharing::Some, 1000, seeds);
+	suite.add("roomy_32_rows_shared_seeds_1000_to_1039", [&](t::Context& ctx) {
+		std::ignore = sweep<roomy, 32>(ctx, Sharing::Some, 1000, seeds);
 	});
-	add("tight_pools_pause_and_end_oversized_seeds_2000_to_3039", [&](t::Context& ctx, tokenizer::Tokenizer const& tok) {
-		auto const wide = sweep<tight, sched::max_verify_rows>(ctx, tok, Sharing::Some, 2000, seeds);
-		auto const alone = sweep<tight, 32>(ctx, tok, Sharing::None, 3000, seeds);
+	suite.add("tight_pools_pause_and_end_oversized_seeds_2000_to_3039", [&](t::Context& ctx) {
+		auto const wide = sweep<tight, sched::max_verify_rows>(ctx, Sharing::Some, 2000, seeds);
+		auto const alone = sweep<tight, 32>(ctx, Sharing::None, 3000, seeds);
 		ctx.expect(wide.pauses > 0 && alone.pauses > 0 && wide.out_of_pool + alone.out_of_pool > 0,
 		           "tight sweeps hit preemption and out-of-pool termination");
 	});

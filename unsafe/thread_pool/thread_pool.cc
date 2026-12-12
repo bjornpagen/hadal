@@ -122,25 +122,28 @@ private:
 	std::vector<std::jthread> threads_;
 };
 
-/** Single dedicated OS thread owning bounded command intake and idle step execution (zero busy-spin when idle). */
-export template<std::movable Cmd>
+export enum class WorkerState : std::uint8_t { Idle, Running, Finished };
+
+/** One owner consumes a bounded batch between work steps. It can stop while waiting for output space. */
+export template<std::movable Cmd, std::size_t Capacity>
 class DedicatedWorker {
+	static_assert(Capacity > 0);
+
 public:
-	template<class ProcessFn, class StepFn>
-	    requires std::move_constructible<ProcessFn> && std::move_constructible<StepFn> &&
-	             std::invocable<ProcessFn&, Cmd> && std::same_as<std::invoke_result_t<StepFn&>, bool>
-	DedicatedWorker(std::size_t max_queue, ProcessFn process_cmd, StepFn step_idle) : max_queue_{max_queue} {
-		core::invariant(max_queue_ > 0);
-		pending_.reserve(max_queue_);
-		thread_ = std::jthread{[this, process = std::move(process_cmd), step = std::move(step_idle)](
-		                           std::stop_token const& stop) mutable {
+	template<std::move_constructible Owner>
+	    requires requires(Owner& owner, std::span<Cmd> commands, std::stop_token const& stop) {
+		    { owner(commands, stop) } -> std::same_as<WorkerState>;
+	    }
+	explicit DedicatedWorker(Owner owner) {
+		pending_.reserve(Capacity);
+		thread_ = std::jthread{[this, run = std::move(owner)](std::stop_token const& stop) mutable {
 			auto batch = std::vector<Cmd>{};
-			batch.reserve(max_queue_);
-			auto has_work = false;
-			for (;;) {
+			batch.reserve(Capacity);
+			auto state = WorkerState::Idle;
+			while (state != WorkerState::Finished) {
 				{
 					auto lock = std::unique_lock{mutex_};
-					if (pending_.empty() && !has_work) {
+					if (pending_.empty() && state == WorkerState::Idle) {
 						wake_.wait(lock, [&] { return stop.stop_requested() || !pending_.empty(); });
 					}
 					if (stop.stop_requested()) {
@@ -148,14 +151,8 @@ public:
 					}
 					batch.swap(pending_);
 				}
-				for (auto& cmd : batch) {
-					std::invoke(process, std::move(cmd));
-				}
+				state = run(std::span{batch}, stop);
 				batch.clear();
-				if (stop.stop_requested()) {
-					return;
-				}
-				has_work = std::invoke(step);
 			}
 		}};
 	}
@@ -173,21 +170,17 @@ public:
 		wake_.notify_one();
 	}
 
-	/** Enqueues one command without blocking on worker execution; returns false if the bounded queue is full. */
-	[[nodiscard]] auto post(Cmd command) -> bool {
+	/** Caller bounds every batch of commands by construction. */
+	auto post(Cmd command) -> void {
 		{
 			auto const lock = std::scoped_lock{mutex_};
-			if (pending_.size() >= max_queue_) {
-				return false;
-			}
+			core::invariant(pending_.size() < Capacity);
 			pending_.push_back(std::move(command));
 		}
 		wake_.notify_one();
-		return true;
 	}
 
 private:
-	std::size_t max_queue_;
 	std::mutex mutex_;
 	std::condition_variable wake_;
 	std::vector<Cmd> pending_;

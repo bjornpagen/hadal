@@ -13,22 +13,16 @@ namespace engine::qwen4_prefill {
 
 namespace dp = engine::device::qwen4_prefill;
 
-export using dp::BufferSlice, dp::D3HandoffParams, dp::D3Phase, dp::D3StateLayout, dp::EpilogueKind, dp::GdnWyParams, dp::GemmDims,
-    dp::GemmOp, dp::HcInjectMode, dp::MoeProjKind, dp::PleStorageFormat, dp::PovHalf, dp::PrefillEmbedParams, dp::PrefillGdnAbParams,
-    dp::PrefillHcInjectParams, dp::PrefillHcLaneParams, dp::PrefillHcNormParams, dp::PrefillHcZParams, dp::PrefillLmHeadException,
-    dp::PrefillLmHeadParams, dp::PrefillLmHeadRowMeta, dp::PrefillMode, dp::PrefillMoeCombineParams, dp::PrefillMoeGroupedParams,
-    dp::PrefillMoeRouteParams, dp::PrefillParams, dp::PrefillPleParams, dp::PrefillSwigluParams, dp::PrefillWorkspaceLayout,
-    dp::QsaFa2Params, dp::ResidualSlot, dp::align_up, dp::cache_line_bytes, dp::d3_min_prompt_tokens, dp::d3_state_layout,
-    dp::default_max_chunk_tokens, dp::fa2_kv_tile, dp::fa2_q_rows, dp::fa2_sparse_row_batch, dp::gemm_dims, dp::gemm_k_tile,
-    dp::gemm_m_tile, dp::gemm_n_tile, dp::gemm_stages, dp::lm_head_top_k, dp::make_d3_state_layout, dp::make_workspace_layout,
-    dp::moe_grouped_m_tile, dp::moe_max_subchunk_tokens, dp::pov_min_tokens, dp::prefill_workspace, dp::qsa_max_compressed_blocks,
-    dp::wy_chunk_size;
+export using dp::GdnWyParams, dp::GemmOp, dp::HcInjectMode, dp::MoeProjKind, dp::PleStorageFormat, dp::PrefillEmbedParams,
+    dp::PrefillGdnAbParams, dp::PrefillHcInjectParams, dp::PrefillHcLaneParams, dp::PrefillHcNormParams, dp::PrefillHcZParams,
+    dp::PrefillLmHeadParams, dp::PrefillMoeCombineParams, dp::PrefillMoeGroupedParams, dp::PrefillMoeRouteParams, dp::PrefillParams,
+    dp::PrefillPleParams, dp::PrefillSwigluParams, dp::QsaFa2Params, dp::default_max_chunk_tokens, dp::lm_head_top_k,
+    dp::moe_max_subchunk_tokens, dp::prefill_workspace;
 
 export inline constexpr std::uint32_t prefill_grid_blocks = static_cast<std::uint32_t>(device::prims::sm86.sms),
-                                      prefill_gemm_grid_blocks = prefill_grid_blocks, prefill_qsa_fa2_grid_blocks = prefill_grid_blocks,
-                                      prefill_d3_handoff_grid_blocks = prefill_grid_blocks,
                                       prefill_gdn_wy_grid_blocks = static_cast<std::uint32_t>(model::gdn_k_heads_per_card),
                                       prefill_ple_conv_grid_blocks = static_cast<std::uint32_t>(model::hc_hidden / 256);
+static_assert(prefill_grid_blocks == model::sm86_sms);
 constexpr char qwen4_prefill_text[] = {
 #embed "qwen4_prefill.ptx" suffix(, '\0')
 };
@@ -37,14 +31,13 @@ static_assert(image.header == ptx::abi.header, "every image shares the engine's 
 template<driver::Symbol Entry, std::uint32_t Blocks, driver::Residency Mode, driver::Wire Params>
 using Spec = driver::KernelSpec<&image, Entry, driver::grid_1d(Blocks), Mode, Params>;
 using enum driver::Residency;
-export using PrefillMoeGroupedNvFp4Kernel = Spec<"hadal_prefill_moe_grouped_nvfp4", prefill_gemm_grid_blocks, Ordinary, PrefillMoeGroupedParams>;
-export using PrefillMoeGroupedFp8Kernel = Spec<"hadal_prefill_moe_grouped_fp8", prefill_gemm_grid_blocks, Ordinary, PrefillMoeGroupedParams>;
-export using PrefillGemmInt8Kernel = Spec<"hadal_prefill_gemm_int8", prefill_gemm_grid_blocks, CoResident, PrefillParams>;
-export using PrefillGemmBf16Kernel = Spec<"hadal_prefill_gemm_bf16", prefill_gemm_grid_blocks, CoResident, PrefillParams>;
+export using PrefillMoeGroupedNvFp4Kernel = Spec<"hadal_prefill_moe_grouped_nvfp4", prefill_grid_blocks, Ordinary, PrefillMoeGroupedParams>;
+export using PrefillMoeGroupedFp8Kernel = Spec<"hadal_prefill_moe_grouped_fp8", prefill_grid_blocks, Ordinary, PrefillMoeGroupedParams>;
+export using PrefillGemmInt8Kernel = Spec<"hadal_prefill_gemm_int8", prefill_grid_blocks, Ordinary, PrefillParams>;
+export using PrefillGemmBf16Kernel = Spec<"hadal_prefill_gemm_bf16", prefill_grid_blocks, Ordinary, PrefillParams>;
 export using PrefillGdnWyKernel = Spec<"hadal_prefill_gdn_wy", prefill_gdn_wy_grid_blocks, Ordinary, GdnWyParams>;
-export using PrefillQsaFa2Bf16KvKernel = Spec<"hadal_prefill_qsa_fa2_bf16kv", prefill_qsa_fa2_grid_blocks, CoResident, QsaFa2Params>;
-export using PrefillQsaFa2Fp8KvKernel = Spec<"hadal_prefill_qsa_fa2_fp8kv", prefill_qsa_fa2_grid_blocks, CoResident, QsaFa2Params>;
-export using PrefillD3HandoffKernel = Spec<"hadal_prefill_d3_handoff", prefill_d3_handoff_grid_blocks, CoResident, D3HandoffParams>;
+export using PrefillQsaFa2Bf16KvKernel = Spec<"hadal_prefill_qsa_fa2_bf16kv", prefill_grid_blocks, CoResident, QsaFa2Params>;
+export using PrefillQsaFa2Fp8KvKernel = Spec<"hadal_prefill_qsa_fa2_fp8kv", prefill_grid_blocks, CoResident, QsaFa2Params>;
 export using PrefillEmbedHcInitKernel = Spec<"hadal_prefill_embed_hc_init", prefill_grid_blocks, Ordinary, PrefillEmbedParams>;
 export using PrefillHcPreNormKernel = Spec<"hadal_prefill_hc_pre_norm", prefill_grid_blocks, Ordinary, PrefillHcNormParams>;
 export using PrefillHcZSiluKernel = Spec<"hadal_prefill_hc_z_silu", prefill_grid_blocks, Ordinary, PrefillHcZParams>;
@@ -61,7 +54,7 @@ export using PrefillLmHeadLastKernel = Spec<"hadal_prefill_lm_head_last", prefil
 
 export using PrefillProgram =
     driver::Program<PrefillMoeGroupedNvFp4Kernel, PrefillMoeGroupedFp8Kernel, PrefillGemmInt8Kernel, PrefillGemmBf16Kernel,
-                    PrefillGdnWyKernel, PrefillQsaFa2Bf16KvKernel, PrefillQsaFa2Fp8KvKernel, PrefillD3HandoffKernel,
+                    PrefillGdnWyKernel, PrefillQsaFa2Bf16KvKernel, PrefillQsaFa2Fp8KvKernel,
                     PrefillEmbedHcInitKernel, PrefillHcPreNormKernel, PrefillHcZSiluKernel, PrefillHcAccumLaneKernel,
                     PrefillHcPostInjectKernel, PrefillPleUnpackKernel, PrefillPleGateNormKernel, PrefillPleConvKernel,
                     PrefillGdnAbKernel, PrefillMoeRouteCsrKernel, PrefillSwigluKernel, PrefillMoeCombineKernel,
@@ -79,7 +72,6 @@ export inline constexpr auto launch_gemm_bf16 = driver::launcher<PrefillGemmBf16
 export inline constexpr auto launch_gdn_wy = driver::launcher<PrefillGdnWyKernel>;
 export inline constexpr auto launch_qsa_fa2_bf16kv = driver::launcher<PrefillQsaFa2Bf16KvKernel>;
 export inline constexpr auto launch_qsa_fa2_fp8kv = driver::launcher<PrefillQsaFa2Fp8KvKernel>;
-export inline constexpr auto launch_d3_handoff = driver::launcher<PrefillD3HandoffKernel>;
 export inline constexpr auto launch_embed_hc_init = driver::launcher<PrefillEmbedHcInitKernel>;
 export inline constexpr auto launch_hc_pre_norm = driver::launcher<PrefillHcPreNormKernel>;
 export inline constexpr auto launch_hc_z_silu = driver::launcher<PrefillHcZSiluKernel>;

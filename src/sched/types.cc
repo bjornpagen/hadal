@@ -132,6 +132,8 @@ export struct Finished {
 
 export using Event = std::variant<Admitted, Generated, Paused, Finished>;
 
+static_assert(model::im_end_token == tokenizer::id(tokenizer::Added::im_end) && model::eos_token == tokenizer::id(tokenizer::Added::endoftext));
+
 export [[nodiscard]] constexpr auto ends_turn(Token token) -> bool {
 	return token == tokenizer::id(tokenizer::Added::im_end) || token == tokenizer::id(tokenizer::Added::endoftext);
 }
@@ -189,11 +191,10 @@ export struct Facts {
 	[[nodiscard]] constexpr auto operator==(Facts const&) const -> bool = default;
 };
 
-// @limitKind derived: mirrors `model::max_verify_rows` (64), `model::max_draft_tokens` (63), and Solo Wide-64 row cap.
+// @limitKind derived: every verification group contains one anchor.
 export inline constexpr Count max_verify_rows = model::max_verify_rows;
 export inline constexpr Count max_draft_depth = model::max_draft_tokens;
-export inline constexpr Count max_row_tokens = max_verify_rows;
-static_assert(max_verify_rows == 64 && max_draft_depth == 63 && max_row_tokens == 64);
+static_assert(max_verify_rows == 1 + max_draft_depth);
 
 export [[nodiscard]] constexpr auto max_drafts_per_slot(Count live, Count verify_budget) -> Count {
 	core::invariant(live >= 1 && live <= model::slots && verify_budget >= live && verify_budget <= max_verify_rows);
@@ -255,14 +256,11 @@ export struct Both {
 export using Cycle = std::variant<Batch, Chunk, Both>;
 
 export struct Accepted {
-	std::array<Token, max_row_tokens> tokens;
-	Count count;
+	std::vector<Token> tokens;
+	Count drafted_count;
+	Count accepted_drafts;
 
-	[[nodiscard]] auto view() const -> std::span<Token const> {
-		core::invariant(count <= max_row_tokens);
-		return std::span{tokens}.first(count);
-	}
-	[[nodiscard]] constexpr auto operator==(Accepted const&) const -> bool = default;
+	[[nodiscard]] auto operator==(Accepted const&) const -> bool = default;
 };
 
 export struct BatchDone {

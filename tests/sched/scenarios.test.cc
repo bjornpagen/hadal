@@ -77,13 +77,13 @@ template<class W>
 	return total;
 }
 
-auto shared_prefix_prefills_once(t::Context& ctx, tokenizer::Tokenizer const& tokens) -> void {
+auto shared_prefix_prefills_once(t::Context& ctx) -> void {
 	auto run = World<roomy>{1, world::Waits::Possible};
 	auto const sys = distinct(100, 40);
 	for (auto i = Count{0}; i < 3; ++i) {
 		auto prompt = sys;
 		prompt.append_range(distinct(500 + (i * 50), 10));
-		if (!ctx.expect(run.submit(tokens, script(std::move(prompt), {.system_end = 40}, 5, i)).has_value(), "submit")) { return; }
+		if (!ctx.expect(run.submit(script(std::move(prompt), {.system_end = 40}, 5, i)).has_value(), "submit")) { return; }
 	}
 	ctx.expect(drain(run) && !run.failure(), "drains cleanly");
 	auto const adm = admissions(run);
@@ -91,34 +91,34 @@ auto shared_prefix_prefills_once(t::Context& ctx, tokenizer::Tokenizer const& to
 	           "shared 40-token prefix prefilled once");
 }
 
-auto unshared_prompts_prefill_separately(t::Context& ctx, tokenizer::Tokenizer const& tokens) -> void {
+auto unshared_prompts_prefill_separately(t::Context& ctx) -> void {
 	auto run = World<roomy>{2, world::Waits::Possible};
 	for (auto i = Count{0}; i < 3; ++i) {
 		auto prompt = distinct(100 + (i * 7), 40);
 		prompt.append_range(distinct(500 + (i * 50), 10));
-		if (!ctx.expect(run.submit(tokens, script(std::move(prompt), {.system_end = 40}, 5, i)).has_value(), "submit")) { return; }
+		if (!ctx.expect(run.submit(script(std::move(prompt), {.system_end = 40}, 5, i)).has_value(), "submit")) { return; }
 	}
 	ctx.expect(drain(run) && !run.failure() && prefilled_below(run, 40, 0) == 120, "unshared prompts prefill separately");
 }
 
-auto cache_gives_way_before_requests(t::Context& ctx, tokenizer::Tokenizer const& tokens) -> void {
+auto cache_gives_way_before_requests(t::Context& ctx) -> void {
 	auto run = World<snug>{3, world::Waits::Possible};
 	for (auto i = Count{0}; i < 4; ++i) {
-		if (!ctx.expect(run.submit(tokens, script(distinct(200 + (i * 60), 30), {}, 4, i)).has_value() && drain(run), "seed")) { return; }
+		if (!ctx.expect(run.submit(script(distinct(200 + (i * 60), 30), {}, 4, i)).has_value() && drain(run), "seed")) { return; }
 	}
 	auto const cached = run.scheduler().cache().entries().size();
 	auto const free = run.scheduler().pool().free_blocks();
 	for (auto i = Count{0}; i < 2; ++i) {
-		if (!ctx.expect(run.submit(tokens, script(distinct(600 + (i * 80), 40), {}, 30, 10 + i)).has_value(), "submit")) { return; }
+		if (!ctx.expect(run.submit(script(distinct(600 + (i * 80), 40), {}, 30, 10 + i)).has_value(), "submit")) { return; }
 	}
 	ctx.expect(drain(run) && !run.failure() && free < 2 * model::divide_up(71, snug.block_tokens) && cached > 0 && pauses(run) == 0,
 	           "cache yields blocks before any running request pauses");
 }
 
-auto latest_request_pauses_and_resumes(t::Context& ctx, tokenizer::Tokenizer const& tokens) -> void {
+auto latest_request_pauses_and_resumes(t::Context& ctx) -> void {
 	auto run = World<snug>{4, world::Waits::Impossible};
 	for (auto i = Count{0}; i < 3; ++i) {
-		auto const sub = run.submit(tokens, script(distinct(100 + (i * 90), 24), {}, 130, 20 + i));
+		auto const sub = run.submit(script(distinct(100 + (i * 90), 24), {}, 130, 20 + i));
 		if (!ctx.expect(sub.has_value(), "submit")) { return; }
 		run.set_draft_depth(sub->request, 4);
 	}
@@ -130,11 +130,11 @@ auto latest_request_pauses_and_resumes(t::Context& ctx, tokenizer::Tokenizer con
 	ctx.expect(pauses(run) > 0 && finished == 3, "preempted request pauses and all 3 finish");
 }
 
-auto queued_cancel_leaves(t::Context& ctx, tokenizer::Tokenizer const& tokens) -> void {
+auto queued_cancel_leaves(t::Context& ctx) -> void {
 	auto run = World<roomy>{5, world::Waits::Impossible};
 	auto last = sched::RequestHandle{};
 	for (auto i = Count{0}; i <= model::slots; ++i) {
-		auto const sub = run.submit(tokens, script(distinct(100 + (i * 37), 8), {}, 50, i));
+		auto const sub = run.submit(script(distinct(100 + (i * 37), 8), {}, 50, i));
 		if (!ctx.expect(sub.has_value(), "submit")) { return; }
 		last = sub->request;
 	}
@@ -148,10 +148,10 @@ auto queued_cancel_leaves(t::Context& ctx, tokenizer::Tokenizer const& tokens) -
 	           "queued cancelled request leaves never admitted");
 }
 
-auto running_cancel_releases_at_boundary(t::Context& ctx, tokenizer::Tokenizer const& tokens) -> void {
+auto running_cancel_releases_at_boundary(t::Context& ctx) -> void {
 	auto run = World<roomy>{6, world::Waits::Possible};
 	auto const prompt = distinct(300, 20);
-	auto const sub = run.submit(tokens, script(prompt, {}, 60, 7));
+	auto const sub = run.submit(script(prompt, {}, 60, 7));
 	if (!ctx.expect(sub.has_value(), "submit")) { return; }
 	for (auto r = 0; r < 6; ++r) { if (!ctx.expect(run.step(), "step")) { return; } }
 	if (!ctx.expect(run.plan(), "plan")) { return; }
@@ -174,9 +174,9 @@ auto running_cancel_releases_at_boundary(t::Context& ctx, tokenizer::Tokenizer c
 	           "in-flight cancel settles to Vacant and caches reported prefix");
 }
 
-auto forks_share_stored_response(t::Context& ctx, tokenizer::Tokenizer const& tokens) -> void {
+auto forks_share_stored_response(t::Context& ctx) -> void {
 	auto run = World<roomy>{10, world::Waits::Possible};
-	if (!ctx.expect(run.submit(tokens, script(distinct(40, 30), {}, 7, 99)).has_value() && drain(run), "initial")) { return; }
+	if (!ctx.expect(run.submit(script(distinct(40, 30), {}, 7, 99)).has_value() && drain(run), "initial")) { return; }
 	auto const ended = core::alternative<sched::Finished>(run.events().back());
 	auto const trunc = ended ? core::alternative<sched::Truncated>(ended->ending) : std::nullopt;
 	if (!trunc) { ctx.expect(false, "Truncated"); return; }
@@ -189,7 +189,7 @@ auto forks_share_stored_response(t::Context& ctx, tokenizer::Tokenizer const& to
 	for (auto i = Count{0}; i < forks; ++i) {
 		auto prompt = stored;
 		prompt.append_range(distinct(700 + (i * 11), 5));
-		if (!ctx.expect(run.submit(tokens, script(std::move(prompt), {}, 3, 200 + i)).has_value(), "submit fork")) { return; }
+		if (!ctx.expect(run.submit(script(std::move(prompt), {}, 3, 200 + i)).has_value(), "submit fork")) { return; }
 	}
 	if (!ctx.expect(run.plan(), "plan forks")) { return; }
 	auto const& pool = run.scheduler().pool();
@@ -213,21 +213,11 @@ auto forks_share_stored_response(t::Context& ctx, tokenizer::Tokenizer const& to
 	           "all forks resume at closed length with zero re-prefill");
 }
 
-auto stopped_turn_kept_for_replay(t::Context& ctx, tokenizer::Tokenizer const& tokens) -> void {
-	auto run = World<roomy>{9, world::Waits::Possible};
-	auto prompt = std::vector<Token>{tokenizer::id(tokenizer::Added::im_start)};
-	prompt.append_range(distinct(10, 12));
-	auto stopping = world::Script{.prompt = prompt, .marks = {}, .limit = sched::AtMost{.tokens = 10}, .stream = 3, .rarity = 1};
-	ctx.expect(run.submit(tokens, std::move(stopping)).has_value() && run.submit(tokens, script(prompt, {}, 2, 4)).has_value() &&
-	               drain(run) && !run.failure() && run.scheduler().replay().pending() == 1,
-	           "stopped turn kept for replay, truncated not");
-}
-
-auto refusals(t::Context& ctx, tokenizer::Tokenizer const& tokens) -> void {
+auto refusals(t::Context& ctx) -> void {
 	auto scheduler = std::make_unique<sched::BasicScheduler<roomy, sched::max_verify_rows, small>>(model::KvFormat::Bf16);
 	auto const most = sched::room<roomy>(1);
 	auto const submit = [&](Count len, sched::Limit lim) {
-		return scheduler->submit(tokens, {.prompt = distinct(0, len), .marks = {}, .sampling = {}, .limit = lim});
+		return scheduler->submit({.prompt = distinct(0, len), .marks = {}, .sampling = {}, .limit = lim});
 	};
 	auto const too_long = submit(most + 1, sched::UntilContextFull{});
 	auto const too_many = submit(1, sched::AtMost{.tokens = most + 1});
@@ -245,11 +235,11 @@ auto refusals(t::Context& ctx, tokenizer::Tokenizer const& tokens) -> void {
 	           "full request table refuses with Transient Full at 128");
 }
 
-auto solo_wide64_and_adaptive_draft_depths(t::Context& ctx, tokenizer::Tokenizer const& tokens) -> void {
+auto solo_wide64_and_adaptive_draft_depths(t::Context& ctx) -> void {
 	constexpr auto wide_geom =
 	    Geometry{.block_tokens = 4, .pool_blocks = 512, .table_blocks = 128, .snapshot_blocks = 2, .snapshot_capacity = 24};
 	auto run = World<wide_geom>{42, world::Waits::Impossible};
-	auto const solo = run.submit(tokens, script(distinct(10, 8), {}, 200, 1));
+	auto const solo = run.submit(script(distinct(10, 8), {}, 200, 1));
 	if (!ctx.expect(solo.has_value(), "solo submit")) { return; }
 	while (run.plan()) {
 		if (auto const& f = run.in_flight(); f) {
@@ -272,7 +262,7 @@ auto solo_wide64_and_adaptive_draft_depths(t::Context& ctx, tokenizer::Tokenizer
 	}
 	run.set_draft_depth(solo->request, 0);
 	for (auto const [i, want] : std::views::enumerate(std::array<Count, 3>{6, 7, 63})) {
-		auto const sub = run.submit(tokens, script(distinct(100 + (narrow<Count>(i) * 50), 8), {}, 150, 10 + narrow<Count>(i)));
+		auto const sub = run.submit(script(distinct(100 + (narrow<Count>(i) * 50), 8), {}, 150, 10 + narrow<Count>(i)));
 		if (!ctx.expect(sub.has_value(), "submit")) { return; }
 		run.set_draft_depth(sub->request, want);
 	}
@@ -291,50 +281,38 @@ auto solo_wide64_and_adaptive_draft_depths(t::Context& ctx, tokenizer::Tokenizer
 	ctx.expect(saw_four && drain(run) && !run.failure(), "c=4 Wide-64 drained cleanly");
 }
 
-auto replay_divergence_recovers_snapshot_before_mismatch(t::Context& ctx, tokenizer::Tokenizer const& tokens) -> void {
+auto edited_turn_keeps_exact_prefix(t::Context& ctx) -> void {
 	for (auto const fmt : {model::KvFormat::Bf16, model::KvFormat::Fp8E4m3}) {
 		auto run = World<roomy>{99, world::Waits::Possible, fmt};
 		auto turn1_prompt = distinct(10, 20);
 		turn1_prompt.push_back(tokenizer::id(tokenizer::Added::im_start));
 		turn1_prompt.append_range(distinct(60, 5));
 		auto turn1 = world::Script{.prompt = turn1_prompt, .marks = {.system_end = 16, .generation_start = 20}, .limit = sched::AtMost{.tokens = 10}, .stream = 3, .rarity = 1};
-		if (!ctx.expect(run.submit(tokens, std::move(turn1)).has_value() && drain(run), "Turn 1")) { return; }
-		ctx.expect(run.scheduler().replay().pending() == 1 && run.scheduler().cache().kv_format() == fmt, "pending replay + active KvFormat");
+		if (!ctx.expect(run.submit(std::move(turn1)).has_value() && drain(run), "Turn 1")) { return; }
+		ctx.expect(run.scheduler().cache().kv_format() == fmt, "active KvFormat");
 		auto turn2 = turn1_prompt;
 		turn2.append_range(distinct(300, 4));
 		turn2.push_back(tokenizer::id(tokenizer::Added::im_end));
 		turn2.append_range(distinct(400, 5));
-		if (!ctx.expect(run.submit(tokens, script(std::move(turn2), {.system_end = 16, .generation_start = 20}, 4, 88)).has_value() && drain(run), "Turn 2")) { return; }
+		if (!ctx.expect(run.submit(script(std::move(turn2), {.system_end = 16, .generation_start = 20}, 4, 88)).has_value() && drain(run), "Turn 2")) { return; }
 		auto const adm = admissions(run);
-		ctx.expect(adm.size() == 2 && adm[1].cached == turn1_prompt.size() - 1 && !run.failure(), "recovers PromptEnd strictly < divergence X");
+		ctx.expect(adm.size() == 2 && adm[1].cached == turn1_prompt.size() && !run.failure(), "all tokens before the first edit are reusable");
 	}
 }
 
 }
 
 auto main(int argc, char** argv) -> int {
-	auto loaded = std::optional<tokenizer::Tokenizer>{};
 	auto suite = t::Suite{"sched.scenarios"};
-	auto const add = [&](std::string_view name, auto fn) {
-		suite.add(name, [&, fn](t::Context& ctx) {
-			if (!loaded) {
-				auto res = tokenizer::load();
-				if (!ctx.expect(res.has_value(), "tokenizer loads")) { return; }
-				loaded.emplace(std::move(*res));
-			}
-			fn(ctx, *loaded);
-		});
-	};
-	add("shared_prefix_prefills_once", shared_prefix_prefills_once);
-	add("unshared_prompts_prefill_separately", unshared_prompts_prefill_separately);
-	add("cache_gives_way_before_requests", cache_gives_way_before_requests);
-	add("latest_request_pauses_and_resumes", latest_request_pauses_and_resumes);
-	add("queued_cancel_leaves", queued_cancel_leaves);
-	add("running_cancel_releases_at_boundary", running_cancel_releases_at_boundary);
-	add("forks_share_stored_response", forks_share_stored_response);
-	add("stopped_turn_kept_for_replay", stopped_turn_kept_for_replay);
-	add("refusals_by_kind", refusals);
-	add("solo_wide64_and_adaptive_draft_depths", solo_wide64_and_adaptive_draft_depths);
-	add("replay_divergence_recovers_snapshot_before_mismatch", replay_divergence_recovers_snapshot_before_mismatch);
+	suite.add("shared_prefix_prefills_once", shared_prefix_prefills_once);
+	suite.add("unshared_prompts_prefill_separately", unshared_prompts_prefill_separately);
+	suite.add("cache_gives_way_before_requests", cache_gives_way_before_requests);
+	suite.add("latest_request_pauses_and_resumes", latest_request_pauses_and_resumes);
+	suite.add("queued_cancel_leaves", queued_cancel_leaves);
+	suite.add("running_cancel_releases_at_boundary", running_cancel_releases_at_boundary);
+	suite.add("forks_share_stored_response", forks_share_stored_response);
+	suite.add("refusals_by_kind", refusals);
+	suite.add("solo_wide64_and_adaptive_draft_depths", solo_wide64_and_adaptive_draft_depths);
+	suite.add("edited_turn_keeps_exact_prefix", edited_turn_keeps_exact_prefix);
 	return suite.run(argc, argv);
 }

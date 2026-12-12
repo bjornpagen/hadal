@@ -61,7 +61,19 @@ export struct CardSlice {
 export struct ExpectedBakedEntry {
 	std::uint64_t name_hash;
 	TensorKind kind;
+	std::size_t rows;
+	std::size_t cols;
+	std::size_t bytes;
 	[[nodiscard]] constexpr auto operator==(ExpectedBakedEntry const&) const -> bool = default;
+
+	[[nodiscard]] constexpr auto matches(TensorEntry const& entry) const -> bool {
+		if (kind != entry.kind || rows != entry.rows) { return false; }
+		// The metadata wire field counts escapes in the projection, at most one per weight.
+		if (kind == TensorKind::LmHeadMeta) {
+			return entry.cols <= rows * cols && entry.bytes == bytes + entry.cols * sizeof(model::LmHeadException);
+		}
+		return cols == entry.cols && bytes == entry.bytes;
+	}
 };
 
 export struct ShardPlan {
@@ -275,13 +287,14 @@ static_assert(expected_tensor_count(WeightTier::TierB_OfficialFp8, PleFormat::Fp
 static_assert(expected_tensor_count(WeightTier::TierB_OfficialFp8, PleFormat::Fp8E4m3, DraftInclusion::WithMtpAndDflash2) == 64'109);
 static_assert(expected_tensor_count(WeightTier::TierB_OfficialFp8, PleFormat::Fp8E4m3, DraftInclusion::CoreOnly) == 62'463);
 
-/** Builds the exact Hugging Face Qwen4-35B-A3B checkpoint tensor inventory for the chosen precision tier and drafter set. */
-export [[nodiscard]] auto expected_inventory(WeightTier tier, DenseFormat dense_format, PleFormat ple_format, DraftInclusion drafts)
+enum class Inventory : std::uint8_t { Checkpoint, Baked };
+
+template<Inventory Form>
+[[nodiscard]] auto tensor_specs(WeightTier tier, DenseFormat dense_format, PleFormat ple_format, DraftInclusion drafts)
     -> std::vector<TensorSpec> {
-	auto const expected_count = expected_tensor_count(tier, ple_format, drafts);
 	auto const hc_mixer = std::span<TensorTemplate const>{hc_block_templates}.first(hc_mixer_count);
 	auto out = std::vector<TensorSpec>{};
-	out.reserve(expected_count);
+	if constexpr (Form == Inventory::Checkpoint) { out.reserve(expected_tensor_count(tier, ple_format, drafts)); }
 	push_spec(out, std::string{host_embed_tokens_name}, Dtype::Bf16, {model::vocab, model::hidden}, Placement::HostPinned, TensorKind::Bf16Raw);
 	append_templates(out, "model.language_model.hyper_connection_mixer.", hc_mixer, dense_format);
 	push_spec(out, "lm_head.weight", Dtype::Bf16, {model::vocab, model::hidden}, Placement::SplitRows, TensorKind::LmHeadPlaneHi4);
@@ -302,7 +315,8 @@ export [[nodiscard]] auto expected_inventory(WeightTier tier, DenseFormat dense_
 		append_templates(out, std::format("{}mlp_hyper_connection.", prefix), hc_block_templates, dense_format);
 		append_templates(out, prefix, kind == LayerKind::Qsa ? std::span<TensorTemplate const>{qsa_templates} : gdn_templates, dense_format);
 		append_templates(out, prefix, moe_shared_templates, dense_format);
-		append_routed_experts(out, prefix, tier, layout);
+		// Each baked projection already groups the experts, so its directory never needs the individual source names.
+		if constexpr (Form == Inventory::Checkpoint) { append_routed_experts(out, prefix, tier, layout); }
 	};
 	for (auto layer = std::uint32_t{0}; layer < model::layers; ++layer) {
 		append_block(std::format("model.language_model.layers.{}.", layer), layer_kind(layer), ExpertLayout::SplitPerExpert);
@@ -318,42 +332,65 @@ export [[nodiscard]] auto expected_inventory(WeightTier tier, DenseFormat dense_
 			append_templates(out, std::format("layers.{}.", layer), df2_layer_templates, dense_format);
 		}
 	}
-	core::invariant(out.size() == expected_count);
+	return out;
+}
+
+export [[nodiscard]] auto expected_inventory(WeightTier tier, DenseFormat dense_format, PleFormat ple_format, DraftInclusion drafts)
+    -> std::vector<TensorSpec> {
+	auto out = tensor_specs<Inventory::Checkpoint>(tier, dense_format, ple_format, drafts);
+	core::invariant(out.size() == expected_tensor_count(tier, ple_format, drafts));
 	return out;
 }
 
 export [[nodiscard]] auto is_routed_expert_source(std::string_view name) -> bool { return name.find(".mlp.experts.") != std::string_view::npos; }
 
+[[nodiscard]] auto slice_for_card(TensorSpec const& spec, Card card) -> core::Result<CardSlice, BakeError>;
+
 /** Exact canonical directory entries written into one GPU card's `"QW4I"` file (`card0` or `card1`). */
 export [[nodiscard]] auto expected_baked_card_entries(WeightTier tier, DenseFormat dense_format, DraftInclusion drafts)
     -> std::vector<ExpectedBakedEntry> {
-	auto const inventory = expected_inventory(tier, dense_format, PleFormat::Fp8E4m3, drafts);
+	auto const inventory = tensor_specs<Inventory::Baked>(tier, dense_format, PleFormat::Fp8E4m3, drafts);
 	auto out = std::vector<ExpectedBakedEntry>{};
-	out.reserve(2048);
-	auto const emit = [&](std::string_view name, TensorKind kind) { out.push_back({.name_hash = hash_tensor_name(name), .kind = kind}); };
+	out.reserve(inventory.size());
+	auto const emit = [&](std::string_view name, TensorKind kind, std::size_t rows, std::size_t cols, std::size_t bytes) {
+		out.push_back({.name_hash = hash_tensor_name(name), .kind = kind, .rows = rows, .cols = cols, .bytes = bytes});
+	};
 	for (auto const& s : inventory) {
-		if (s.placement == Placement::HostPinned || s.placement == Placement::ValidateMetadata || s.placement == Placement::Excluded ||
-		    is_routed_expert_source(s.name)) { continue; }
+		if (s.placement == Placement::HostPinned || s.placement == Placement::ValidateMetadata || s.placement == Placement::Excluded) { continue; }
+		// TP2 slices differ in origin only. The third dimension of a convolution is carried in its byte count.
+		auto const slice = slice_for_card(s, Card::Zero);
+		core::invariant(slice.has_value());
+		auto const rows = std::size_t{slice->card_rows};
+		auto const cols = std::size_t{slice->card_cols};
+		auto const elements = rows * cols * (s.expected_shape.size() == 3 ? s.expected_shape.back() : 1UZ);
 		if (s.target_kind == TensorKind::Int8PerChan) {
-			emit(s.name, TensorKind::Int8PerChan);
-			emit(std::format("{}.row_scales", s.name), TensorKind::Fp32Raw);
+			emit(s.name, s.target_kind, rows, cols, elements);
+			emit(std::format("{}.row_scales", s.name), TensorKind::Fp32Raw, rows, 1, rows * sizeof(float));
 		} else if (s.target_kind == TensorKind::LmHeadPlaneHi4) {
-			for (auto const& [ext, kind] : std::array<std::pair<std::string_view, TensorKind>, 4>{{
-			         {".hi4", TensorKind::LmHeadPlaneHi4}, {".mid4", TensorKind::LmHeadPlaneMid4},
-			         {".lo8", TensorKind::LmHeadPlaneLo8}, {".meta", TensorKind::LmHeadMeta},
-			     }}) { emit(std::format("{}{}", s.name, ext), kind); }
-		} else { emit(s.name, s.target_kind); }
+			emit(s.name + ".hi4", s.target_kind, rows, cols, elements / 2);
+			emit(s.name + ".mid4", TensorKind::LmHeadPlaneMid4, rows, cols, elements / 2);
+			emit(s.name + ".lo8", TensorKind::LmHeadPlaneLo8, rows, cols, elements);
+			emit(s.name + ".meta", TensorKind::LmHeadMeta, rows, cols, rows * sizeof(model::LmHeadRowMeta));
+		} else {
+			emit(s.name, s.target_kind, rows, cols, elements * (s.target_kind == TensorKind::Fp32Raw ? sizeof(float) : sizeof(std::uint16_t)));
+		}
 	}
 	auto const emit_experts = [&](std::string_view prefix) {
 		for (auto const& p : expert_projs) {
 			auto const base = std::format("{}mlp.experts.{}", prefix, p.name);
+			auto const rows = p.placement == Placement::SplitRows ? p.rows / model::cards : p.rows;
+			auto const cols = p.placement == Placement::SplitCols ? p.cols / model::cards : p.cols;
+			auto const packed = model::num_experts * rows;
 			if (tier == WeightTier::TierA_NvFp4) {
-				emit(std::format("{}.weight", base), TensorKind::NvFp4G16);
-				emit(std::format("{}.weight_scale", base), TensorKind::NvFp4G16);
-				emit(std::format("{}.weight_scale_2", base), TensorKind::Fp32Raw);
+				auto const groups = cols / model::nvfp4_scale_group;
+				emit(base + ".weight", TensorKind::NvFp4G16, packed, cols, packed * cols / 2);
+				emit(base + ".weight_scale", TensorKind::NvFp4G16, packed, groups, packed * groups);
+				emit(base + ".weight_scale_2", TensorKind::Fp32Raw, model::num_experts, 1, model::num_experts * sizeof(float));
 			} else {
-				emit(std::format("{}.weight", base), TensorKind::Fp8E4m3Block128);
-				emit(std::format("{}.weight_scale_inv", base), TensorKind::Fp32Raw);
+				auto const sr = model::num_experts * model::divide_up(rows, model::fp8_scale_block);
+				auto const sc = model::divide_up(cols, model::fp8_scale_block);
+				emit(base + ".weight", TensorKind::Fp8E4m3Block128, packed, cols, packed * cols);
+				emit(base + ".weight_scale_inv", TensorKind::Fp32Raw, sr, sc, sr * sc * sizeof(float));
 			}
 		}
 	};
@@ -364,13 +401,31 @@ export [[nodiscard]] auto expected_baked_card_entries(WeightTier tier, DenseForm
 
 /** Exact canonical directory entries written into the host-pinned `<stem>.host.qw4i` file. */
 export [[nodiscard]] auto expected_baked_host_entries(PleFormat ple_format, DraftInclusion drafts) -> std::vector<ExpectedBakedEntry> {
+	auto const fp8 = ple_format == PleFormat::Fp8E4m3;
 	auto out = std::vector<ExpectedBakedEntry>{
-	    {.name_hash = hash_tensor_name(host_embed_tokens_name), .kind = TensorKind::Bf16Raw},
-	    {.name_hash = hash_tensor_name(host_ple_table_name), .kind = ple_format == PleFormat::Fp8E4m3 ? TensorKind::Fp8Raw : TensorKind::Bf16Raw},
-	    {.name_hash = hash_tensor_name(host_ple_scale_name), .kind = TensorKind::Fp32Raw},
+	    {.name_hash = hash_tensor_name(host_embed_tokens_name), .kind = TensorKind::Bf16Raw, .rows = model::vocab,
+	     .cols = model::hidden, .bytes = model::embed_host_bytes},
+	    {.name_hash = hash_tensor_name(host_ple_table_name), .kind = fp8 ? TensorKind::Fp8Raw : TensorKind::Bf16Raw,
+	     .rows = model::ple_total_rows, .cols = model::ple_head_dim, .bytes = fp8 ? model::ple_host_bytes_fp8 : model::ple_host_bytes_bf16},
+	    {.name_hash = hash_tensor_name(host_ple_scale_name), .kind = TensorKind::Fp32Raw, .rows = 1, .cols = 1, .bytes = sizeof(float)},
 	};
-	if (drafts == DraftInclusion::WithMtpAndDflash2) { out.push_back({.name_hash = hash_tensor_name(host_df2_pred_codebook_name), .kind = TensorKind::Bf16Raw}); }
+	if (drafts == DraftInclusion::WithMtpAndDflash2) {
+		out.push_back({.name_hash = hash_tensor_name(host_df2_pred_codebook_name), .kind = TensorKind::Bf16Raw, .rows = model::vocab,
+		               .cols = model::df2_sel_rank, .bytes = model::vocab * model::df2_sel_rank * 2});
+	}
 	return out;
+}
+
+export [[nodiscard]] auto matches_inventory(std::span<TensorEntry const> entries, std::span<ExpectedBakedEntry const> expected) -> bool {
+	if (entries.size() != expected.size()) { return false; }
+	auto lookup = std::unordered_map<std::uint64_t, ExpectedBakedEntry>{};
+	lookup.reserve(expected.size());
+	for (auto const& item : expected) { lookup.emplace(item.name_hash, item); }
+	// The image decoder has already established uniqueness of every directory hash.
+	return std::ranges::all_of(entries, [&](TensorEntry const& e) {
+		auto const found = lookup.find(e.name_hash);
+		return found != lookup.end() && found->second.matches(e);
+	});
 }
 
 [[nodiscard]] auto is_excluded(safetensors::Tensor const& t, WeightTier tier, DraftInclusion drafts) -> bool {

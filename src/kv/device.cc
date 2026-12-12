@@ -40,7 +40,7 @@ export struct LoadSnapshot {
 	SnapshotState state;
 };
 
-/** Demotes a resting 4-state VRAM snapshot (`kv_blocks` + `state_blocks`) into pinned host-RAM `host_slot`. */
+/** Demotes a 4-state VRAM snapshot (`kv_blocks` + `state_blocks`) into pinned host-RAM `host_slot`. */
 export struct ParkSnapshot {
 	std::vector<BlockIndex> kv_blocks;
 	std::vector<BlockIndex> state_blocks;

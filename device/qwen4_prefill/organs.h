@@ -5,6 +5,7 @@
 #pragma once
 
 #include "prims/budget.h"
+#include "prims/nvlink.h"
 #include "qwen4/hc_ple.h"
 #include "qwen4/lm_head.h"
 #include "qwen4/mma_gemm.h"
@@ -44,39 +45,31 @@ static_assert(sizeof(NormShared) <= static_cast<model::Count>(organ_norm_budget.
               sizeof(MoeRouteShared) <= static_cast<model::Count>(organ_moe_route_budget.shared_bytes) &&
               sizeof(LmHeadShared) <= static_cast<model::Count>(organ_lm_head_budget.shared_bytes));
 
-/** Shared NVLink4 CTA barrier + 4-lane HC injection tail used by both `run_hc_post_inject` and `run_moe_combine`. */
-__attribute__((device, always_inline)) inline void nvlink_sync_and_hc_inject(uint32_t count, uint32_t tok_offset, uint32_t use_nvlink,
-                                                                             uint32_t nvlink_gen, prims::Bf16 const* local_out,
-                                                                             prims::Bf16 const* local_peer_rx, uint32_t* peer_flags,
-                                                                             uint32_t const* local_flags, float const* hc_inj,
-                                                                             prims::Bf16* hc_streams) {
+__attribute__((device, always_inline)) inline void nvlink_sync_and_hc_inject(uint32_t count, uint32_t tok_offset, uint32_t generation,
+                                                                             prims::Bf16 const* local_out, prims::Bf16 const* local_peer_rx,
+                                                                             uint32_t* peer_flags, uint32_t const* local_flags,
+                                                                             float const* hc_inj, prims::Bf16* hc_streams) {
 	uint32_t const cta = prims::block(), n_ctas = prims::grid_blocks(), tid = prims::thread_in_block();
-	bool const has_peer = use_nvlink != 0U && local_peer_rx != nullptr;
-	if (has_peer && peer_flags != nullptr && local_flags != nullptr) {
+	qwen4::BlockSync sync{};
+	auto exchange = [&] __attribute__((always_inline)) (uint32_t phase) {
 		prims::sync_block();
+		// One writer per CTA publishes after all participating threads finish their stores or reads.
 		if (tid == 0U) {
-			[[maybe_unused]] prims::PeerDrained const drained = prims::nvlink::publish_ready(peer_flags + cta, nvlink_gen);
+			[[maybe_unused]] prims::PeerDrained const drained = prims::nvlink::publish_ready(peer_flags + cta, phase);
 		}
-		qwen4::BlockSync sync{};
-		prims::PeerArrived const arrived = prims::nvlink::await_peer_cta(local_flags + cta, nvlink_gen, tid, sync);
-		for (uint32_t tok = cta; tok < count; tok += n_ctas) {
-			model::Count const row_off = static_cast<model::Count>(tok) * model::hidden;
-			float y_val[8];
-			qwen4::hc_load_reduced_y(local_out + row_off, local_peer_rx + row_off, tid, y_val, arrived);
-			uint32_t const g_tok = tok_offset + tok;
-			qwen4::hc_inject_4lane(y_val, hc_inj + static_cast<model::Count>(g_tok) * model::hc_count,
-			                       hc_streams + static_cast<model::Count>(g_tok) * model::hc_hidden, tid);
-		}
-		return;
-	}
+		return prims::nvlink::await_peer_cta(local_flags + cta, phase, tid, sync);
+	};
+	auto const arrived = exchange(2U * generation);
 	for (uint32_t tok = cta; tok < count; tok += n_ctas) {
 		model::Count const row_off = static_cast<model::Count>(tok) * model::hidden;
 		float y_val[8];
-		qwen4::hc_load_local_y(local_out + row_off, tid, y_val);
+		qwen4::hc_load_reduced_y(local_out + row_off, local_peer_rx + row_off, tid, y_val, arrived);
 		uint32_t const g_tok = tok_offset + tok;
 		qwen4::hc_inject_4lane(y_val, hc_inj + static_cast<model::Count>(g_tok) * model::hc_count,
 		                       hc_streams + static_cast<model::Count>(g_tok) * model::hc_hidden, tid);
 	}
+	// Reusing one inbox requires the peer to have finished reading the previous generation.
+	[[maybe_unused]] auto const consumed = exchange(2U * generation + 1U);
 }
 
 }
@@ -112,17 +105,13 @@ __attribute__((device, always_inline)) inline void run_hc_z_silu(PrefillHcZParam
 __attribute__((device, always_inline)) inline void run_hc_accum_lane(PrefillHcLaneParams const& params) {
 	uint32_t const tid = prims::thread_in_block();
 	auto const [once, reused] = qwen4::policies();
-	int const tap_slot = model::df2_tap_slot(params.layer_idx);
-	bool const capture_tap = (params.lane_c == 3U && tap_slot >= 0 && params.df2_tap_out != nullptr);
-	uint32_t const tap_start =
-	    params.prompt_len > static_cast<uint32_t>(model::df2_window) ? params.prompt_len - static_cast<uint32_t>(model::df2_window) : 0U;
 
 	for (uint32_t tok = prims::block(); tok < params.chunk_tokens; tok += prims::grid_blocks()) {
 		model::Count const hn_off = static_cast<model::Count>(tok) * model::hc_hidden + static_cast<model::Count>(params.lane_c) * model::hidden;
 		model::Count const row_off = static_cast<model::Count>(tok) * model::hidden;
 		float hnv[8], upv[8];
 		qwen4::unpack_chunk_only(prims::load(qwen4::aligned_ptr<prims::Chunk>(params.hc_norm + hn_off) + tid, reused), hnv);
-		qwen4::unpack_chunk_only(prims::load(qwen4::aligned_ptr<prims::Chunk>(params.hc_up_lane + row_off) + tid, once), upv);
+		qwen4::unpack_chunk_only(prims::load(qwen4::aligned_ptr<prims::Chunk>(params.lane + row_off) + tid, once), upv);
 		auto* const acc_c = qwen4::aligned_ptr<prims::Chunk>(params.sub_in_f32 + row_off) + static_cast<model::Count>(tid) * 2U;
 		if (params.lane_c == 0U) {
 #pragma unroll
@@ -144,13 +133,13 @@ __attribute__((device, always_inline)) inline void run_hc_accum_lane(PrefillHcLa
 			             {.word = {__builtin_bit_cast(unsigned, hnv[4]), __builtin_bit_cast(unsigned, hnv[5]),
 			                       __builtin_bit_cast(unsigned, hnv[6]), __builtin_bit_cast(unsigned, hnv[7])}},
 			             reused);
-		}
-		if (params.lane_c == 3U) {
+		} else {
+			// Each thread owns the same eight elements it read from this last up-projection.
 			prims::Chunk const bf16_out = qwen4::pack_chunk_bf16(hnv);
-			prims::store(qwen4::aligned_ptr<prims::Chunk>(params.sub_in_bf16 + row_off) + tid, bf16_out, reused);
-			uint32_t const pos = params.pos0 + tok;
-			if (capture_tap && pos >= tap_start && pos < params.prompt_len) {
-				model::Count const tap_row = (static_cast<model::Count>(tap_slot) * model::df2_window + (pos - tap_start)) * model::hidden;
+			prims::store(qwen4::aligned_ptr<prims::Chunk>(params.lane + row_off) + tid, bf16_out, reused);
+			// Each tapped layer starts its chunk suffix at row zero, including after a partially reused prompt.
+			if (params.df2_tap_out != nullptr && tok >= params.tap_start) {
+				model::Count const tap_row = static_cast<model::Count>(tok - params.tap_start) * model::hidden;
 				prims::store(qwen4::aligned_ptr<prims::Chunk>(params.df2_tap_out + tap_row) + tid, bf16_out, once);
 			}
 		}
@@ -160,14 +149,12 @@ __attribute__((device, always_inline)) inline void run_hc_accum_lane(PrefillHcLa
 __attribute__((device, always_inline)) inline void run_hc_post_inject(PrefillHcInjectParams const& params) {
 	uint32_t const tid = prims::thread_in_block();
 	auto const reused = prims::policy<prims::Eviction::Last>();
-	if (params.use_nvlink_reduce != 0U && params.peer_sub_out_dst != nullptr) {
-		for (uint32_t tok = prims::block(); tok < params.chunk_tokens; tok += prims::grid_blocks()) {
-			model::Count const row_off = static_cast<model::Count>(tok) * model::hidden;
-			prims::PeerOutbox{.slots = qwen4::aligned_ptr<prims::Chunk>(params.peer_sub_out_dst + row_off), .flag = {.flag = nullptr}}.push(
-			    tid, prims::load(qwen4::aligned_ptr<prims::Chunk>(params.local_sub_out + row_off) + tid, reused));
-		}
+	for (uint32_t tok = prims::block(); tok < params.chunk_tokens; tok += prims::grid_blocks()) {
+		model::Count const row_off = static_cast<model::Count>(tok) * model::hidden;
+		prims::PeerOutbox{.slots = qwen4::aligned_ptr<prims::Chunk>(params.peer_sub_out_dst + row_off), .flag = {.flag = nullptr}}.push(
+		    tid, prims::load(qwen4::aligned_ptr<prims::Chunk>(params.local_sub_out + row_off) + tid, reused));
 	}
-	organ_detail::nvlink_sync_and_hc_inject(params.chunk_tokens, params.tok_offset, params.use_nvlink_reduce, params.nvlink_generation,
+	organ_detail::nvlink_sync_and_hc_inject(params.chunk_tokens, params.tok_offset, params.nvlink_generation,
 	                                        params.local_sub_out, params.local_peer_rx, params.peer_flags, params.local_flags,
 	                                        params.hc_inj, params.hc_streams);
 }
@@ -299,10 +286,7 @@ __attribute__((device, always_inline)) inline void run_moe_route_csr(PrefillMoeR
 	uint32_t write_pos = params.csr_offsets[tid];
 	for (uint32_t i = 0U; i < total_pairs; ++i) {
 		if (params.top8_ids[i] == tid) {
-			params.csr_tokens[write_pos] = i / static_cast<uint32_t>(model::top_k_experts);
-			params.csr_slots[write_pos] = i % static_cast<uint32_t>(model::top_k_experts);
-			params.csr_weights[write_pos] = params.top8_weights[i];
-			++write_pos;
+			params.csr_rows[write_pos++] = i;
 		}
 	}
 }
@@ -330,16 +314,12 @@ __attribute__((device, always_inline)) inline void run_moe_combine(PrefillMoeCom
 			    return params.slot_out + (static_cast<model::Count>(tok) * model::top_k_experts + k) * model::hidden;
 		    });
 		auto* const loc_chunks = qwen4::aligned_ptr<prims::Chunk>(params.local_out + row_off);
-		if (params.use_nvlink_reduce != 0U && params.peer_out_dst != nullptr) {
-			prims::nvlink::PeerTilePush<4096U>{.local_tile = loc_chunks,
-			                                   .peer_tile = qwen4::aligned_ptr<prims::Chunk>(params.peer_out_dst + row_off),
-			                                   .peer_flag = params.peer_flags + cta}
-			    .store_local_and_peer_chunk(tid, out_c, reused);
-		} else {
-			prims::store(loc_chunks + tid, out_c, reused);
-		}
+		prims::nvlink::PeerTilePush<4096U>{.local_tile = loc_chunks,
+		                                   .peer_tile = qwen4::aligned_ptr<prims::Chunk>(params.peer_out_dst + row_off),
+		                                   .peer_flag = params.peer_flags + cta}
+		    .store_local_and_peer_chunk(tid, out_c, reused);
 	}
-	organ_detail::nvlink_sync_and_hc_inject(params.sub_tokens, params.tok_offset, params.use_nvlink_reduce, params.nvlink_generation,
+	organ_detail::nvlink_sync_and_hc_inject(params.sub_tokens, params.tok_offset, params.nvlink_generation,
 	                                        params.local_out, params.local_peer_rx, params.peer_flags, params.local_flags,
 	                                        params.hc_inj, params.hc_streams);
 }
@@ -355,13 +335,11 @@ __attribute__((device, always_inline)) inline void run_lm_head_last(PrefillLmHea
 	prims::sync_block();
 
 	qwen4::LmHeadPlanes const planes = {.hi4 = params.hi4, .mid4 = params.mid4, .lo8 = params.lo8, .row_meta = params.row_meta,
-	                                    .exceptions = params.exceptions, .row_offset = params.vocab_row_offset};
+	                                    .exceptions = params.exceptions,
+	                                    .row_offset = params.card == model::Card::One ? static_cast<unsigned>(model::vocab_per_card) : 0U};
 	uint32_t const total_rows = static_cast<uint32_t>(model::vocab_per_card), rows_per_cta = (total_rows + n_ctas - 1U) / n_ctas;
 	uint32_t const row_begin = cta * rows_per_cta, row_end = (row_begin + rows_per_cta) < total_rows ? (row_begin + rows_per_cta) : total_rows;
 	constexpr uint32_t top_k = static_cast<uint32_t>(lm_head_top_k);
-	auto ranks_before = [] __attribute__((always_inline)) (sampling::Candidate a, sampling::Candidate b) -> bool {
-		return sampling::ranks_before(a, b);
-	};
 
 	qwen4::screen_and_rescore_cta<top_k>(
 	    planes, sh.x_smem, row_begin, row_end, params.row_approx, params.row_upper, sh.cta_top64,
@@ -375,35 +353,22 @@ __attribute__((device, always_inline)) inline void run_lm_head_last(PrefillLmHea
 		               : 0.0F;
 	    });
 
+	if (tid == 0U) { prims::release_add(params.phase_sync_counter, 1U); }
+	if (cta != 0U || prims::warp_in_block() != 0U) { return; }
 	if (tid == 0U) {
-		prims::release_add(params.phase_sync_counter, 1U);
-		if (cta == 0U) {
-			prims::await_count(params.phase_sync_counter, n_ctas, prims::remote_backoff);
-		}
+		prims::await_count(params.phase_sync_counter, n_ctas, prims::remote_backoff);
+		qwen4::reduce_cta_topk<top_k>(sh.cta_top64, sh.tmp_top64, params.cta_top64, n_ctas);
 	}
-	prims::sync_block();
-
-	if (cta == 0U && tid == 0U) {
-		qwen4::reduce_cta_topk<top_k>(sh.cta_top64, sh.tmp_top64, params.cta_top64, n_ctas, ranks_before);
-		if (params.use_nvlink_merge != 0U && params.peer_top64_dst != nullptr && params.local_peer_top64 != nullptr &&
-		    params.peer_top64_flag != nullptr && params.local_top64_flag != nullptr) {
-			qwen4::nvlink_exchange_and_merge_top64(sh.cta_top64, params.local_top64, params.peer_top64_dst, params.local_peer_top64,
-			                                       params.peer_top64_flag, params.local_top64_flag, params.nvlink_generation,
-			                                       params.merged_top64);
-		} else {
-			for (uint32_t i = 0U; i < top_k; ++i) {
-				params.merged_top64[i] = sh.cta_top64[i];
-			}
-		}
-		if (params.top64_out != nullptr) {
-			sampling::Candidate* const dst = params.top64_out + static_cast<model::Count>(params.slot) * lm_head_top_k;
-			for (uint32_t i = 0U; i < top_k; ++i) { dst[i] = params.merged_top64[i]; }
-		}
-		if (params.settled_out != nullptr) {
-			sh.rule_smem = params.rule;
-			params.settled_out[params.slot] = qwen4::sample_top64_from_rule(sh.rule_smem, params.merged_top64, params.position, 0U, sh.surv);
-		}
+	prims::sync_warp();
+	qwen4::merge_top64_on_sampler(params.card, ln, sh.cta_top64, params.sampler_inbox, params.sampler_flag,
+	                              params.nvlink_generation, sh.tmp_top64);
+	if (tid != 0U || params.card != model::Card::Zero) { return; }
+	if (params.top64_out != nullptr) {
+		sampling::Candidate* const dst = params.top64_out + static_cast<model::Count>(params.slot) * lm_head_top_k;
+		for (uint32_t i = 0U; i < top_k; ++i) { dst[i] = sh.tmp_top64[i]; }
 	}
+	sh.rule_smem = params.rule;
+	params.settled_out[params.slot] = qwen4::sample_top64_from_rule(sh.rule_smem, sh.tmp_top64, params.position, 0U, sh.surv);
 }
 
 #endif

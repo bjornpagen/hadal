@@ -78,7 +78,6 @@ export [[nodiscard]] consteval auto build_budget_report() -> BudgetReport {
 }
 
 export inline constexpr BudgetReport compiled_budget = build_budget_report();
-static_assert(compiled_budget.workspace_bytes == model::allocated(model::Count{442} * 1024 * 1024));
 
 export [[nodiscard]] auto format_budget_text(BudgetReport const& r) -> std::string {
 	auto out = std::format(

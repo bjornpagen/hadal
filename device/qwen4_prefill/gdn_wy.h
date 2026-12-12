@@ -408,13 +408,6 @@ __attribute__((device, always_inline)) inline void run_gdn_wy_prefill(GdnWyParam
 		}
 		sync_vhead(vh_local);
 
-		if (params.wy_t_workspace != nullptr) {
-			uint64_t const t_base = (static_cast<uint64_t>(vh_global) * num_chunks + c) * static_cast<uint64_t>(chunk * chunk);
-			for (uint32_t idx = w_in_vh * 32U + lane_id; idx < static_cast<uint32_t>(chunk * chunk); idx += 128U) {
-				params.wy_t_workspace[t_base + idx] = smem.t_fp32[vh_local][idx / u_chunk][idx % u_chunk];
-			}
-		}
-
 		fill_p_from_t(smem, vh_local, w_in_vh, lane_id, [&] __attribute__((always_inline)) (int j) -> float {
 			return smem.beta[vh_local][j] * prims::sfu::fast_exp(smem.g_cum[vh_local][j]);
 		});

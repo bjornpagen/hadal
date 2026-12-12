@@ -72,13 +72,12 @@ auto hadal_bake_cli_valid_and_fail_closed(t::Context& ctx) -> void {
 			ctx.expect_eq(o->dense, model::DenseFormat::Bf16);
 			ctx.expect_eq(o->kv, model::KvFormat::Fp8E4m3);
 			ctx.expect_eq(o->ple, bake::PleFormat::Bf16);
-			ctx.expect_eq(o->mtp, model::MtpMode::Included);
-			ctx.expect_eq(o->dflash2, bake_app::Dflash2Mode::Omitted);
+			ctx.expect_eq(o->drafts, bake::DraftInclusion::WithMtp);
 		} else { ctx.fail("PlanOptions"); }
 	}
 	if (auto const p = bake_app::parse_cli(std::array<std::string_view, 3>{"plan", "--mtp", "omitted"}); ctx.expect(p.has_value(), "plan --mtp omitted")) {
 		if (auto const o = core::alternative<bake_app::PlanOptions>(*p)) {
-			ctx.expect(o->mtp == model::MtpMode::Omitted && o->dflash2 == bake_app::Dflash2Mode::Omitted, "dflash2 defaults omitted");
+			ctx.expect(o->drafts == bake::DraftInclusion::CoreOnly, "dflash2 defaults omitted");
 		}
 	}
 
@@ -95,7 +94,7 @@ auto hadal_bake_cli_valid_and_fail_closed(t::Context& ctx) -> void {
 		auto const res = bake_app::parse_cli(c.args);
 		if (ctx.expect(res.has_value(), "valid bake CLI parses")) {
 			if (auto const o = core::alternative<bake_app::BakeOptions>(*res)) {
-				ctx.expect_eq(o->ple, c.ple);
+				ctx.expect_eq(o->profile.ple, c.ple);
 				ctx.expect_eq(o->ple_from_dir.has_value(), c.ple_from.has_value());
 				if (o->ple_from_dir && c.ple_from) { ctx.expect_eq(o->ple_from_dir->string(), *c.ple_from); }
 			} else { ctx.fail("BakeOptions"); }
@@ -133,37 +132,32 @@ auto hadal_bake_cli_valid_and_fail_closed(t::Context& ctx) -> void {
 }
 
 auto hadal_bake_plan_all_tier_kv_draft_combinations(t::Context& ctx) -> void {
-	struct DraftCombo { model::MtpMode mtp; bake_app::Dflash2Mode df2; bake::DraftInclusion want; };
-	auto constexpr combos = std::array<DraftCombo, 3>{{
-	    {.mtp = model::MtpMode::Omitted, .df2 = bake_app::Dflash2Mode::Omitted, .want = bake::DraftInclusion::CoreOnly},
-	    {.mtp = model::MtpMode::Included, .df2 = bake_app::Dflash2Mode::Omitted, .want = bake::DraftInclusion::WithMtp},
-	    {.mtp = model::MtpMode::Included, .df2 = bake_app::Dflash2Mode::Included, .want = bake::DraftInclusion::WithMtpAndDflash2},
-	}};
 	auto count = std::size_t{0};
 	for (auto const tier : {model::WeightTier::TierA_NvFp4, model::WeightTier::TierB_OfficialFp8}) {
 		for (auto const kv : {model::KvFormat::Bf16, model::KvFormat::Fp8E4m3}) {
-			for (auto const& d : combos) {
+			if (tier == model::WeightTier::TierA_NvFp4 && kv == model::KvFormat::Fp8E4m3) { continue; }
+			for (auto const drafts : {bake::DraftInclusion::CoreOnly, bake::DraftInclusion::WithMtp, bake::DraftInclusion::WithMtpAndDflash2}) {
 				auto const ple = tier == model::WeightTier::TierA_NvFp4 ? bake::PleFormat::Bf16 : bake::PleFormat::Fp8E4m3;
-				auto const r = bake_app::build_plan({.tier = tier, .dense = model::DenseFormat::Int8PerChan, .kv = kv, .ple = ple, .mtp = d.mtp, .dflash2 = d.df2});
+				auto const r = bake_app::build_plan({.tier = tier, .dense = model::DenseFormat::Int8PerChan, .kv = kv, .ple = ple, .drafts = drafts});
 				if (!ctx.expect(r.has_value(), "build_plan succeeds")) { return; }
-				ctx.expect_eq(r->drafts, d.want);
-				ctx.expect_eq(r->checkpoint_tensors, bake::expected_tensor_count(tier, ple, d.want));
+				ctx.expect_eq(r->options.drafts, drafts);
+				ctx.expect_eq(r->checkpoint_tensors, bake::expected_tensor_count(tier, ple, drafts));
 				auto const want_host = std::size_t{1} + model::ple_shard_count + (ple == bake::PleFormat::Fp8E4m3 ? 1U : 0U) +
-				                       (d.want == bake::DraftInclusion::WithMtpAndDflash2 ? 1U : 0U);
+				                       (drafts == bake::DraftInclusion::WithMtpAndDflash2 ? 1U : 0U);
 				ctx.expect(r->host_pinned_tensors == want_host && r->metadata_tensors == 3 &&
 				               r->card_source_tensors == r->checkpoint_tensors - r->host_pinned_tensors - 3 &&
 				               r->replicated_tensors + r->split_rows_tensors + r->split_cols_tensors + r->split_gdn_qkv_tensors == r->card_source_tensors &&
 				               r->vram.workspace == model::workspace_bytes && r->embed_host_bytes == model::embed_host_bytes,
 				           "inventory and static budgets match");
 				if (tier == model::WeightTier::TierA_NvFp4) {
-					ctx.expect(r->ple_format == bake::PleFormat::Bf16 && r->ple_host_bytes == model::ple_host_bytes_bf16 &&
+					ctx.expect(r->options.ple == bake::PleFormat::Bf16 && r->ple_host_bytes == model::ple_host_bytes_bf16 &&
 					               r->min_1gib_hugepages == 43 && r->context_fit == bake_app::ContextFit::Fits1M &&
 					               r->vram.max_kv_tokens >= model::max_positions && r->vram.headroom_at_1m >= (std::size_t{1} << 30U),
 					           "tier A fits 1M with BF16 PLE");
 				} else {
-					ctx.expect(r->ple_format == bake::PleFormat::Fp8E4m3 && r->ple_host_bytes == model::ple_host_bytes_fp8 && r->min_1gib_hugepages == 23,
+					ctx.expect(r->options.ple == bake::PleFormat::Fp8E4m3 && r->ple_host_bytes == model::ple_host_bytes_fp8 && r->min_1gib_hugepages == 23,
 					           "tier B FP8 PLE sizing");
-					if (kv == model::KvFormat::Fp8E4m3 && d.mtp == model::MtpMode::Omitted) {
+					if (kv == model::KvFormat::Fp8E4m3 && drafts == bake::DraftInclusion::CoreOnly) {
 						ctx.expect(r->context_fit == bake_app::ContextFit::Fits1M && r->vram.max_kv_tokens >= model::max_positions, "tier B no-MTP fits 1M");
 					} else if (kv == model::KvFormat::Bf16) {
 						ctx.expect(r->context_fit == bake_app::ContextFit::Below1M && r->vram.max_kv_tokens >= 480'000, "tier B BF16 KV below 1M");
@@ -175,7 +169,7 @@ auto hadal_bake_plan_all_tier_kv_draft_combinations(t::Context& ctx) -> void {
 			}
 		}
 	}
-	ctx.expect_eq(count, std::size_t{12});
+	ctx.expect_eq(count, std::size_t{9});
 }
 
 auto hadal_bake_verify_synthetic_qw4i_and_refusals(t::Context& ctx) -> void {
@@ -191,8 +185,8 @@ auto hadal_bake_verify_synthetic_qw4i_and_refusals(t::Context& ctx) -> void {
 	auto const oracle = bake::encode_image(model::WeightTier::TierA_NvFp4, model::DenseFormat::Int8PerChan, model::KvFormat::Bf16,
 	                                       bake::PleFormat::Bf16, bake::Card::Zero, payloads);
 	auto const valid_path = dir / "valid.card0.qw4i";
-	auto const written = bake_app::write_qw4i_file(valid_path, model::WeightTier::TierA_NvFp4, model::DenseFormat::Int8PerChan,
-	                                               model::KvFormat::Bf16, bake::PleFormat::Bf16, bake::Card::Zero, payloads);
+	auto const written = bake_app::write_qw4i_file(valid_path, {.tier = model::WeightTier::TierA_NvFp4, .dense = model::DenseFormat::Int8PerChan,
+	                                     .kv = model::KvFormat::Bf16, .ple = bake::PleFormat::Bf16, .drafts = bake::DraftInclusion::CoreOnly}, bake::Card::Zero, payloads);
 	if (!ctx.expect(oracle.has_value() && written.has_value(), "oracle and write_qw4i_file succeed")) { return; }
 	auto const mapped = file::Mapping::open(valid_path);
 	ctx.expect(mapped.has_value() && std::ranges::equal(mapped->bytes(), *oracle), "write_qw4i_file matches encode_image bit-for-bit");
@@ -254,8 +248,8 @@ auto hadal_bake_verify_full_qwen4_inventory_gate(t::Context& ctx) -> void {
 	}
 
 	auto const full_path = dir / "core_complete.card0.qw4i";
-	if (!ctx.expect(bake_app::write_qw4i_file(full_path, model::WeightTier::TierB_OfficialFp8, model::DenseFormat::Bf16,
-	                                          model::KvFormat::Fp8E4m3, bake::PleFormat::Fp8E4m3, bake::Card::Zero, payloads).has_value(),
+	if (!ctx.expect(bake_app::write_qw4i_file(full_path, {.tier = model::WeightTier::TierB_OfficialFp8, .dense = model::DenseFormat::Bf16,
+	                                     .kv = model::KvFormat::Fp8E4m3, .ple = bake::PleFormat::Fp8E4m3, .drafts = bake::DraftInclusion::CoreOnly}, bake::Card::Zero, payloads).has_value(),
 	                "write full CoreOnly QW4I")) { return; }
 	auto const auto_res = bake_app::verify_image({.image_path = full_path, .inventory = bake_app::InventoryCheck::Auto});
 	ctx.expect(auto_res.has_value() && auto_res->matched_inventory == bake::DraftInclusion::CoreOnly &&
@@ -274,8 +268,8 @@ auto hadal_bake_verify_full_qwen4_inventory_gate(t::Context& ctx) -> void {
 	for (auto const ple : {bake::PleFormat::Fp8E4m3, bake::PleFormat::Bf16}) {
 		auto const hp = make_host_payloads(ple == bake::PleFormat::Fp8E4m3 ? bake::TensorKind::Fp8Raw : bake::TensorKind::Bf16Raw);
 		auto const p = dir / (ple == bake::PleFormat::Fp8E4m3 ? "fp8.host.qw4i" : "bf16.host.qw4i");
-		ctx.expect(bake_app::write_qw4i_file(p, model::WeightTier::TierA_NvFp4, model::DenseFormat::Int8PerChan,
-		                                     model::KvFormat::Bf16, ple, bake::Card::Host, hp).has_value(), "write host QW4I");
+		ctx.expect(bake_app::write_qw4i_file(p, {.tier = model::WeightTier::TierA_NvFp4, .dense = model::DenseFormat::Int8PerChan,
+	                                     .kv = model::KvFormat::Bf16, .ple = ple, .drafts = bake::DraftInclusion::CoreOnly}, bake::Card::Host, hp).has_value(), "write host QW4I");
 		auto const r = bake_app::verify_image({.image_path = p, .inventory = bake_app::InventoryCheck::Auto});
 		ctx.expect(r.has_value() && r->header.card == bake::Card::Host && r->header.ple_format == ple &&
 		               r->matched_inventory == bake::DraftInclusion::WithMtpAndDflash2,
@@ -283,8 +277,8 @@ auto hadal_bake_verify_full_qwen4_inventory_gate(t::Context& ctx) -> void {
 	}
 	auto const bad_hp = make_host_payloads(bake::TensorKind::Fp8Raw);
 	auto const bad_host_p = dir / "mismatch.host.qw4i";
-	ctx.expect(bake_app::write_qw4i_file(bad_host_p, model::WeightTier::TierA_NvFp4, model::DenseFormat::Int8PerChan,
-	                                     model::KvFormat::Bf16, bake::PleFormat::Bf16, bake::Card::Host, bad_hp).has_value(), "write mismatched host");
+	ctx.expect(bake_app::write_qw4i_file(bad_host_p, {.tier = model::WeightTier::TierA_NvFp4, .dense = model::DenseFormat::Int8PerChan,
+	                                     .kv = model::KvFormat::Bf16, .ple = bake::PleFormat::Bf16, .drafts = bake::DraftInclusion::CoreOnly}, bake::Card::Host, bad_hp).has_value(), "write mismatched host");
 	auto const bad_host_r = bake_app::verify_image({.image_path = bad_host_p, .inventory = bake_app::InventoryCheck::Auto});
 	ctx.expect(!bad_host_r.has_value() && bad_host_r.error().failure == bake_app::Failure::InventoryMismatch, "PLE kind mismatch rejected");
 
@@ -293,8 +287,8 @@ auto hadal_bake_verify_full_qwen4_inventory_gate(t::Context& ctx) -> void {
 
 	payloads.pop_back();
 	auto const inc_p = dir / "core_incomplete.card0.qw4i";
-	ctx.expect(bake_app::write_qw4i_file(inc_p, model::WeightTier::TierB_OfficialFp8, model::DenseFormat::Bf16,
-	                                     model::KvFormat::Fp8E4m3, bake::PleFormat::Fp8E4m3, bake::Card::Zero, payloads).has_value(), "write incomplete");
+	ctx.expect(bake_app::write_qw4i_file(inc_p, {.tier = model::WeightTier::TierB_OfficialFp8, .dense = model::DenseFormat::Bf16,
+	                                     .kv = model::KvFormat::Fp8E4m3, .ple = bake::PleFormat::Fp8E4m3, .drafts = bake::DraftInclusion::CoreOnly}, bake::Card::Zero, payloads).has_value(), "write incomplete");
 	auto const inc_r = bake_app::verify_image({.image_path = inc_p, .inventory = bake_app::InventoryCheck::Auto});
 	ctx.expect(!inc_r.has_value() && inc_r.error().failure == bake_app::Failure::InventoryMismatch, "incomplete directory fails closed");
 }
@@ -303,8 +297,8 @@ auto hadal_bake_run_fail_closed_cases(t::Context& ctx) -> void {
 	auto const base = scratch_dir("bake_run_fail_closed");
 	auto const opts = [&](std::filesystem::path in, bake::PleFormat ple) -> bake_app::BakeOptions {
 		return {.input_dir = std::move(in), .dflash2_dir = std::nullopt, .ple_from_dir = std::nullopt, .output_path = base / "out.qw4i",
-		        .tier = model::WeightTier::TierA_NvFp4, .dense = model::DenseFormat::Int8PerChan, .kv = model::KvFormat::Bf16,
-		        .ple = ple, .mtp = model::MtpMode::Included, .dflash2 = bake_app::Dflash2Mode::Omitted,
+		        .profile = {.tier = model::WeightTier::TierA_NvFp4, .dense = model::DenseFormat::Int8PerChan,
+		                    .kv = model::KvFormat::Bf16, .ple = ple, .drafts = bake::DraftInclusion::WithMtp},
 		        .cards = bake_app::CardSelection::Both, .threads = std::size_t{2}};
 	};
 	auto const empty_dir = base / "empty";
@@ -326,7 +320,7 @@ auto hadal_bake_run_fail_closed_cases(t::Context& ctx) -> void {
 		ctx.expect(!r.has_value() && r.error().failure == want, "fail-closed bake refusal");
 	}
 	auto df2_o = opts(inc_dir, bake::PleFormat::Fp8E4m3);
-	df2_o.dflash2 = bake_app::Dflash2Mode::Included;
+	df2_o.profile.drafts = bake::DraftInclusion::WithMtpAndDflash2;
 	df2_o.dflash2_dir = base / "missing_df2";
 	auto const df2 = bake_app::run_bake(df2_o);
 	ctx.expect(!df2.has_value() && df2.error().failure == bake_app::Failure::InputDirectoryMissing, "missing dflash2 dir");

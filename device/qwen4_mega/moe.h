@@ -57,9 +57,12 @@ __attribute__((device, always_inline)) inline void run_router_topk(MegaExec& exe
 /** Deterministic route-order Unique-Expert CSR grouping (`moe_group_unique_det`, zero atomics). */
 __attribute__((device, always_inline)) inline void moe_group_unique_det(MegaExec& exec, MegaParams const& params) {
 	if (exec.cta == 0U) {
+		// The router has published its logits' winners. The stage barriers live outside this temporary arena.
 		struct CsrShared {
-			unsigned count[model::num_experts], warp_cnt[8], warp_act[8];
+			unsigned char slot[model::max_verify_rows][model::num_experts];
+			unsigned warp_cnt[8], warp_act[8];
 		};
+		static_assert(sizeof(CsrShared) <= sizeof(MegaShared::arena) && model::num_experts == mega_threads && model::max_verify_rows <= 64);
 		auto& sh = arena_as<CsrShared>(*exec.smem);
 		auto const* const topk = ws_ptr<RouterChoice>(params.workspace, mega_workspace.moe_router_topk);
 		auto* const csr_offsets = ws_ptr<unsigned>(params.workspace, mega_workspace.moe_csr_offsets);
@@ -67,47 +70,41 @@ __attribute__((device, always_inline)) inline void moe_group_unique_det(MegaExec
 		auto* const csr_pairs = ws_ptr<MoeRoutePair>(params.workspace, mega_workspace.moe_csr_pairs);
 
 		unsigned const e = exec.tid;
-		unsigned cnt = 0U;
+		// Top-8 never repeats an expert in a row. Its one lane owns the slot and one bit per routed row.
+		unsigned long long rows = 0ULL;
 		for (unsigned row = 0U; row < params.active_rows; ++row) {
 			if (!row_is_active(params.active_row_mask, row)) { continue; }
 #pragma unroll
 			for (unsigned k = 0U; k < static_cast<unsigned>(model::top_k_experts); ++k) {
-				cnt += topk[static_cast<model::Count>(row) * model::top_k_experts + k].expert_id == e ? 1U : 0U;
+				if (topk[static_cast<model::Count>(row) * model::top_k_experts + k].expert_id == e) {
+					sh.slot[row][e] = static_cast<unsigned char>(k);
+					rows |= 1ULL << row;
+				}
 			}
 		}
-		sh.count[e] = cnt;
-		unsigned const w_cnt = prims::warp_sum(cnt), w_act = prims::warp_sum(cnt > 0U ? 1U : 0U);
-		if (exec.lane == 0U) {
-			sh.warp_cnt[exec.warp] = w_cnt;
-			sh.warp_act[exec.warp] = w_act;
+		unsigned const cnt = static_cast<unsigned>(__builtin_popcountll(rows)), active = prims::ballot(cnt > 0U);
+		unsigned prefix = cnt;
+#pragma unroll
+		for (unsigned d = 1U; d < 32U; d *= 2U) {
+			unsigned const prev = prims::shuffle_up(prefix, d);
+			if (exec.lane >= d) { prefix += prev; }
+		}
+		if (exec.lane == 31U) {
+			sh.warp_cnt[exec.warp] = prefix;
+			sh.warp_act[exec.warp] = static_cast<unsigned>(__builtin_popcount(active));
 		}
 		exec.sync_cta();
 
-		unsigned off_before = 0U, act_before = 0U;
+		unsigned off_before = prefix - cnt, act_before = static_cast<unsigned>(__builtin_popcount(active & prims::lanes_below()));
 #pragma unroll
 		for (unsigned w = 0U; w < 8U; ++w) {
 			if (w < exec.warp) { off_before += sh.warp_cnt[w]; act_before += sh.warp_act[w]; }
 		}
-		for (unsigned l = 0U; l < exec.lane; ++l) {
-			unsigned const prior = sh.count[exec.warp * 32U + l];
-			off_before += prior;
-			act_before += prior > 0U ? 1U : 0U;
-		}
-
 		csr_offsets[e] = off_before;
-		if (cnt > 0U) {
-			active_experts[act_before] = e;
-			unsigned cursor = off_before;
-			for (unsigned row = 0U; row < params.active_rows; ++row) {
-				if (!row_is_active(params.active_row_mask, row)) { continue; }
-#pragma unroll
-				for (unsigned k = 0U; k < static_cast<unsigned>(model::top_k_experts); ++k) {
-					if (topk[static_cast<model::Count>(row) * model::top_k_experts + k].expert_id == e) {
-						csr_pairs[cursor++] = {.row = static_cast<unsigned short>(row),
-						                       .top_k_slot = static_cast<unsigned short>(k)};
-					}
-				}
-			}
+		if (cnt > 0U) { active_experts[act_before] = e; }
+		for (unsigned cursor = off_before; rows != 0ULL; rows &= rows - 1ULL) {
+			auto const row = static_cast<unsigned short>(__builtin_ctzll(rows));
+			csr_pairs[cursor++] = {.row = row, .top_k_slot = sh.slot[row][e]};
 		}
 		if (e == static_cast<unsigned>(model::num_experts - 1)) {
 			csr_offsets[model::num_experts] = off_before + cnt;
@@ -124,7 +121,7 @@ __attribute__((device, always_inline)) inline void
 expert_unique_tile_gemm(MegaExec& exec, unsigned expert_id, unsigned rtile, MoeRoutePair const* pairs, unsigned pair_begin,
                         unsigned pair_count, prims::Bf16 const* input_buf, prims::Chunk const* all_experts_w,
                         void const* all_experts_scales, float const* all_experts_scale2, prims::Bf16* out_buf) {
-	using GemmShared = MegaGemmShared<ActTile64x64, prims::HasGroup16StepScale<ExpertDecoder> ? qwen4::StepScaleLayout::Present
+	using GemmShared = MegaGemmShared<ActTile16x64, prims::HasGroup16StepScale<ExpertDecoder> ? qwen4::StepScaleLayout::Present
 	                                                                                         : qwen4::StepScaleLayout::Absent>;
 	auto& sh = arena_as<GemmShared>(*exec.smem);
 	qwen4::ExpertWeightSlice const exp =
@@ -133,7 +130,7 @@ expert_unique_tile_gemm(MegaExec& exec, unsigned expert_id, unsigned rtile, MoeR
 	unsigned const n_tiles = (pair_count + static_cast<unsigned>(mma_tile_n) - 1U) / static_cast<unsigned>(mma_tile_n);
 	for (unsigned nt_group = 0U; nt_group < n_tiles; nt_group += 2U) {
 		unsigned const nt_active = (nt_group + 2U <= n_tiles) ? 2U : 1U;
-		mega_tile_gemm_step<ExpertDecoder, OutRows, InCols, ActTile64x64, 2U>(
+		mega_tile_gemm_step<ExpertDecoder, OutRows, InCols, ActTile16x64, 2U>(
 		    exec, sh, rtile, nt_group, nt_active, pair_count, input_buf, exp.w, exp.scales, exp.scale2,
 		    [&] __attribute__((always_inline)) (unsigned clamped) -> unsigned {
 			    return InMode == MoeInputMode::TokenRow ? static_cast<unsigned>(pairs[pair_begin + clamped].row) : (pair_begin + clamped);
@@ -165,8 +162,7 @@ expert_unique_tile_gemm(MegaExec& exec, unsigned expert_id, unsigned rtile, MoeR
 
 /** Runs one complete MoE layer (router + CSR + unique-expert MoE + shared expert + inline NVLink4 push). */
 template<prims::WeightTileDecoder ExpertDecoder, prims::WeightTileDecoder DenseDecoder>
-__attribute__((device, always_inline)) inline void run_moe_layer(MegaExec& exec, MegaParams const& params, unsigned layer,
-                                                                 unsigned nvlink_slot, unsigned nvlink_gen) {
+__attribute__((device, always_inline)) inline void run_moe_layer(MegaExec& exec, MegaParams const& params, unsigned layer) {
 	auto const [once, reused] = qwen4::policies();
 	MoeLayerWeights const& w = params.weights->moe[layer];
 	auto ws = [&] __attribute__((always_inline)) <class T>(model::Count off) -> T* { return ws_ptr<T>(params.workspace, off); };
@@ -176,10 +172,8 @@ __attribute__((device, always_inline)) inline void run_moe_layer(MegaExec& exec,
 	auto const* const csr_pairs = ws.template operator()<MoeRoutePair>(mega_workspace.moe_csr_pairs);
 	auto* const gate_buf = ws.template operator()<prims::Bf16>(mega_workspace.moe_gate_buf);
 	auto* const up_buf = ws.template operator()<prims::Bf16>(mega_workspace.moe_up_buf);
-	auto* const hidden_buf = ws.template operator()<prims::Bf16>(mega_workspace.moe_hidden_buf);
 	auto* const shared_gate = ws.template operator()<prims::Bf16>(mega_workspace.moe_shared_gate);
 	auto* const shared_up = ws.template operator()<prims::Bf16>(mega_workspace.moe_shared_up);
-	auto* const shared_hidden = ws.template operator()<prims::Bf16>(mega_workspace.moe_shared_hidden);
 	auto* const shared_out = ws.template operator()<prims::Bf16>(mega_workspace.moe_shared_out);
 	auto* const slot_out = ws.template operator()<prims::Bf16>(mega_workspace.moe_slot_out);
 	auto* const work_counter = ws.template operator()<unsigned>(mega_workspace.moe_work_counter);
@@ -216,8 +210,9 @@ __attribute__((device, always_inline)) inline void run_moe_layer(MegaExec& exec,
 	if (exec.cta == 0U && exec.tid == 0U) { *work_counter = 0U; }
 	model::Count const g_tid = static_cast<model::Count>(exec.cta) * static_cast<model::Count>(mega_threads) + exec.tid;
 	model::Count const g_stride = persistent_ctas * static_cast<model::Count>(mega_threads);
-	qwen4::swiglu_range(gate_buf, up_buf, hidden_buf, static_cast<model::Count>(total_pairs) * (model::moe_inter_per_card / 8), g_tid, g_stride);
-	qwen4::swiglu_range(shared_gate, shared_up, shared_hidden, static_cast<model::Count>(params.active_rows) * (model::shared_inter_per_card / 8), g_tid, g_stride);
+	// Each thread owns its gate chunks until the grid publishes the down-projection inputs.
+	qwen4::swiglu_range(gate_buf, up_buf, gate_buf, static_cast<model::Count>(total_pairs) * (model::moe_inter_per_card / 8), g_tid, g_stride);
+	qwen4::swiglu_range(shared_gate, shared_up, shared_gate, static_cast<model::Count>(params.active_rows) * (model::shared_inter_per_card / 8), g_tid, g_stride);
 	auto* const shared_gate_scalars = ws.template operator()<float>(mega_workspace.moe_shared_scalars);
 	if (exec.cta < params.active_rows && row_is_active(params.active_row_mask, exec.cta)) {
 		struct SharedGateSmem { float warp_scratch[8]; };
@@ -231,27 +226,25 @@ __attribute__((device, always_inline)) inline void run_moe_layer(MegaExec& exec,
 
 	if (exec.cta < down_row_tiles) {
 		warp_specialized_dense_gemm<GemmOutput::Linear, DenseDecoder, static_cast<unsigned>(model::hidden), static_cast<unsigned>(model::shared_inter_per_card)>(
-		    exec, shared_hidden, w.shared_down_w, w.shared_down_scales, shared_out, params.active_rows, exec.cta);
+		    exec, shared_gate, w.shared_down_w, w.shared_down_scales, shared_out, params.active_rows, exec.cta);
 	} else {
 		unsigned const total_units = unique_count * down_row_tiles;
 		for (unsigned wid = claim_work_unit(exec, work_counter); wid < total_units; wid = claim_work_unit(exec, work_counter)) {
 			unsigned const e = active_experts[wid / down_row_tiles], p_begin = csr_offsets[e];
 			expert_unique_tile_gemm<ExpertDecoder, static_cast<unsigned>(model::hidden), static_cast<unsigned>(model::moe_inter_per_card),
 			                        MoeInputMode::PairIndex, MoeOutputMode::ScatterSlot>(
-			    exec, e, wid % down_row_tiles, csr_pairs, p_begin, csr_offsets[e + 1U] - p_begin, hidden_buf, w.expert_down_w,
+			    exec, e, wid % down_row_tiles, csr_pairs, p_begin, csr_offsets[e + 1U] - p_begin, gate_buf, w.expert_down_w,
 			    w.expert_down_scales, w.expert_down_scale2, slot_out);
 		}
 	}
 	exec.sync_grid(params.workspace);
 
-	if (exec.cta < static_cast<unsigned>(nvlink_tiles) && exec.warp == 0U) {
+	using Tiles = Reduction<Sublayer::Moe>;
+	if (exec.cta < Tiles::producers && exec.warp == 0U) {
 		unsigned const tile = exec.cta;
-		model::Count const slot_off = static_cast<model::Count>(nvlink_slot) * model::max_verify_rows * model::hidden;
 		auto const* const topk = ws.template operator()<RouterChoice>(mega_workspace.moe_router_topk);
-		auto* const local_part = ws.template operator()<prims::Bf16>(mega_workspace.sublayer_local_partial) + slot_off;
-		auto* const peer_base = ws_ptr<prims::Bf16>(params.peer_workspace, mega_workspace.nvlink_peer_inbox) + slot_off;
-		auto* const peer_flag = ws_ptr<unsigned>(params.peer_workspace, mega_workspace.nvlink_tile_flags) +
-		                        (static_cast<model::Count>(nvlink_slot) * nvlink_tiles + tile) * (l2_line_bytes / sizeof(unsigned));
+		auto* const local_part = ws.template operator()<prims::Bf16>(mega_workspace.sublayer_local_partial);
+		auto* const peer_base = ws_ptr<prims::Bf16>(params.peer_workspace, Tiles::inbox);
 		for (unsigned row = 0U; row < params.active_rows; ++row) {
 			if (!row_is_active(params.active_row_mask, row)) { continue; }
 			float const g_s = shared_gate_scalars[row];
@@ -266,16 +259,11 @@ __attribute__((device, always_inline)) inline void run_moe_layer(MegaExec& exec,
 			prims::nvlink::PeerTilePush<static_cast<unsigned>(nvlink_tile_bytes_m1)>{
 			    .local_tile = aligned_ptr<prims::Chunk>(local_part + row_tile_off),
 			    .peer_tile = aligned_ptr<prims::Chunk>(peer_base + row_tile_off),
-			    .peer_flag = peer_flag}
+			    .peer_flag = nullptr}
 			    .store_local_and_peer_chunk(exec.lane, combined, reused);
 		}
 		prims::sync_warp();
-		if (exec.lane == 0U) {
-			[[maybe_unused]] prims::PeerDrained const sent = prims::nvlink::publish_ready(peer_flag, nvlink_gen);
-			auto* const local_ready_flag = ws.template operator()<unsigned long long>(mega_workspace.local_tile_ready_flags) +
-			                               (static_cast<model::Count>(nvlink_slot) * nvlink_tiles + tile) * (l2_line_bytes / sizeof(unsigned long long));
-			prims::EpochWriter<prims::Scope::Gpu>{.flag = local_ready_flag}.publish(nvlink_gen);
-		}
+		if (exec.lane == 0U) { Tiles::publish(exec, params); }
 	}
 }
 

@@ -103,11 +103,6 @@ __attribute__((device, always_inline)) inline void hc_z_silu_row(prims::Bf16* z_
 	}
 }
 
-/** Loads local sublayer output when no peer reduction is active (single-card D3 mode). */
-__attribute__((device, always_inline)) inline void hc_load_local_y(prims::Bf16 const* local_row, unsigned tid, float (&y_val)[8]) {
-	unpack_chunk_only(prims::load(aligned_ptr<prims::Chunk>(local_row) + tid, prims::policy<prims::Eviction::Last>()), y_val);
-}
-
 /** Loads and sums local + peer sublayer output; structurally requires a `PeerArrived` witness by value (0 regs). */
 __attribute__((device, always_inline)) inline void hc_load_reduced_y(prims::Bf16 const* local_row, prims::Bf16 const* peer_row,
                                                                      unsigned tid, float (&y_val)[8], prims::PeerArrived) {

@@ -70,11 +70,11 @@ public:
 
 	auto set_draft_depth(RequestHandle request, Count depth) -> void { scheduler_->set_draft_depth(request, depth); }
 
-	auto submit(tokenizer::Tokenizer const& tokenizer, Script script) -> core::Result<sched::Submitted, sched::SubmitError> {
+	auto submit(Script script) -> core::Result<sched::Submitted, sched::SubmitError> {
 		auto submitted = scheduler_->submit(
-		    tokenizer, {.prompt = script.prompt, .marks = script.marks, .sampling = sampling::Params{sampling::Greedy{}}, .limit = script.limit});
+		    {.prompt = script.prompt, .marks = script.marks, .sampling = sampling::Params{sampling::Greedy{}}, .limit = script.limit});
 		if (!submitted) { return submitted; }
-		expect(submitted->prompt_tokens == script.prompt.size(), "unreplayed prompt keeps its length");
+		expect(submitted->prompt_tokens == script.prompt.size(), "prompt keeps its length");
 		auto const limit = core::match(
 		    script.limit, [&](sched::UntilContextFull) { return sched::room<G>(script.prompt.size()); },
 		    [](sched::AtMost m) { return m.tokens; });
@@ -295,18 +295,19 @@ private:
 			           row.most == std::min(1 + row.draft_depth, e.limit - (row.position + 1 - e.prompt_tokens)),
 			       "decoding state and row.most match");
 			auto const drawn = 1 + core::narrow<Count>(rng_() % (1 + std::min(row.draft_depth, sched::max_draft_depth)));
-			auto res = sched::Accepted{.tokens = {}, .count = 0};
+			auto res = sched::Accepted{.tokens = {}, .drafted_count = row.draft_depth, .accepted_drafts = 0};
 			auto read = std::vector<Token>{row.token};
-			while (res.count < std::min(drawn, row.most)) {
-				auto const tok = generated(e.script, row.position + 1 + res.count - e.prompt_tokens);
-				res.tokens[res.count++] = tok;
+			while (res.tokens.size() < std::min(drawn, row.most)) {
+				auto const tok = generated(e.script, row.position + 1 + res.tokens.size() - e.prompt_tokens);
+				res.tokens.push_back(tok);
 				if (sched::ends_turn(tok)) { break; }
 			}
-			read.append_range(std::span{res.tokens}.first(res.count - 1));
+			res.accepted_drafts = std::min(drawn - 1, res.tokens.size());
+			read.append_range(std::span{res.tokens}.first(res.tokens.size() - 1));
 			auto const chain = device_->write_chain(row.slot, row.position, read, device_->state(row.slot));
-			device_->scribble_drafts(row.slot, row.position + res.count, sched::verify_extent(row.position, row.draft_depth), chain);
+			device_->scribble_drafts(row.slot, row.position + res.tokens.size(), sched::verify_extent(row.position, row.draft_depth), chain);
 			device_->set_state(row.slot, chain);
-			done.rows.push_back(res);
+			done.rows.push_back(std::move(res));
 		}
 		return done;
 	}

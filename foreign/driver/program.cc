@@ -92,6 +92,7 @@ public:
 	static_assert((lawful<Ks>() && ...), "a kernel's entry is NUL-terminated, its budget fits sm_86, and its image matches engine ABI");
 	static_assert((co_resident<Ks>() && ...), "a co-resident grid fits the card at its budget's occupancy");
 
+	static constexpr std::size_t kernel_count = sizeof...(Ks);
 	static constexpr ptx::Image image = Ks...[0]::image;
 	static_assert(((ptx::Image{Ks::image}.text.data() == image.text.data()) && ...), "one program is one image");
 
