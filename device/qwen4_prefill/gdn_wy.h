@@ -30,18 +30,26 @@ inline constexpr uint32_t u_chunk = static_cast<uint32_t>(chunk), u_hd = static_
 inline constexpr float inv_sqrt_head_dim = 0.08838834764831844F, inv_head_dim = 1.0F / static_cast<float>(head_dim);
 static_assert(chunk == 32 && head_dim == 128 && v_heads_per_cta == 2 && total_warps == 8);
 
+inline constexpr uint32_t streams = 2U + v_heads_per_cta, stream_threads = total_warps * 32U / streams;
+static_assert(streams * stream_threads == total_warps * 32U && 2U * stream_threads == u_hd && conv_hist_len == 3);
+
+// One key head owns Q, K and the contiguous group of its two V heads.
+[[nodiscard]] constexpr auto stream_head(uint32_t kh, uint32_t stream) -> uint32_t {
+	constexpr uint32_t heads = static_cast<uint32_t>(model::gdn_k_heads_per_card);
+	return stream < 2U ? stream * heads + kh : 2U * heads + kh * v_heads_per_cta + (stream - 2U);
+}
+
 using ChunkSwizzle = prims::fragment::XorSwizzle<head_dim * 2, chunk>;
 using SwizzledTile = prims::fragment::SwizzledBf16<ChunkSwizzle>;
 static_assert(sizeof(SwizzledTile) == ChunkSwizzle::bytes);
 
 struct GdnWyShared {
 	alignas(8) unsigned long long stage_full[2];
-	SwizzledTile q_stage[2], k_stage[2], v_stage[2][v_heads_per_cta], w_tile[v_heads_per_cta];
+	SwizzledTile qkv[2][streams], w_tile[v_heads_per_cta];
 	alignas(128) float t_fp32[v_heads_per_cta][chunk][chunk];
 	alignas(128) prims::Bf16 p_tile[v_heads_per_cta][chunk][p_stride];
 	alignas(16) float g_cum[v_heads_per_cta][chunk], beta[v_heads_per_cta][chunk];
-	alignas(16) prims::Bf16 conv_hist_q[conv_hist_len][head_dim], conv_hist_k[conv_hist_len][head_dim];
-	alignas(16) prims::Bf16 conv_hist_v[v_heads_per_cta][conv_hist_len][head_dim];
+	alignas(16) prims::Bf16 conv_hist[streams][conv_hist_len][head_dim];
 };
 
 inline constexpr prims::Budget gdn_wy_budget = {
@@ -200,41 +208,37 @@ __attribute__((device, always_inline)) inline void prefetch_chunk_async(GdnWyPar
                                                                         uint32_t chunk_idx, uint32_t stage,
                                                                         prims::Policy<prims::Eviction::First> once) {
 	uint32_t const tid = prims::thread_in_block(), tok_base = chunk_idx * static_cast<uint32_t>(chunk);
-	constexpr uint32_t cph = static_cast<uint32_t>((head_dim * 2) / 16), qkv_cpr = static_cast<uint32_t>((model::gdn_conv_channels_per_card * 2) / 16);
-	constexpr uint32_t kc = static_cast<uint32_t>((model::gdn_k_heads_per_card * model::gdn_head_dim * 2) / 16), vc = kc * 2U;
-	auto const* const qkv_chunks = qwen4::aligned_ptr<prims::Chunk>(params.qkv);
-	prims::SharedAddress const q_dst = prims::shared_address(smem.q_stage[stage].elements), k_dst = prims::shared_address(smem.k_stage[stage].elements);
-	prims::SharedAddress const v0_dst = prims::shared_address(smem.v_stage[stage][0].elements), v1_dst = prims::shared_address(smem.v_stage[stage][1].elements);
+	constexpr uint32_t cph = ChunkSwizzle::chunks_per_row, qkv_cpr = streams * model::gdn_k_heads_per_card * cph;
+	static_assert(qkv_cpr * sizeof(prims::Chunk) == model::gdn_conv_channels_per_card * sizeof(prims::Bf16));
+	static_assert(u_chunk * cph == 2U * gdn_wy_budget.threads);
 
 #pragma unroll
 	for (uint32_t iter = 0U; iter < 2U; ++iter) {
-		uint32_t const lin = tid + iter * 256U, r = lin / cph, c = lin % cph;
+		uint32_t const lin = tid + iter * gdn_wy_budget.threads, r = lin / cph, c = lin % cph;
 		uint32_t const safe_tok = (tok_base + r) < params.chunk_tokens ? (tok_base + r) : (params.chunk_tokens - 1U);
 		uint64_t const row_off = static_cast<uint64_t>(safe_tok) * qkv_cpr + c;
 		unsigned const s_off = static_cast<unsigned>(ChunkSwizzle::offset(static_cast<int>(r), static_cast<int>(c)));
-		uint64_t const kh_c = static_cast<uint64_t>(kh) * cph;
-		prims::copy_async<prims::Prefetch::None>(q_dst.plus(s_off), qkv_chunks + row_off + kh_c, once);
-		prims::copy_async<prims::Prefetch::None>(k_dst.plus(s_off), qkv_chunks + row_off + kc + kh_c, once);
-		prims::copy_async<prims::Prefetch::None>(v0_dst.plus(s_off), qkv_chunks + row_off + vc + 2ULL * kh_c, once);
-		prims::copy_async<prims::Prefetch::None>(v1_dst.plus(s_off), qkv_chunks + row_off + vc + (2ULL * kh_c + cph), once);
+#pragma unroll
+		for (uint32_t stream = 0U; stream < streams; ++stream) {
+			auto const dst = prims::shared_address(smem.qkv[stage][stream].elements);
+			auto const index = row_off + static_cast<uint64_t>(stream_head(kh, stream)) * cph;
+			prims::copy_async<prims::Prefetch::None>(dst.plus(s_off), qwen4::vector_at<prims::Chunk>(params.qkv, index), once);
+		}
 	}
 	prims::Mbarrier{.address = prims::shared_address(&smem.stage_full[stage])}.arrive_on_copies();
 }
 
 __attribute__((device, always_inline)) inline void run_causal_conv1d_stream(SwizzledTile& tile, prims::Bf16 (&hist)[conv_hist_len][head_dim],
-                                                                            prims::Bf16 const* conv_weight, uint32_t chan_offset,
-                                                                            uint32_t valid_len, uint32_t sub_tid) {
+                                                                            qwen4::ConvPair const& weights, uint32_t valid_len, uint32_t sub_tid) {
 #pragma unroll
 	for (uint32_t pass = 0U; pass < 2U; ++pass) {
-		int const d = static_cast<int>(sub_tid + pass * 64U);
-		uint64_t const wb = static_cast<uint64_t>(chan_offset + static_cast<uint32_t>(d)) * static_cast<uint64_t>(conv_k);
-		float const w0 = prims::widen(conv_weight[wb]), w1 = prims::widen(conv_weight[wb + 1U]), w2 = prims::widen(conv_weight[wb + 2U]),
-		            w3 = prims::widen(conv_weight[wb + 3U]);
+		int const d = static_cast<int>(2U * sub_tid + pass);
+		auto const& w = pass == 0U ? weights.first : weights.second;
 		float h0 = prims::widen(hist[0][d]), h1 = prims::widen(hist[1][d]), h2 = prims::widen(hist[2][d]);
 		for (int t = 0; t < chunk; ++t) {
 			float const x_t = prims::widen(tile[t, d]);
 			if (static_cast<uint32_t>(t) < valid_len) {
-				tile[t, d] = prims::round_to_bf16(prims::sfu::fast_silu(w0 * h0 + w1 * h1 + w2 * h2 + w3 * x_t));
+				tile[t, d] = prims::round_to_bf16(prims::sfu::fast_silu(w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * x_t));
 				h0 = h1; h1 = h2; h2 = x_t;
 			} else {
 				tile[t, d] = {.bits = 0U};
@@ -267,22 +271,16 @@ __attribute__((device, always_inline)) inline void l2_normalize_tile(SwizzledTil
 }
 
 template<StateIo Dir>
-__attribute__((device, always_inline)) inline void transfer_conv_hist(GdnWyShared& smem, prims::Bf16* conv_state, uint32_t q_chan,
-                                                                      uint32_t k_chan, uint32_t v0_chan, uint32_t v1_chan, uint32_t tid) {
-	if (tid < static_cast<uint32_t>(head_dim)) {
-		for (int h = 0; h < conv_hist_len; ++h) {
-			uint64_t const ro = static_cast<uint64_t>(h) * model::gdn_conv_channels_per_card;
-			if constexpr (Dir == StateIo::Load) {
-				smem.conv_hist_q[h][tid] = conv_state[ro + q_chan + tid];
-				smem.conv_hist_k[h][tid] = conv_state[ro + k_chan + tid];
-				smem.conv_hist_v[0][h][tid] = conv_state[ro + v0_chan + tid];
-				smem.conv_hist_v[1][h][tid] = conv_state[ro + v1_chan + tid];
-			} else {
-				conv_state[ro + q_chan + tid] = smem.conv_hist_q[h][tid];
-				conv_state[ro + k_chan + tid] = smem.conv_hist_k[h][tid];
-				conv_state[ro + v0_chan + tid] = smem.conv_hist_v[0][h][tid];
-				conv_state[ro + v1_chan + tid] = smem.conv_hist_v[1][h][tid];
-			}
+__attribute__((device, always_inline)) inline void transfer_conv_hist(prims::Bf16 (&hist)[conv_hist_len][head_dim], prims::Bf16* state,
+                                                                      uint32_t channel, uint32_t sub_tid, prims::Policy<prims::Eviction::First> once) {
+	uint32_t const d = 2U * sub_tid;
+	for (int h = 0; h < conv_hist_len; ++h) {
+		auto* const row = state + static_cast<uint64_t>(h) * model::gdn_conv_channels_per_card + channel;
+		if constexpr (Dir == StateIo::Load) {
+			auto const pair = qwen4::load_bf16x2_at(row, sub_tid, once);
+			hist[h][d] = prims::first(pair); hist[h][d + 1U] = prims::second(pair);
+		} else {
+			qwen4::store_bf16x2_at(row, sub_tid, prims::pack(hist[h][d], hist[h][d + 1U]), once);
 		}
 	}
 }
@@ -316,7 +314,7 @@ __attribute__((device, always_inline)) inline void run_gdn_wy_prefill(GdnWyParam
 
 	auto& smem = prims::shared_layout<gdn_detail::gdn_wy_budget, GdnWyShared>();
 	uint32_t const tid = prims::thread_in_block(), warp = prims::warp_in_block(), lane_id = prims::lane();
-	uint32_t const vh_local = warp / u_wpv, w_in_vh = warp % u_wpv, vh_global = 2U * kh + vh_local;
+	uint32_t const vh_local = warp / u_wpv, w_in_vh = warp % u_wpv, vh_global = v_heads_per_cta * kh + vh_local;
 	uint32_t const lane_g = lane_id / 4U, lane_t = (lane_id % 4U) * 2U;
 	int const d_warp_base = static_cast<int>(w_in_vh) * 32;
 	auto const [once, reused] = qwen4::policies();
@@ -325,9 +323,9 @@ __attribute__((device, always_inline)) inline void run_gdn_wy_prefill(GdnWyParam
 		mbar(smem.stage_full[0]).init(static_cast<unsigned>(total_warps * 32));
 		mbar(smem.stage_full[1]).init(static_cast<unsigned>(total_warps * 32));
 	}
-	uint32_t const q_chan = kh * u_hd, k_chan = static_cast<uint32_t>(model::gdn_k_heads_per_card * model::gdn_head_dim) + q_chan;
-	uint32_t const v0_chan = static_cast<uint32_t>(2 * model::gdn_k_heads_per_card * model::gdn_head_dim) + 2U * q_chan, v1_chan = v0_chan + u_hd;
-	transfer_conv_hist<StateIo::Load>(smem, params.conv_state, q_chan, k_chan, v0_chan, v1_chan, tid);
+	uint32_t const stream = tid / stream_threads, sub_tid = tid % stream_threads, channel = stream_head(kh, stream) * u_hd;
+	auto& history = smem.conv_hist[stream];
+	transfer_conv_hist<StateIo::Load>(history, params.conv_state, channel, sub_tid, once);
 
 	prims::Accumulator s_state[2][16];
 	uint64_t const state_vh_pair_base = static_cast<uint64_t>(vh_global) * static_cast<uint64_t>((head_dim * head_dim) / 2);
@@ -345,14 +343,13 @@ __attribute__((device, always_inline)) inline void run_gdn_wy_prefill(GdnWyParam
 		if (c + 1U < num_chunks) { prefetch_chunk_async(params, smem, kh, c + 1U, cur ^ 1U, once); }
 		mbar(smem.stage_full[cur]).wait((c >> 1U) & 1U, prims::block_backoff);
 
-		if (tid < 64U) { run_causal_conv1d_stream(smem.q_stage[cur], smem.conv_hist_q, params.conv_weight, q_chan, valid_len, tid); }
-		else if (tid < 128U) { run_causal_conv1d_stream(smem.k_stage[cur], smem.conv_hist_k, params.conv_weight, k_chan, valid_len, tid - 64U); }
-		else if (tid < 192U) { run_causal_conv1d_stream(smem.v_stage[cur][0], smem.conv_hist_v[0], params.conv_weight, v0_chan, valid_len, tid - 128U); }
-		else { run_causal_conv1d_stream(smem.v_stage[cur][1], smem.conv_hist_v[1], params.conv_weight, v1_chan, valid_len, tid - 192U); }
+		auto& tile = smem.qkv[cur];
+		auto const weights = qwen4::load_conv_pair(params.conv_weight, channel / 2U + sub_tid, once);
+		run_causal_conv1d_stream(tile[stream], history, weights, valid_len, sub_tid);
 		AllWarpsBarrier::sync();
 
-		l2_normalize_tile(smem.q_stage[cur], valid_len, inv_sqrt_head_dim);
-		l2_normalize_tile(smem.k_stage[cur], valid_len, 1.0F);
+		l2_normalize_tile(tile[0], valid_len, inv_sqrt_head_dim);
+		l2_normalize_tile(tile[1], valid_len, 1.0F);
 		if (w_in_vh == 0U) {
 			float g_val = 0.0F, beta_val = 0.0F;
 			if (lane_id < valid_len) {
@@ -369,8 +366,8 @@ __attribute__((device, always_inline)) inline void run_gdn_wy_prefill(GdnWyParam
 		}
 		AllWarpsBarrier::sync();
 
-		prims::SharedAddress const q_addr = prims::shared_address(smem.q_stage[cur].elements), k_addr = prims::shared_address(smem.k_stage[cur].elements);
-		prims::SharedAddress const v_addr = prims::shared_address(smem.v_stage[cur][vh_local].elements), w_addr = prims::shared_address(smem.w_tile[vh_local].elements);
+		prims::SharedAddress const q_addr = prims::shared_address(tile[0].elements), k_addr = prims::shared_address(tile[1].elements);
+		prims::SharedAddress const v_addr = prims::shared_address(tile[2U + vh_local].elements), w_addr = prims::shared_address(smem.w_tile[vh_local].elements);
 
 		// Reflect the inverse into the unused upper triangle. Lane j reads immutable coefficients and its own inverse column.
 		auto& triangles = smem.t_fp32[vh_local];
@@ -407,7 +404,7 @@ __attribute__((device, always_inline)) inline void run_gdn_wy_prefill(GdnWyParam
 			mma_trans_p_2x4(u_acc, v_addr, d_warp_base, smem.p_tile[vh_local], lane_id);
 			mma_state_tile_2x4(ws_acc, s_state, w_addr, lane_id);
 			sync_vhead(vh_local);
-			scatter_2x4_swiz<ScatterOp::Diff>(smem.v_stage[cur][vh_local], d_warp_base, lane_g, lane_t, u_acc, ws_acc);
+			scatter_2x4_swiz<ScatterOp::Diff>(tile[2U + vh_local], d_warp_base, lane_g, lane_t, u_acc, ws_acc);
 		}
 
 		mma_chunk_dot_32x32(q_addr, k_addr, w_in_vh, lane_id, lane_g, lane_t, [&] __attribute__((always_inline)) (int ri, int cj, float dot_val) {
@@ -439,7 +436,7 @@ __attribute__((device, always_inline)) inline void run_gdn_wy_prefill(GdnWyParam
 #pragma unroll
 			for (int e = 0; e < 4; ++e) {
 				int const d = static_cast<int>(lane_id) * 4 + e;
-				auto& value = smem.v_stage[cur][vh_local][static_cast<int>(t), d];
+				auto& value = tile[2U + vh_local][static_cast<int>(t), d];
 				value = prims::round_to_bf16(prims::widen(value) * row_decay);
 			}
 		}
@@ -487,7 +484,7 @@ __attribute__((device, always_inline)) inline void run_gdn_wy_prefill(GdnWyParam
 	}
 
 	transfer_state_2x16<StateIo::Store>(s_state, state_pairs, state_vh_pair_base, w_in_vh, lane_g, lane_id % 4U, once);
-	transfer_conv_hist<StateIo::Store>(smem, params.conv_state, q_chan, k_chan, v0_chan, v1_chan, tid);
+	transfer_conv_hist<StateIo::Store>(history, params.conv_state, channel, sub_tid, once);
 	prims::wait_all_copies();
 	AllWarpsBarrier::sync();
 	if (tid == 0U) { mbar(smem.stage_full[0]).invalidate(); mbar(smem.stage_full[1]).invalidate(); }
