@@ -59,10 +59,9 @@ static_assert(sizeof(long long) == 8 && sizeof(double) == 8, "the exponential wo
 	constexpr double part2 = -0x1.718432a2p-35;
 	constexpr double part3 = 0x1.3c7673007e4p-69;
 	constexpr double round_shift = 0x1.8p52;
-	// Below -708 the result would leave the normal range; the negated comparison also sends -infinity there.
-	if (!(x >= -708.0)) {
-		return 0.0;
-	}
+	// The leader and every tie have unit weight. Padding and underflow have zero weight.
+	if (x == 0.0) { return 1.0; }
+	if (!(x >= -708.0)) { return 0.0; }
 	double const multiple = (x / ln2 + round_shift) - round_shift;
 	double const reduced = ((x - multiple * part1) - multiple * part2) - multiple * part3;
 	auto const fixed_reduced = static_cast<long long>(reduced * 0x1p62);

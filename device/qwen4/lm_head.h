@@ -199,22 +199,14 @@ compute_sound_screen_bounds(float total_qsum, ScreenMeta const& meta, double nor
 	if (!__builtin_isfinite(out_approx) || !__builtin_isfinite(out_upper)) { out_approx = out_upper = __builtin_inff(); }
 }
 
-template<unsigned TopK>
-__attribute__((device, always_inline)) inline void insert_topk_sorted(sampling::Candidate* top, sampling::Candidate cand) {
-	if (!sampling::ranks_before(cand, top[TopK - 1U])) { return; }
-	unsigned pos = TopK - 1U;
+__attribute__((device, always_inline)) inline void insert_ranked(sampling::Candidate* top, unsigned pos, sampling::Candidate cand) {
 	while (pos > 0U && sampling::ranks_before(cand, top[pos - 1U])) { top[pos] = top[pos - 1U]; --pos; }
 	top[pos] = cand;
 }
 
 template<unsigned TopK>
-__attribute__((device, always_inline)) inline void sort_topk_in_place(sampling::Candidate* top) {
-	for (unsigned i = 1U; i < TopK; ++i) {
-		sampling::Candidate const key = top[i];
-		unsigned j = i;
-		while (j > 0U && sampling::ranks_before(key, top[j - 1U])) { top[j] = top[j - 1U]; --j; }
-		top[j] = key;
-	}
+__attribute__((device, always_inline)) inline void insert_topk_sorted(sampling::Candidate* top, sampling::Candidate cand) {
+	if (sampling::ranks_before(cand, top[TopK - 1U])) { insert_ranked(top, TopK - 1U, cand); }
 }
 
 template<unsigned TopK>
@@ -228,10 +220,15 @@ __attribute__((device, always_inline)) inline void merge_sorted_topk(sampling::C
 template<unsigned TopK>
 __attribute__((device, always_inline)) inline void reduce_cta_topk_strided(sampling::Candidate* acc, sampling::Candidate* tmp, sampling::Candidate const* base, unsigned count,
                                                                            Count elem_stride) {
-	for (unsigned i = 0U; i < TopK; ++i) { acc[i] = base[i]; }
+	// Each merge needs a disjoint output. Place the first list so the last merge always lands in acc.
+	auto* current = count % 2U == 0U ? tmp : acc;
+	for (unsigned i = 0U; i < TopK; ++i) { current[i] = base[i]; }
+	// Each merge consumes the previous list. Keep a single copy of the dependent merge body.
+#pragma unroll 1
 	for (unsigned c = 1U; c < count; ++c) {
-		merge_sorted_topk<TopK>(tmp, acc, base + static_cast<Count>(c) * elem_stride);
-		for (unsigned i = 0U; i < TopK; ++i) { acc[i] = tmp[i]; }
+		auto const* const prior = current;
+		current = (count - c) % 2U == 0U ? tmp : acc;
+		merge_sorted_topk<TopK>(current, prior, base + static_cast<Count>(c) * elem_stride);
 	}
 }
 
@@ -286,7 +283,7 @@ screen_and_rescore_cta(LmHeadPlanes const& planes, ActElem const (&h_smem)[model
 	}
 	sync.sync();
 	if (tid == 0U) {
-		sort_topk_in_place<TopK>(smem_topk);
+		for (unsigned i = 1U; i < TopK; ++i) { insert_ranked(smem_topk, i, smem_topk[i]); }
 	}
 	sync.sync();
 	float const tau = smem_topk[TopK - 1U].logit;

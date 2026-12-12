@@ -88,35 +88,36 @@ struct Survivors {
  * applies llama.cpp filter order (top-k -> top-p -> min-p -> temperature) bit-identically on host and device.
  */
 HADAL_SAMPLING_DRAW_INLINE constexpr void write_survivors(Candidate const* sorted, int available, Filter const& filter, Survivors& kept) {
-	int count = filter.top_k < available ? filter.top_k : available;
+	int const limit = filter.top_k < available ? filter.top_k : available;
+	// Both cuts select prefixes of the same temperature-one weights. Reuse the caller's buffer until each rank is decided.
+	bool const filtered = filter.nucleus == Nucleus::On || filter.min_p > 0.0;
+	double mass = 0.0;
 	if (filter.nucleus == Nucleus::On) {
-		double mass = 0.0;
-		for (int index = 0; index < count; ++index) {
-			mass += exp_nonpositive(logit_gap(sorted, index));
-		}
-		double const reach = filter.top_p * mass;
-		double cumulative = 0.0;
-		for (int index = 0; index < count; ++index) {
-			cumulative += exp_nonpositive(logit_gap(sorted, index));
-			if (cumulative >= reach) {
-				count = index + 1;
-				break;
-			}
+		for (int index = 0; index < limit; ++index) {
+			kept.weight[index] = exp_nonpositive(logit_gap(sorted, index));
+			mass += kept.weight[index];
 		}
 	}
-	for (int index = 1; index < count; ++index) {
-		if (exp_nonpositive(logit_gap(sorted, index)) < filter.min_p) {
-			count = index;
-			break;
+	double const reach = filter.top_p * mass;
+	double cumulative = 0.0;
+	kept.total = 0.0;
+	int count = 0;
+	while (count < limit) {
+		if (filtered) {
+			// Min-p alone can stop at the first rejected weight without measuring the entire tail.
+			if (filter.nucleus == Nucleus::Off) { kept.weight[count] = exp_nonpositive(logit_gap(sorted, count)); }
+			if (count > 0 && kept.weight[count] < filter.min_p) { break; }
+			cumulative += kept.weight[count];
 		}
+		kept.id[count] = sorted[count].id;
+		if (!filtered || filter.temperature != 1.0) {
+			kept.weight[count] = exp_nonpositive(logit_gap(sorted, count) / filter.temperature);
+		}
+		kept.total += kept.weight[count];
+		++count;
+		if (filter.nucleus == Nucleus::On && cumulative >= reach) { break; }
 	}
 	kept.count = count;
-	kept.total = 0.0;
-	for (int index = 0; index < count; ++index) {
-		kept.id[index] = sorted[index].id;
-		kept.weight[index] = exp_nonpositive(logit_gap(sorted, index) / filter.temperature);
-		kept.total += kept.weight[index];
-	}
 }
 
 /** Value-returning survivor distribution, delegating to `write_survivors`. */
@@ -174,23 +175,20 @@ HADAL_SAMPLING_DRAW_INLINE constexpr void write_point_mass(int id, Survivors& ce
 	return distribution.id[pick(distribution, u)];
 }
 
-/** In-place rejection residual `norm(max(0, p - q))` in caller-owned storage (0 `.local` spill on device). */
-HADAL_SAMPLING_DRAW_INLINE constexpr void write_residual(Survivors const& target, Survivors const& draft, Survivors& rest) {
-	rest.count = target.count;
-	rest.total = 0.0;
+// Rejection consumes the target. Keep its denominator until the last rank and accumulate residuals in rank order.
+HADAL_SAMPLING_DRAW_INLINE constexpr void subtract_draft(Survivors& target, auto probability) {
+	double total = 0.0;
 	for (int index = 0; index < target.count; ++index) {
-		double const excess = target.weight[index] / target.total - probability_of(draft, target.id[index]);
-		rest.id[index] = target.id[index];
-		rest.weight[index] = excess > 0.0 ? excess : 0.0;
-		rest.total += rest.weight[index];
+		double const excess = target.weight[index] / target.total - probability(target.id[index]);
+		target.weight[index] = excess > 0.0 ? excess : 0.0;
+		total += target.weight[index];
 	}
+	target.total = total;
 }
 
-/** Value-returning rejection residual `norm(max(0, p - q))`, delegating to `write_residual`. */
-[[nodiscard]] HADAL_SAMPLING_DRAW_INLINE constexpr auto residual(Survivors const& target, Survivors const& draft) -> Survivors {
-	Survivors rest{};
-	write_residual(target, draft, rest);
-	return rest;
+[[nodiscard]] HADAL_SAMPLING_DRAW_INLINE constexpr auto residual(Survivors target, Survivors const& draft) -> Survivors {
+	subtract_draft(target, [&](int id) { return probability_of(draft, id); });
+	return target;
 }
 
 enum class Verdict : unsigned char { Accept, Reject };
@@ -223,7 +221,7 @@ struct Judgement {
 	if (!(rest.total >= 0x1p-1022)) {
 		return Judgement{.verdict = Verdict::Accept, .token = token};
 	}
-	return Judgement{.verdict = Verdict::Reject, .token = rest.id[pick(rest, u_residual)]};
+	return Judgement{.verdict = Verdict::Reject, .token = draw_from_survivors(rest, u_residual)};
 }
 
 [[nodiscard]] HADAL_SAMPLING_DRAW_INLINE constexpr auto key(Rule const& rule, unsigned int position, unsigned int step, Purpose purpose)
@@ -243,9 +241,7 @@ struct Settled {
 };
 
 /**
- * Verifies a chain of `depth` drafts (`0 <= depth <= 63`, covering plain M=1, Native MTP k=1..6, DFlash2 k=2..7,
- * and Solo Wide-64 up to `depth = 63`) for the tokens at position, position + 1, ...: `targets[d]` is p and
- * `drafts[d]` is q for the token at position + d, and `chosen[d]` indexes the proposal in `drafts[d]`. Drafts are
+ * At each input position + d, `targets[d]` is p, `drafts[d]` is q, and `chosen[d]` indexes the proposal. Drafts are
  * accepted in order until one is rejected, whose residual token ends the cycle; when all are accepted the bonus
  * token is drawn from `targets[depth]`.
  */
@@ -262,7 +258,7 @@ struct Settled {
 	}
 	auto const row = static_cast<unsigned int>(depth);
 	Survivors const& last = targets[depth];
-	return Settled{.accepted = depth, .token = last.id[pick(last, uniform(key(rule, position + row, row, Purpose::Sample)))]};
+	return Settled{.accepted = depth, .token = draw_from_survivors(last, uniform(key(rule, position + row, row, Purpose::Sample)))};
 }
 
 #undef HADAL_SAMPLING_DRAW_INLINE

@@ -79,8 +79,8 @@ enum class Purpose : unsigned char { Sample, Draft, Accept, Residual };
 /**
  * Everything one uniform is a function of. `seed` is the request's seed; `request` separates independent streams
  * under one seed (the choice index: a request that names its seed passes 0, so the same seed reproduces the same
- * text); `position` is the absolute sequence position of the token being decided, so a preempted request resumes
- * on the same draws; `step` is that token's row within the cycle's draft chain (0 for the first draft).
+ * text). Serving keys a prediction by its input row's absolute `position` (the last prompt index at prefill).
+ * `step` is the local index within that slot's chain, zero for plain decoding or the first proposal.
  */
 struct Key {
 	unsigned long long seed;

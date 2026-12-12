@@ -36,7 +36,7 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 		alignas(128) float h[row_tile][model::hidden];
 		double norm_l1_warp[warps], norm_l2_warp[warps];
 		sampling::Candidate warp_top64[row_tile][warps * top_k], cta_top64[lm_head_top_k], tmp_top64[lm_head_top_k];
-		sampling::Survivors target_surv, draft_surv, residual_surv;
+		sampling::Survivors target_surv;
 		sampling::Rule rule_smem;
 		double norm_l1[row_tile], norm_l2[row_tile];
 	};
@@ -215,23 +215,23 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 			if (params.top64_out != nullptr) {
 				for (unsigned i = 0U; i < top_k; ++i) { params.top64_out[offset + i] = top64[i]; }
 			}
+			auto& target = sh.target_surv;
+			if (sh.rule_smem.filter.top_k <= 1) { sampling::write_point_mass(top64[0].id, target); }
+			else { sampling::write_survivors(top64, static_cast<int>(top_k), sh.rule_smem.filter, target); }
+			auto draw = [&] __attribute__((always_inline)) (sampling::Purpose purpose) {
+				return sampling::uniform(sampling::key(sh.rule_smem, pos, step, purpose));
+			};
 			// The final row predicts the bonus even for a one-row group with no proposals.
 			if (row + 1U == end) {
-				return {.accepted = static_cast<int>(step), .token = qwen4::sample_top64_from_rule(sh.rule_smem, top64, pos, step, sh.target_surv)};
+				return {.accepted = static_cast<int>(step), .token = target.count == 1 ? target.id[0] : sampling::draw_from_survivors(target, draw(sampling::Purpose::Sample))};
 			}
 			// All proposal sources are deterministic, so q(proposal) is one at every target temperature.
 			unsigned const proposal = params.token_ids[row + 1U];
 			int const token = static_cast<int>(proposal);
-			if (sh.rule_smem.filter.top_k <= 1) { sampling::write_point_mass(top64[0].id, sh.target_surv); }
-			else { sampling::write_survivors(top64, static_cast<int>(top_k), sh.rule_smem.filter, sh.target_surv); }
-			auto draw = [&] __attribute__((always_inline)) (sampling::Purpose purpose) {
-				return sampling::uniform(sampling::key(sh.rule_smem, pos, step, purpose));
-			};
-			if (!(draw(sampling::Purpose::Accept) < sampling::probability_of(sh.target_surv, token))) {
-				sampling::write_point_mass(token, sh.draft_surv);
-				sampling::write_residual(sh.target_surv, sh.draft_surv, sh.residual_surv);
-				if (sh.residual_surv.total >= 0x1p-1022) {
-					return {.accepted = static_cast<int>(step), .token = sampling::draw_from_survivors(sh.residual_surv, draw(sampling::Purpose::Residual))};
+			if (!(draw(sampling::Purpose::Accept) < sampling::probability_of(target, token))) {
+				sampling::subtract_draft(target, [token] __attribute__((always_inline)) (int id) { return id == token ? 1.0 : 0.0; });
+				if (target.total >= 0x1p-1022) {
+					return {.accepted = static_cast<int>(step), .token = sampling::draw_from_survivors(target, draw(sampling::Purpose::Residual))};
 				}
 			}
 			if (proposal == model::eos_token || proposal == model::im_end_token) {
