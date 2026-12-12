@@ -260,14 +260,12 @@ private:
 					if (node.subtree == 1) { ++at; continue; }
 					auto const top = f.top;
 					auto const next_offset = f.byte_offset + 1;
-					auto const lex_start = f.boundary == Boundary::Between ? f.byte_offset : f.lexeme_start;
 					if (parser_.greedy_accepts(grammar_, next, units)) {
 						frames_.push_back({.end = at + node.subtree, .lexer = next, .top = top, .units = units, .byte_offset = next_offset,
-						                   .lexeme_start = lex_start, .accept = AcceptPoint{.lexer = next, .units = units},
-						                   .boundary = Boundary::Inside, .tail_len = 0});
+						                   .accept = AcceptPoint{.lexer = next, .units = units}, .boundary = Boundary::Inside, .tail_len = 0});
 					} else if (f.boundary == Boundary::Between || !f.accept || f.tail_len >= max_rollback_bytes) {
 						frames_.push_back({.end = at + node.subtree, .lexer = next, .top = top, .units = units, .byte_offset = next_offset,
-						                   .lexeme_start = lex_start, .accept = std::nullopt, .boundary = Boundary::Inside, .tail_len = 0});
+						                   .accept = std::nullopt, .boundary = Boundary::Inside, .tail_len = 0});
 					} else {
 						auto const child = frames_.size();
 						auto const next_len = f.tail_len;
@@ -276,7 +274,7 @@ private:
 						if (next_len > 0) { frame_tails_[child] = frame_tails_[depth]; }
 						frame_tails_[child].at(next_len) = node.byte;
 						frames_.push_back({.end = at + node.subtree, .lexer = next, .top = top, .units = units, .byte_offset = next_offset,
-						                   .lexeme_start = lex_start, .accept = accept, .boundary = Boundary::Inside,
+						                   .accept = accept, .boundary = Boundary::Inside,
 						                   .tail_len = static_cast<std::uint8_t>(std::uint32_t{next_len} + 1U)});
 					}
 					++at;
@@ -284,7 +282,7 @@ private:
 				}
 			}
 			auto pos = Position{.lexer = f.lexer, .top = f.top, .boundary = f.boundary, .units = f.units, .byte_offset = f.byte_offset,
-			                    .lexeme_start = f.lexeme_start, .rollback = {.accept = f.accept, .length = f.tail_len, .bytes = {}}};
+			                    .rollback = {.accept = f.accept, .length = f.tail_len, .bytes = {}}};
 			if (f.tail_len > 0) { pos.rollback.bytes = frame_tails_[depth]; }
 			auto const advanced = parser_.advance(grammar_, pos, node.byte);
 			if (!advanced) { at += node.subtree; continue; }
@@ -399,14 +397,13 @@ private:
 		std::uint32_t top;
 		std::uint32_t units;
 		std::uint32_t byte_offset;
-		std::uint32_t lexeme_start;
 		std::optional<AcceptPoint> accept;
 		Boundary boundary;
 		std::uint8_t tail_len;
 	};
 	[[nodiscard]] static constexpr auto frame_of(std::uint32_t end, Position const& pos) noexcept -> Frame {
 		return {.end = end, .lexer = pos.lexer, .top = pos.top, .units = pos.units, .byte_offset = pos.byte_offset,
-		        .lexeme_start = pos.lexeme_start, .accept = pos.rollback.accept, .boundary = pos.boundary, .tail_len = pos.rollback.length};
+		        .accept = pos.rollback.accept, .boundary = pos.boundary, .tail_len = pos.rollback.length};
 	}
 
 	Grammar grammar_;

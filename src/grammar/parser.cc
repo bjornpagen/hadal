@@ -297,8 +297,6 @@ struct Row {
 	std::uint32_t byte_offset;
 	LexerState lexer_start;
 	Completion completion;
-	std::uint64_t stamp;
-	std::uint64_t parent;
 	ScanKey key;
 };
 
@@ -322,7 +320,6 @@ export struct Position {
 	Boundary boundary;
 	std::uint32_t units;
 	std::uint32_t byte_offset;
-	std::uint32_t lexeme_start;
 	RollbackTail rollback;
 	[[nodiscard]] constexpr auto operator==(Position const&) const -> bool = default;
 };
@@ -345,7 +342,6 @@ public:
 		if (next == dead_lexer && from.boundary == Boundary::Between) { return std::nullopt; }
 		auto top = from.top;
 		auto units = from.units;
-		auto lexeme_start = from.boundary == Boundary::Between ? from.byte_offset : from.lexeme_start;
 		auto source = from.boundary;
 		if (next == dead_lexer) {
 			auto const& info = lexer_.info(from.lexer);
@@ -357,7 +353,6 @@ public:
 			if (stepped.state == dead_lexer) { return std::nullopt; }
 			next = stepped.state;
 			units = stepped.tick;
-			lexeme_start = from.byte_offset;
 			source = Boundary::Between;
 		} else {
 			units += tick;
@@ -397,8 +392,7 @@ public:
 			rollback = from.rollback;
 			rollback.bytes.at(rollback.length++) = byte;
 		}
-		return Position{.lexer = next, .top = top, .boundary = Boundary::Inside, .units = units, .byte_offset = next_offset,
-		                .lexeme_start = lexeme_start, .rollback = rollback};
+		return Position{.lexer = next, .top = top, .boundary = Boundary::Inside, .units = units, .byte_offset = next_offset, .rollback = rollback};
 	}
 
 	[[nodiscard]] auto finalize(Grammar const& grammar, Position const& at) -> std::optional<std::uint32_t> {
@@ -482,7 +476,7 @@ private:
 
 	[[nodiscard]] auto between(std::uint32_t row_idx, std::uint32_t byte_offset) const -> Position {
 		return {.lexer = rows_[row_idx].lexer_start, .top = row_idx + 1, .boundary = Boundary::Between, .units = 0,
-		        .byte_offset = byte_offset, .lexeme_start = byte_offset, .rollback = RollbackTail{}};
+		        .byte_offset = byte_offset, .rollback = RollbackTail{}};
 	}
 
 	[[nodiscard]] auto rollback_and_replay(Grammar const& grammar, Position const& from, AcceptPoint accept,
@@ -510,11 +504,11 @@ private:
 	                        std::optional<Guard> guard, std::uint32_t end_byte) -> std::uint32_t {
 		// Counted endings can select different subsets at the same DFA state. The row already owns the exact scan.
 		auto const counted = (lexer_.flags(key.lexer) & (Lexer::flag_greedy_counted | Lexer::flag_lazy_counted)) != 0;
-		if (rows_.size() > top && rows_[top].parent == rows_[top - 1].stamp && rows_[top].key == key &&
-		    (!counted || std::ranges::equal(row_scanned(top), lexemes))) {
+		if (rows_.size() > top && rows_[top].key == key && (!counted || std::ranges::equal(row_scanned(top), lexemes))) {
 			rows_[top].byte_offset = end_byte;
 			return top;
 		}
+		// Replacing a row drops every descendant, so a cached row always belongs to its immediate predecessor.
 		truncate(top);
 		return compute(grammar, top - 1, key, lexemes, guard, end_byte);
 	}
@@ -647,8 +641,7 @@ private:
 		rows_.push_back({.items = {.begin = items_begin, .end = items_end}, .waits = waits_range,
 		                 .leos = {.begin = leos_begin, .end = core::narrow<std::uint32_t>(leos_.size())},
 		                 .scanned = {.begin = scanned_begin, .end = core::narrow<std::uint32_t>(scanned_lexemes_.size())},
-		                 .byte_offset = end_byte, .lexer_start = dead_lexer, .completion = completion, .stamp = ++stamps_,
-		                 .parent = parent ? rows_[*parent].stamp : 0, .key = key});
+		                 .byte_offset = end_byte, .lexer_start = dead_lexer, .completion = completion, .key = key});
 		closings_.clear();
 		for (auto const lex : expected_) {
 			if (auto const closing = grammar.closing(lex);
@@ -686,7 +679,6 @@ private:
 	std::vector<Item> leo_resolved_;
 	std::vector<std::size_t> leo_path_;
 	std::uint64_t generation_ = 0;
-	std::uint64_t stamps_ = 0;
 	std::size_t peak_row_items_ = 0;
 	Health health_ = Health::Within;
 };

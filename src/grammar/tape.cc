@@ -120,10 +120,8 @@ public:
 			core::invariant(found != end_index.completed.end() && !found->second.empty());
 			if (found->second.size() > 1) { return std::nullopt; }
 			auto const rule_idx = found->second.front();
-			auto const& rule = grammar_.rule(rule_idx);
-			auto end_slot = rule.first;
-			while (!std::holds_alternative<End>(grammar_.slot(end_slot))) { ++end_slot; }
-			auto const rhs_len = end_slot - rule.first;
+			auto const [first, end_slot] = grammar_.rule_body(rule_idx);
+			auto const rhs_len = end_slot - first;
 			expand_leo(enter.end_row, {.slot = end_slot, .origin = enter.start_row});
 			if (end_index.completed.at(completed_key).size() > 1) { return std::nullopt; }
 
@@ -132,7 +130,7 @@ public:
 			auto cursor = enter.end_row;
 			for (auto offset = rhs_len; offset > 0; --offset) {
 				auto const pos = offset - 1;
-				auto const slot_idx = rule.first + pos;
+				auto const slot_idx = first + pos;
 				if (auto const lex = core::alternative<Lexeme>(grammar_.slot(slot_idx))) {
 					core::invariant(cursor > enter.start_row);
 					auto const prev = cursor - 1;
