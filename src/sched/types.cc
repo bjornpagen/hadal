@@ -217,8 +217,8 @@ export [[nodiscard]] constexpr auto sound(Tuning t) -> bool {
 
 // @limitKind provisional
 // @guards Decode tail-latency stall per prefill chunk and prefill vs decode GPU time share on 2x RTX 3090 NVLink4.
-// @measure Sweep chunk_tokens in {1024, 2048, 4096, 8192} and share in {1/4, 1/3, 1/2} on Linux 2x 3090 + gpu-unlock.
-export inline constexpr Tuning tuning = {.chunk_tokens = 2048, .share = {.numerator = 1, .denominator = 4}};
+// @measure Sweep chunk_tokens up to the MoE tile budget and share in {1/4, 1/3, 1/2} on Linux 2x 3090 + gpu-unlock.
+export inline constexpr Tuning tuning = {.chunk_tokens = model::prefill_moe_subchunk_tokens, .share = {.numerator = 1, .denominator = 4}};
 static_assert(sound(tuning));
 
 export struct Row {

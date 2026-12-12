@@ -326,6 +326,31 @@ export [[nodiscard]] auto wait_streams(DeviceHardware const& hw, std::array<driv
 	                  part(device_state_layout.idx_k_tail, model::idx_k_tail_bytes_per_slot())};
 }
 
+struct TapRows { std::size_t first, count, position; };
+
+template<std::size_t Base, std::size_t Rows>
+struct TapPlanes {
+	static_assert(Rows <= model::df2_window && Base + model::df2_layers * Rows * model::hidden * 2 <= model::workspace_bytes);
+	[[nodiscard]] static constexpr auto offset(std::size_t plane, std::size_t first, std::size_t count) -> std::size_t {
+		core::invariant(plane < model::df2_layers && first < Rows && count > 0 && count <= Rows - first);
+		return Base + (plane * Rows + first) * model::hidden * 2;
+	}
+	[[nodiscard]] static auto inject(DeviceHardware const& hw, std::size_t c, kv::Slot slot, TapRows taps) -> core::Result<void, EngineError> {
+		auto const st = hw.state_slabs[c].address();
+		auto df2 = qwen4_draft::Dflash2InjectParams{};
+		bind_device(df2.weights, st + device_state_layout.dflash2_weights);
+		bind_device(df2.workspace, st + device_state_layout.dflash2_ws);
+		bind_device(df2.ring, st + device_state_layout.dflash2_rings + slot.index() * model::df2_ring_bytes_per_slot());
+		bind_device(df2.target_taps.mix_hidden, hw.workspace_slabs[c].address() + offset(0, taps.first, taps.count));
+		df2.target_taps.tap_stride_rows = core::narrow<unsigned>(Rows);
+		df2.inject_start_pos = core::narrow<unsigned>(taps.position);
+		df2.inject_count = core::narrow<unsigned>(taps.count);
+		return qwen4_draft::launch_dflash2_inject(hw.contexts[c], hw.draft_programs[c], hw.compute_streams[c], df2).transform_error(from_device_error);
+	}
+};
+using PromptTaps = TapPlanes<qwen4_prefill::prefill_workspace.df2_prompt_taps.offset, model::df2_window>;
+using VerifyTaps = TapPlanes<qwen4_mega::mega_workspace.df2_mix_taps, model::max_verify_rows>;
+
 struct PrefillCardView {
 	DeviceHardware& hw;
 	PrefillStepInput const& input;
@@ -339,11 +364,28 @@ struct PrefillCardView {
 	driver::CUdeviceptr st_base = hw.state_slabs[idx].address();
 	driver::CUdeviceptr kv_base = hw.kv_pool_slabs[idx].address();
 	static constexpr auto& pws = qwen4_prefill::prefill_workspace;
+	using Inbox = qwen4_prefill::PrefillHcInjectParams::Inbox;
+	static_assert(sched::tuning.chunk_tokens <= qwen4_prefill::moe_max_subchunk_tokens && sched::tuning.chunk_tokens <= model::df2_window);
 	std::uint32_t chunk_tokens = core::narrow<std::uint32_t>(input.chunk.tokens.size());
 	std::uint32_t pos0 = core::narrow<std::uint32_t>(input.chunk.from);
 	std::uint32_t prompt_len = pos0 + chunk_tokens;
 	std::uint32_t slot = core::narrow<std::uint32_t>(input.chunk.slot.index());
-	std::uint32_t tap_count = std::min(chunk_tokens, core::narrow<std::uint32_t>(model::df2_window));
+	TapRows taps{.first = 0, .count = chunk_tokens, .position = pos0};
+
+	template<Inbox I>
+	[[nodiscard]] auto injection() const -> qwen4_prefill::PrefillHcInjectParams {
+		auto p = qwen4_prefill::PrefillHcInjectParams{};
+		p.chunk_tokens = chunk_tokens;
+		p.nvlink_generation = hw.reduction;
+		bind_device(p.local_out, ws_base + pws.local_out.offset);
+		bind_device(p.peer_out_dst, peer_ws + std::to_underlying(I));
+		bind_device(p.local_peer_rx, ws_base + std::to_underlying(I));
+		bind_device(p.peer_flags, peer_ws + pws.reduction_flags.offset);
+		bind_device(p.local_flags, ws_base + pws.reduction_flags.offset);
+		bind_device(p.hc_inj, ws_base + pws.hc_inj.offset);
+		bind_device(p.hc_streams, ws_base + pws.hc_streams.offset);
+		return p;
+	}
 
 	template<qwen4_prefill::GemmOp Op>
 	[[nodiscard]] auto launch_gemm(std::uint32_t m_tokens, driver::CUdeviceptr w_addr, driver::CUdeviceptr s_addr,
@@ -492,9 +534,7 @@ struct PrefillCardView {
 		auto mix = qwen4_prefill::PrefillHcLaneParams{};
 		// Only the five attention-mix layers feed DFlash2.
 		if (auto const plane = model::df2_tap_slot(layer); plane >= 0) {
-			mix.tap_start = chunk_tokens - tap_count;
-			bind_device(mix.df2_tap_out, ws_base + pws.df2_prompt_taps.offset +
-			                               core::narrow<std::size_t>(plane) * model::df2_window * model::hidden * 2);
+			bind_device(mix.df2_tap_out, ws_base + PromptTaps::offset(core::narrow<std::size_t>(plane), taps.first, taps.count));
 		}
 		if (auto const ok = launch_hc_pre<qwen4_prefill::HcInjectMode::ComputeInject>(mega_w.attn_hc[layer], mix); !ok) {
 			return ok;
@@ -586,31 +626,19 @@ struct PrefillCardView {
 			                                ws_base + pws.local_out.offset); !ok) { return ok; }
 		}
 
-		auto attn_inj = qwen4_prefill::PrefillHcInjectParams{};
-		attn_inj.chunk_tokens = chunk_tokens;
-		attn_inj.tok_offset = 0;
-		attn_inj.nvlink_generation = hw.reduction;
-		bind_device(attn_inj.local_sub_out, ws_base + pws.local_out.offset);
-		bind_device(attn_inj.peer_sub_out_dst, peer_ws + pws.peer_rx.offset);
-		bind_device(attn_inj.local_peer_rx, ws_base + pws.peer_rx.offset);
-		bind_device(attn_inj.peer_flags, peer_ws + pws.reduction_flags.offset);
-		bind_device(attn_inj.local_flags, ws_base + pws.reduction_flags.offset);
-		bind_device(attn_inj.hc_inj, ws_base + pws.hc_inj.offset);
-		bind_device(attn_inj.hc_streams, ws_base + pws.hc_streams.offset);
-		if (auto const ok = qwen4_prefill::launch_hc_post_inject(ctx, prog, stream, attn_inj); !ok) {
+		if (auto const ok = qwen4_prefill::launch_hc_post_inject(ctx, prog, stream, injection<Inbox::Attention>()); !ok) {
 			return std::unexpected(from_device_error(ok.error()));
 		}
 		return {};
 	}
 
-	[[nodiscard]] auto experts(std::uint32_t layer, std::uint32_t sub_off) const -> core::Result<void, EngineError> {
+	[[nodiscard]] auto experts(std::uint32_t layer) const -> core::Result<void, EngineError> {
 		auto const& m = mega_w.moe[layer];
-		auto const sub_n = std::min<std::uint32_t>(core::narrow<std::uint32_t>(qwen4_prefill::moe_max_subchunk_tokens), chunk_tokens - sub_off);
-		auto const sub_in = ws_base + pws.hidden_rows.offset + (std::uint64_t{sub_off} * model::hidden * 2ULL);
-		if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::Router>(sub_n, device_address_of(m.router_weight), 0, sub_in,
+		auto const sub_in = ws_base + pws.hidden_rows.offset;
+		if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::Router>(chunk_tokens, device_address_of(m.router_weight), 0, sub_in,
 		                                ws_base + pws.moe_router_logits.offset); !ok) { return ok; }
 		auto route = qwen4_prefill::PrefillMoeRouteParams{};
-		route.sub_tokens = sub_n;
+		route.sub_tokens = chunk_tokens;
 		bind_device(route.router_logits, ws_base + pws.moe_router_logits.offset);
 		bind_device(route.top8_ids, ws_base + pws.moe_top8_ids.offset);
 		bind_device(route.top8_weights, ws_base + pws.moe_top8_weights.offset);
@@ -622,7 +650,7 @@ struct PrefillCardView {
 		auto const launch_grouped = [&](qwen4_prefill::MoeProjKind kind, driver::CUdeviceptr w, driver::CUdeviceptr s,
 		                                driver::CUdeviceptr s2, driver::CUdeviceptr act, driver::CUdeviceptr out) -> core::Result<void, EngineError> {
 			auto gp = qwen4_prefill::PrefillMoeGroupedParams{};
-			gp.sub_tokens = sub_n;
+			gp.sub_tokens = chunk_tokens;
 			gp.proj = kind;
 			bind_device(gp.csr_offsets, ws_base + pws.moe_csr_offsets.offset);
 			bind_device(gp.csr_tile_prefix, ws_base + pws.moe_csr_tile_prefix.offset);
@@ -642,7 +670,7 @@ struct PrefillCardView {
 		                                   device_address_of(m.expert_up_scales), device_address_of(m.expert_up_scale2),
 		                                   sub_in, ws_base + pws.moe_up_buf.offset); !ok) { return ok; }
 		auto sw_routed = qwen4_prefill::PrefillSwigluParams{};
-		sw_routed.total_elems = std::uint64_t{sub_n} * model::top_k_experts * model::moe_inter_per_card;
+		sw_routed.total_elems = std::uint64_t{chunk_tokens} * model::top_k_experts * model::moe_inter_per_card;
 		bind_device(sw_routed.gate_in_out, ws_base + pws.moe_gate_buf.offset);
 		bind_device(sw_routed.up_in, ws_base + pws.moe_up_buf.offset);
 		if (auto const ok = qwen4_prefill::launch_swiglu(ctx, prog, stream, sw_routed); !ok) { return std::unexpected(from_device_error(ok.error())); }
@@ -650,53 +678,33 @@ struct PrefillCardView {
 		                                   device_address_of(m.expert_down_scales), device_address_of(m.expert_down_scale2),
 		                                   ws_base + pws.moe_gate_buf.offset, ws_base + pws.moe_slot_out.offset); !ok) { return ok; }
 
-		if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::SharedGate>(sub_n, device_address_of(m.shared_gate_w),
+		if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::SharedGate>(chunk_tokens, device_address_of(m.shared_gate_w),
 		                                device_address_of(m.shared_gate_scales), sub_in, ws_base + pws.moe_shared_gate.offset); !ok) { return ok; }
-		if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::SharedUp>(sub_n, device_address_of(m.shared_up_w),
+		if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::SharedUp>(chunk_tokens, device_address_of(m.shared_up_w),
 		                                device_address_of(m.shared_up_scales), sub_in, ws_base + pws.moe_shared_up.offset); !ok) { return ok; }
 		auto sw_shared = qwen4_prefill::PrefillSwigluParams{};
-		sw_shared.total_elems = std::uint64_t{sub_n} * model::shared_inter_per_card;
+		sw_shared.total_elems = std::uint64_t{chunk_tokens} * model::shared_inter_per_card;
 		bind_device(sw_shared.gate_in_out, ws_base + pws.moe_shared_gate.offset);
 		bind_device(sw_shared.up_in, ws_base + pws.moe_shared_up.offset);
 		if (auto const ok = qwen4_prefill::launch_swiglu(ctx, prog, stream, sw_shared); !ok) { return std::unexpected(from_device_error(ok.error())); }
-		if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::SharedDown>(sub_n, device_address_of(m.shared_down_w),
+		if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::SharedDown>(chunk_tokens, device_address_of(m.shared_down_w),
 		                                device_address_of(m.shared_down_scales), ws_base + pws.moe_shared_gate.offset,
 		                                ws_base + pws.moe_shared_out.offset); !ok) { return ok; }
 
 		auto comb = qwen4_prefill::PrefillMoeCombineParams{};
-		comb.sub_tokens = sub_n;
-		comb.tok_offset = sub_off;
-		comb.nvlink_generation = hw.reduction;
+		comb.inject = injection<Inbox::Moe>();
 		bind_device(comb.sub_in, sub_in);
 		bind_device(comb.shared_gate_vec, device_address_of(m.shared_gate_vec));
 		bind_device(comb.shared_out, ws_base + pws.moe_shared_out.offset);
 		bind_device(comb.slot_out, ws_base + pws.moe_slot_out.offset);
 		bind_device(comb.top8_weights, ws_base + pws.moe_top8_weights.offset);
-		bind_device(comb.local_out, ws_base + pws.local_out.offset);
-		bind_device(comb.peer_out_dst, peer_ws + pws.peer_rx.offset);
-		bind_device(comb.local_peer_rx, ws_base + pws.peer_rx.offset);
-		bind_device(comb.peer_flags, peer_ws + pws.reduction_flags.offset);
-		bind_device(comb.local_flags, ws_base + pws.reduction_flags.offset);
-		bind_device(comb.hc_inj, ws_base + pws.hc_inj.offset);
-		bind_device(comb.hc_streams, ws_base + pws.hc_streams.offset);
 		if (auto const ok = qwen4_prefill::launch_moe_combine(ctx, prog, stream, comb); !ok) { return std::unexpected(from_device_error(ok.error())); }
 		return {};
 	}
 
 	[[nodiscard]] auto finish() const -> core::Result<void, EngineError> {
 		auto const card = idx == 0 ? model::Card::Zero : model::Card::One;
-		auto df2 = qwen4_draft::Dflash2InjectParams{};
-		bind_device(df2.weights, st_base + device_state_layout.dflash2_weights);
-		bind_device(df2.workspace, st_base + device_state_layout.dflash2_ws);
-		bind_device(df2.target_taps.mix_hidden, ws_base + pws.df2_prompt_taps.offset);
-		df2.target_taps.tap_stride_rows = core::narrow<unsigned>(model::df2_window);
-		bind_device(df2.ring, st_base + device_state_layout.dflash2_rings + slot * model::df2_ring_bytes_per_slot());
-		df2.inject_count = tap_count;
-		df2.inject_start_pos = prompt_len - tap_count;
-		if (auto const ok = qwen4_draft::launch_dflash2_inject(ctx, hw.draft_programs[idx], stream, df2); !ok) {
-			return std::unexpected(from_device_error(ok.error()));
-		}
-
+		if (auto ok = PromptTaps::inject(hw, idx, input.chunk.slot, taps); !ok) { return ok; }
 		if (input.chunk.read == sched::Read::Last) {
 			if (auto const ok = launch_hc_pre<qwen4_prefill::HcInjectMode::SkipInject>(mega_w.final_hc, {}); !ok) { return ok; }
 			if (auto const cleared = ctx.memset_vmm(stream, hw.workspace_slabs[idx], pws.phase_sync_counter.offset, 0, sizeof(std::uint32_t));
@@ -768,9 +776,7 @@ export [[nodiscard]] auto draft_tokens(DeviceHardware& hw, sched::Row const& row
 		df2.anchor_pos = core::narrow<unsigned>(row.position);
 		df2.draft_k = plan.draft_depth;
 		df2.nvlink_generation = hw.draft;
-		auto const ok = qwen4_draft::launch_dflash2_draft(hw.contexts[idx], hw.draft_programs[idx], stream, df2);
-		if (!ok) { return std::unexpected(from_device_error(ok.error())); }
-		return {};
+		return qwen4_draft::launch_dflash2_draft(hw.contexts[idx], hw.draft_programs[idx], stream, df2).transform_error(from_device_error);
 	});
 	if (!enqueued) { return std::unexpected(enqueued.error()); }
 	if (auto const copied = hw.contexts[0].copy_dtoh_vmm(hw.compute_streams[0], hw.draft_tokens_readback, 0, hw.state_slabs[0],
@@ -888,14 +894,7 @@ export [[nodiscard]] auto launch_card_decode(DeviceHardware& hw, model::Card car
 	bind_device(mega.settled_out, hw.settled_out.device_address());
 	bind_device(mega.top64_out, card == model::Card::Zero && any_logprobs == json::Logprobs::On ? hw.mega_top64_out.device_address() : driver::CUdeviceptr{0});
 	mega.card = card;
-
-
-
-	auto const mega_ok = qwen4_mega::launch_mega_step_tier_a_bf16kv(ctx, mega_prog, stream, mega);
-	if (!mega_ok) {
-		return std::unexpected(from_device_error(mega_ok.error()));
-	}
-	return {};
+	return qwen4_mega::launch_mega_step_tier_a_bf16kv(ctx, mega_prog, stream, mega).transform_error(from_device_error);
 }
 
 /** Launches `hadal_gdn_replay_commit` concurrently on BOTH cards with exact accepted row masks and waits for both. */
@@ -915,13 +914,10 @@ export [[nodiscard]] auto launch_and_wait_gdn_commit(DeviceHardware const& hw, s
 		commit.active_row_mask = commit_row_mask;
 		commit.accepted_rows = accepted_rows;
 
-		auto const ok = qwen4_mega::launch_gdn_replay_commit(hw.contexts[idx], hw.mega_programs[idx], hw.compute_streams[idx], commit);
-		return ok ? core::Result<void, EngineError>{} : std::unexpected(from_device_error(ok.error()));
+		return qwen4_mega::launch_gdn_replay_commit(hw.contexts[idx], hw.mega_programs[idx], hw.compute_streams[idx], commit)
+		    .transform_error(from_device_error);
 	});
-	if (!enqueued) {
-		return enqueued;
-	}
-	return wait_streams(hw, hw.compute_streams, deadline, "gdn_replay_commit");
+	return enqueued.and_then([&] { return wait_streams(hw, hw.compute_streams, deadline, "gdn_replay_commit"); });
 }
 
 enum class SnapshotTransferDir : std::uint8_t { SaveToBlocks, LoadFromBlocks };
@@ -1127,6 +1123,7 @@ export struct CudaBackend {
 	}
 
 	[[nodiscard]] auto launch_prefill(DeviceHardware& hw, PrefillStepInput const& input) const -> core::Result<void, EngineError> {
+		core::invariant(!input.chunk.tokens.empty() && input.chunk.tokens.size() <= sched::tuning.chunk_tokens);
 		auto const cards = std::array{PrefillCardView{.hw = hw, .input = input, .idx = 0}, PrefillCardView{.hw = hw, .input = input, .idx = 1}};
 		if (auto ok = both_cards([&](std::size_t i) { return cards[i].begin(); }); !ok) { return ok; }
 		// A full host launch queue can block behind a kernel waiting for its peer. Enqueue both ends before the next phase.
@@ -1137,10 +1134,8 @@ export struct CudaBackend {
 				return cards[i].launch_hc_pre<qwen4_prefill::HcInjectMode::ComputeInject>(cards[i].mega_w.moe_hc[layer], {});
 			});
 			if (!mixed) { return mixed; }
-			for (auto off = std::uint32_t{0}; off < cards[0].chunk_tokens; off += core::narrow<std::uint32_t>(qwen4_prefill::moe_max_subchunk_tokens)) {
-				++hw.reduction;
-				if (auto ok = both_cards([&](std::size_t i) { return cards[i].experts(layer, off); }); !ok) { return ok; }
-			}
+			++hw.reduction;
+			if (auto ok = both_cards([&](std::size_t i) { return cards[i].experts(layer); }); !ok) { return ok; }
 		}
 		if (input.chunk.read == sched::Read::Last) { ++hw.merge; }
 		return both_cards([&](std::size_t i) { return cards[i].finish(); });
@@ -1202,26 +1197,6 @@ export struct CudaBackend {
 				if (*checked) { scores.push_back(**checked); }
 				commit_mask |= std::uint64_t{1} << (row_cursor + i);
 			}
-
-			// The snapshot excludes the final token. An accepted stop occupies that position instead of a bonus.
-			auto const committed_rows = committed.size();
-			// The next cycle may reuse every tap row. Save just the accepted prefix into this slot's persistent ring now.
-			auto const injected = both_cards([&](std::size_t c) -> core::Result<void, EngineError> {
-				auto const st = hw.state_slabs[c].address();
-				auto df2 = qwen4_draft::Dflash2InjectParams{};
-				bind_device(df2.weights, st + device_state_layout.dflash2_weights);
-				bind_device(df2.workspace, st + device_state_layout.dflash2_ws);
-				bind_device(df2.ring, st + device_state_layout.dflash2_rings + slot * model::df2_ring_bytes_per_slot());
-				bind_device(df2.target_taps.mix_hidden, hw.workspace_slabs[c].address() + qwen4_mega::mega_workspace.df2_mix_taps +
-				                                        row_cursor * model::hidden * 2);
-				df2.target_taps.tap_stride_rows = core::narrow<unsigned>(model::max_verify_rows);
-				df2.inject_start_pos = core::narrow<unsigned>(row_in.row.position);
-				df2.inject_count = core::narrow<unsigned>(committed_rows);
-				auto const ok = qwen4_draft::launch_dflash2_inject(hw.contexts[c], hw.draft_programs[c], hw.compute_streams[c], df2);
-				if (!ok) { return std::unexpected(from_device_error(ok.error())); }
-				return {};
-			});
-			if (!injected) { return std::unexpected(injected.error()); }
 			row_cursor += 1 + row_in.proposals.size();
 			results.push_back({
 			    .spec_outcome = {.accepted_drafts = *accepted, .bonus = omit ? spec::BonusToken::OmittedOnStop : spec::BonusToken::Included,
@@ -1230,11 +1205,18 @@ export struct CudaBackend {
 			});
 		}
 
-		// The highest committed bit includes any holes left by shorter acceptances in previous slots.
-		if (commit_mask != 0) {
-			auto const committed = launch_and_wait_gdn_commit(hw, commit_mask, core::narrow<unsigned>(std::bit_width(commit_mask)), input.deadline);
-			if (!committed) { return std::unexpected(committed.error()); }
+		// Validate every outcome before committing any slot's tap history. The final token is outside the snapshot.
+		row_cursor = 0;
+		for (auto const [in, out] : std::views::zip(input.rows, results)) {
+			auto const taps = TapRows{.first = row_cursor, .count = out.spec_outcome.committed_tokens.size(), .position = in.row.position};
+			auto const saved = both_cards([&](std::size_t c) { return VerifyTaps::inject(hw, c, in.row.slot, taps); });
+			if (!saved) { return std::unexpected(saved.error()); }
+			row_cursor += 1 + in.proposals.size();
 		}
+		// The highest committed bit includes any holes left by shorter acceptances in previous slots.
+		core::invariant(commit_mask != 0);
+		auto const committed = launch_and_wait_gdn_commit(hw, commit_mask, core::narrow<unsigned>(std::bit_width(commit_mask)), input.deadline);
+		if (!committed) { return std::unexpected(committed.error()); }
 		auto const elapsed = std::max(std::chrono::nanoseconds{1}, std::chrono::steady_clock::now() - start);
 		return DecodeStepOutput{.rows = std::move(results), .took = elapsed};
 	}

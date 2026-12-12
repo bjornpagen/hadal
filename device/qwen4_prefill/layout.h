@@ -144,16 +144,20 @@ struct PrefillHcZParams {
 };
 
 struct PrefillHcLaneParams {
-	uint32_t chunk_tokens, tap_start, lane_c;
+	uint32_t chunk_tokens, lane_c;
 	prims::Bf16 const* hc_norm;
 	float* sub_in_f32;
 	prims::Bf16 *lane, *df2_tap_out;
 };
 
 struct PrefillHcInjectParams {
-	uint32_t chunk_tokens, tok_offset, nvlink_generation;
-	prims::Bf16 const* local_sub_out;
-	prims::Bf16* peer_sub_out_dst;
+	// Reuse follows the intervening peer publication, which follows its previous read.
+	static constexpr auto inbox_bytes = moe_max_subchunk_tokens * model::hidden * sizeof(prims::Bf16);
+	static_assert(2 * inbox_bytes <= prefill_workspace.peer_rx.bytes);
+	enum class Inbox : uint32_t { Attention = prefill_workspace.peer_rx.offset, Moe = Attention + inbox_bytes };
+
+	uint32_t chunk_tokens, nvlink_generation;
+	prims::Bf16 *local_out, *peer_out_dst;
 	prims::Bf16 const* local_peer_rx;
 	uint32_t* peer_flags;
 	uint32_t const* local_flags;
@@ -194,15 +198,9 @@ struct PrefillSwigluParams {
 };
 
 struct PrefillMoeCombineParams {
-	uint32_t sub_tokens, tok_offset, nvlink_generation;
+	PrefillHcInjectParams inject;
 	prims::Bf16 const *sub_in, *shared_gate_vec, *shared_out, *slot_out;
 	float const* top8_weights;
-	prims::Bf16 *local_out, *peer_out_dst;
-	prims::Bf16 const* local_peer_rx;
-	uint32_t* peer_flags;
-	uint32_t const* local_flags;
-	float const* hc_inj;
-	prims::Bf16* hc_streams;
 };
 
 struct PrefillLmHeadParams {

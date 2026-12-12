@@ -35,7 +35,7 @@ On Linux place the FP8 PLE table and DMA storage on NUMA node 0. Consult `hadal-
 
 The trunk has 30 gated delta network layers and 10 sparse attention layers. A sparse attention layer follows each group of three delta layers. Each layer routes a token to eight of 256 experts and a shared expert.
 
-- **Prefill** processes chunks of up to 8,192 tokens. The host enqueues both ends of each peer reduction before the next phase. The per-card arena reserves separate storage for incoming peer writes and persistent flags. Non-overlapping phases share scratch.
+- **Prefill** schedules up to 2,048 tokens per chunk. Attention and MoE write to separate regions of the peer buffer. Each rank must see the intervening peer publication before it can reuse a region. The host enqueues both ranks before moving to the next phase.
 - **Decode** runs a persistent grid. The router builds an ordered expert list and row map, then the expert kernels stream weight tiles with Ampere asynchronous copies. Committed GDN replay completes before a mixed cycle gives the workspace to prefill.
 - **Selection** screens eligible rows with FP64 error bounds and upward rounding. Rank 1 sends its top 64 candidates to rank 0, where the two lists merge and sampling runs once. Deterministic routing, reduction order and tie breaks apply in every build.
 - **Speculation** can use a forced grammar chain, a matching suffix or DFlash2. Each slot owns its proposals and verification scores. The scheduler commits only the accepted prefix and the selected target output.
