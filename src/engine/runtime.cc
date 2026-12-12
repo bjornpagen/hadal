@@ -5,7 +5,6 @@ import std;
 import engine.chat;
 import engine.core;
 import engine.driver;
-import engine.exec;
 import engine.grammar;
 import engine.hugepage;
 import engine.json;
@@ -125,12 +124,6 @@ struct SlotExecution {
 	Constraint grammar;
 	json::Logprobs logprobs;
 	std::uint8_t top_logprobs;
-
-	[[nodiscard]] auto presence_mask() const -> std::span<std::uint32_t const> {
-		static_assert(decltype(presence->words())::extent == presence_full_words);
-		if (presence_penalty > 0.0 && !presence->empty()) { return presence->words(); }
-		return {};
-	}
 };
 
 export [[nodiscard]] auto build_token_logprob(tokenizer::Tokenizer const& tokenizer, RowScores const& scored, std::uint8_t top_k)
@@ -297,7 +290,7 @@ template<kv::Geometry G>
 	constexpr auto kv_layout = make_kv_pool_layout<G>();
 	auto host_dma = contexts[0].allocate_mapped_slab(kv_layout.host_dma_total_bytes, config.host_slab_policy);
 	if (!host_dma) { return std::unexpected(from_device_error(host_dma.error())); }
-	auto host_ctrl = contexts[0].allocate_mapped_slab(model::cards * control_staging_layout.bytes_per_card, config.host_slab_policy);
+	auto host_ctrl = contexts[0].allocate_mapped<HostControls, 1>(config.host_slab_policy);
 	if (!host_ctrl) { return std::unexpected(from_device_error(host_ctrl.error())); }
 
 	auto settled = contexts[0].allocate_mapped<SettledSlot, model::slots>(config.host_slab_policy);
@@ -347,14 +340,6 @@ template<kv::Geometry G>
 	    .kv_layout = kv_layout,
 	    .ple_weight_scale = bundle.ple_weight_scale(),
 	};
-}
-
-[[nodiscard]] auto card_masks(grammar::Matcher const& matcher) {
-	auto masks = std::array<std::vector<std::uint32_t>, model::cards>{};
-	for (auto const card : {model::Card::Zero, model::Card::One}) {
-		masks[std::to_underlying(card)].assign_range(matcher.card_mask_u32(card));
-	}
-	return masks;
 }
 
 /**
@@ -448,7 +433,7 @@ public:
 		scheduler_->cancel(handle);
 	}
 
-	/** Executes one scheduled cycle via `engine.exec`: KV DMA + linear PLE staging -> concurrent dual-card launch -> settle. */
+	/** Executes one scheduled cycle: KV DMA + linear PLE staging -> concurrent dual-card launch -> settle. */
 	[[nodiscard]] auto step() -> core::Result<StepOutcome, EngineError> {
 		auto pre_ops = KvCollector{};
 		auto planned = scheduler_->plan(pre_ops);
@@ -505,14 +490,6 @@ public:
 			dst = dst.subspan(*gathered);
 			return {};
 		};
-		auto const launch = [](auto submit) -> core::Result<void, EngineError> {
-			auto result = exec::wait<EngineError>(exec::when_all(
-			    exec::from_result<void, EngineError>([submit] { return submit(model::Card::Zero); }),
-			    exec::from_result<void, EngineError>([submit] { return submit(model::Card::One); })));
-			if (!result) { return refuse(EngineFault::RuntimeFailed, "dual-card submit stopped"); }
-			if (!*result) { return std::unexpected(result->error()); }
-			return {};
-		};
 
 		// Prefill reuses the control DMA source and the GDN replay arena. Both ranks must have committed first.
 		auto decode_out = std::optional<DecodeStepOutput>{};
@@ -526,7 +503,7 @@ public:
 					if (auto ok = stage(dst, history, tokens); !ok) { return std::unexpected(ok.error()); }
 				}
 			}
-			if (auto ok = launch([&](model::Card c) { return backend_.launch_decode(*hardware_, c, *decode_in); }); !ok) {
+			if (auto ok = backend_.launch_decode(*hardware_, *decode_in); !ok) {
 				return std::unexpected(ok.error());
 			}
 			auto dec = backend_.complete_decode(*hardware_, *decode_in);
@@ -779,17 +756,16 @@ private:
 
 	[[nodiscard]] auto build_prefill_input(sched::Chunk const& chunk, std::chrono::steady_clock::time_point deadline) -> PrefillStepInput {
 		auto const& slot = slots_.at(chunk.request.bits);
-		auto constraint = StepConstraint::Unconstrained;
-		auto grammar_masks = std::array<std::vector<std::uint32_t>, model::cards>{};
+		auto grammar_masks = std::optional<GrammarRows>{};
 		if (auto const matcher = core::alternative<grammar::Matcher>(slot.grammar); matcher && chunk.read == sched::Read::Last) {
-			constraint = StepConstraint::Constrained;
-			grammar_masks = card_masks(*matcher);
+			grammar_masks.emplace(*matcher, 0UZ, 1UZ);
 		}
+		auto presence = std::vector<std::uint32_t>{};
+		if (slot.presence_penalty > 0.0 && !slot.presence->empty()) { presence.assign_range(slot.presence->words()); }
 		return PrefillStepInput{
 		    .chunk = chunk,
 		    .presence_penalty = slot.presence_penalty,
-		    .constraint = constraint,
-		    .presence_bitset = {std::from_range, slot.presence_mask()},
+		    .presence_bitset = std::move(presence),
 		    .grammar_masks = std::move(grammar_masks),
 		    .deadline = deadline,
 		    .logprobs = slot.logprobs,
@@ -800,19 +776,19 @@ private:
 	    -> core::Result<DecodeStepInput, EngineError> {
 		auto rows = std::vector<DecodeRowInput>{};
 		rows.reserve(batch.rows.size());
-		auto const active_streams = batch.rows.size();
+		auto grammar_masks = std::optional<GrammarRows>{};
+		auto packed = 0UZ;
 		for (auto const& row : batch.rows) {
 			auto& slot = slots_.at(row.request.bits);
-			auto grammar_masks = std::array<std::vector<std::uint32_t>, model::cards>{};
 			auto grammar_view = std::optional<spec::ActiveGrammarView>{};
 			if (auto const matcher = core::alternative<grammar::Matcher>(slot.grammar)) {
-				grammar_masks = card_masks(*matcher);
+				if (grammar_masks) { grammar_masks->append(*matcher); }
+				else { grammar_masks.emplace(*matcher, packed, batch.verify_rows); }
 				grammar_view.emplace(spec::ActiveGrammarView{.matcher = *matcher, .vocabulary = grammar_vocab_});
 			}
-			auto const constraint = grammar_view ? StepConstraint::Constrained : StepConstraint::Unconstrained;
 			auto const budget_rows = std::min<std::size_t>(1 + row.draft_depth, row.most);
 			auto const step_ctx = spec::StepContext{
-			    .active_streams = active_streams,
+			    .active_streams = batch.rows.size(),
 			    .verify_row_budget = std::clamp<std::size_t>(budget_rows, 1, model::max_verify_rows),
 			    .dflash2 = spec::Dflash2Availability::Available,
 			};
@@ -845,52 +821,31 @@ private:
 			if (!proposals) { return std::unexpected(proposals.error()); }
 			core::invariant(proposals->size() == count && count < step_ctx.verify_row_budget);
 			if (grammar_view && count > 0) {
-				auto const expanded = grammar_view->probe([&](grammar::Matcher& matcher) -> core::Result<std::size_t, grammar::MatchError> {
-					for (auto const [i, token] : std::views::enumerate(*proposals)) {
-						if (!matcher.allows(token)) { return std::unexpected(grammar::MatchError{.fault = grammar::MatchFault::Refused}); }
-						// Both terminators end verification. Their unused bonus row retains the last legal mask.
-						if (sched::ends_turn(token)) {
-							if (std::cmp_not_equal(i + 1, count)) { return std::unexpected(grammar::MatchError{.fault = grammar::MatchFault::Ended}); }
-						} else {
-							if (auto stepped = matcher.advance(grammar_vocab_, token); !stepped) { return std::unexpected(stepped.error()); }
-							auto const mask = matcher.mask(grammar_vocab_);
-							if (!mask) { return std::unexpected(mask.error()); }
-							// A speculative dead end is not committed. Keep the earlier choices and their last live bonus row.
-							if (mask->empty()) { return core::narrow<std::size_t>(i); }
-						}
-						grammar_masks[0].append_range(matcher.card_mask_u32(model::Card::Zero));
-						grammar_masks[1].append_range(matcher.card_mask_u32(model::Card::One));
-					}
-					return count;
-				});
+				auto const expanded = grammar_masks.value().expand(*grammar_view, *proposals);
 				if (!expanded) {
 					if (!openai::outgrown(expanded.error())) { return refuse(EngineFault::RuntimeFailed, "proposal violates the active grammar"); }
 					grammar_view.reset();
 					overrun(row.request, slot.grammar, expanded.error());
-					for (auto& mask : grammar_masks) { mask.resize(grammar::card_mask_words_u32); }
 				}
 				proposals->resize(expanded.value_or(0UZ));
 				if (proposals->empty()) { source = spec::DraftSource::None; }
 			}
+			auto const width = proposals->size() + 1;
+			if (grammar_masks && std::holds_alternative<std::monostate>(slot.grammar)) { grammar_masks->append_open(width); }
+			packed += width;
+			core::invariant(packed <= batch.verify_rows && (!grammar_masks || grammar_masks->size() == packed));
 			record_spec_source(source);
-			auto pres_cards = std::array<std::vector<std::uint32_t>, model::cards>{};
-			if (auto const mask = slot.presence_mask(); !mask.empty()) {
-				pres_cards[0].assign_range(mask.first<presence_card_words>());
-				pres_cards[1].assign_range(mask.last<presence_card_words>());
-			}
 			rows.push_back(DecodeRowInput{
 			    .row = row,
 			    .source = source,
-			    .presence_penalty = slot.presence_penalty,
-			    .constraint = constraint,
-			    .presence_bitsets = std::move(pres_cards),
-			    .grammar_masks = std::move(grammar_masks),
+			    .presence = {slot.presence_penalty, *slot.presence},
 			    .proposals = *std::move(proposals),
 			    .logprobs = slot.logprobs,
 			});
 		}
 		return DecodeStepInput{
 		    .rows = std::move(rows),
+		    .grammar_masks = std::move(grammar_masks),
 		    .deadline = deadline,
 		};
 	}

@@ -15,7 +15,6 @@ target_link_libraries(engine_engine PUBLIC
 	engine_chat
 	engine_core
 	engine_driver
-	engine_exec
 	engine_file
 	engine_grammar
 	engine_handle

@@ -294,7 +294,7 @@ struct DoubleBackend {
 
 	[[nodiscard]] auto complete_prefill(eng::DeviceHardware& hw, eng::PrefillStepInput const& input) -> core::Result<eng::PrefillStepOutput, eng::EngineError> {
 		if (auto const waited = eng::wait_streams(hw, hw.compute_streams, input.deadline, "prefill"); !waited) { return std::unexpected(waited.error()); }
-		if (input.constraint == eng::StepConstraint::Constrained) { observed_constrained_masks += input.grammar_masks[0].empty() ? 0 : 1; }
+		if (input.grammar_masks) { observed_constrained_masks += 1; }
 		else { observed_unconstrained_steps += 1; }
 		auto sampled = std::optional<tok::Id>{};
 		auto scores = std::optional<eng::RowScores>{};
@@ -305,10 +305,10 @@ struct DoubleBackend {
 		return eng::PrefillStepOutput{.done = {.sampled = sampled, .took = std::chrono::microseconds{250}}, .scores = scores};
 	}
 
-	[[nodiscard]] auto launch_decode(eng::DeviceHardware& hw, model::Card card, eng::DecodeStepInput const& input)
+	[[nodiscard]] auto launch_decode(eng::DeviceHardware& hw, eng::DecodeStepInput const& input)
 	    -> core::Result<void, eng::EngineError> {
-		decode_calls += 1;
-		return eng::launch_card_decode(hw, card, input);
+		decode_calls += model::cards;
+		return eng::CudaBackend{}.launch_decode(hw, input);
 	}
 
 	[[nodiscard]] auto complete_decode(eng::DeviceHardware& hw, eng::DecodeStepInput const& input)
@@ -325,12 +325,10 @@ struct DoubleBackend {
 		auto commit_mask = std::uint64_t{0};
 		auto row_cursor = std::size_t{0};
 		for (auto const& r : input.rows) {
-			if (r.constraint == eng::StepConstraint::Constrained && !r.grammar_masks[0].empty()) {
-				observed_constrained_masks += 1;
-			} else if (r.constraint == eng::StepConstraint::Unconstrained) {
-				observed_unconstrained_steps += 1;
-			}
-			if (!r.presence_bitsets[0].empty()) {
+			auto const open = !input.grammar_masks || input.grammar_masks->open(row_cursor);
+			if (open) { observed_unconstrained_steps += 1; }
+			else { observed_constrained_masks += 1; }
+			if (!r.presence.card(0).empty()) {
 				observed_presence_uploads += 1;
 			}
 			auto const source = r.source;
@@ -344,26 +342,26 @@ struct DoubleBackend {
 				committed.assign(toks.begin(), toks.begin() + core::narrow<std::ptrdiff_t>(accept_n));
 				accepted_drafts = accept_n;
 				if (accept_n < r.row.most && (committed.empty() || !sched::ends_turn(committed.back()))) {
-					committed.push_back(next_token(r.row.request.bits, r.grammar_masks, accepted_drafts));
+					committed.push_back(next_token(r.row.request.bits, input.grammar_masks, row_cursor + accepted_drafts));
 				} else {
 					bonus = spec::BonusToken::OmittedOnStop;
 				}
 			};
 			if (source == spec::DraftSource::GrammarJumpForward || source == spec::DraftSource::SuffixWide) {
 				accept_host_draft(r.proposals);
-			} else if (drafted > 0 && r.constraint == eng::StepConstraint::Unconstrained) {
+			} else if (drafted > 0 && open) {
 				auto const desired = std::min<std::size_t>({drafted, r.row.most - 1, std::size_t{2}});
 				for (auto i = std::size_t{0}; i < desired; ++i) {
-					auto const next = next_token(r.row.request.bits, r.grammar_masks, accepted_drafts);
+					auto const next = next_token(r.row.request.bits, input.grammar_masks, row_cursor + accepted_drafts);
 					committed.push_back(next);
 					accepted_drafts += 1;
 					if (sched::ends_turn(next)) { bonus = spec::BonusToken::OmittedOnStop; break; }
 				}
 				if (bonus == spec::BonusToken::Included) {
-					committed.push_back(next_token(r.row.request.bits, r.grammar_masks, accepted_drafts));
+					committed.push_back(next_token(r.row.request.bits, input.grammar_masks, row_cursor + accepted_drafts));
 				}
 			} else {
-				committed.push_back(next_token(r.row.request.bits, r.grammar_masks, accepted_drafts));
+				committed.push_back(next_token(r.row.request.bits, input.grammar_masks, row_cursor + accepted_drafts));
 			}
 
 			for (auto k = std::size_t{0}; k < committed.size() && row_cursor + k < model::max_verify_rows; ++k) {
@@ -391,16 +389,12 @@ struct DoubleBackend {
 	}
 
 private:
-	[[nodiscard]] auto next_token(std::uint64_t request_bits, std::array<std::vector<std::uint32_t>, model::cards> const& masks,
+	[[nodiscard]] auto next_token(std::uint64_t request_bits, std::optional<eng::GrammarRows> const& masks,
 	                              std::size_t row) -> tok::Id {
 		auto const cursor = cursors[request_bits]++;
 		auto const scripted = cursor < scripted_tokens.size() ? scripted_tokens[cursor] : tok::id(tok::Added::im_end);
-		if (masks[0].empty()) { return scripted; }
-		auto const allowed = [&](tok::Id token) {
-			auto const local = token % model::vocab_per_card;
-			auto const word = masks.at(token / model::vocab_per_card).at(row * eng::presence_card_words + local / 32);
-			return ((word >> (local % 32)) & 1U) != 0U;
-		};
+		if (!masks || masks->open(row)) { return scripted; }
+		auto const allowed = [&](tok::Id token) { return masks->allows(row, token); };
 		if (cursor < scripted_tokens.size() && allowed(scripted)) { return scripted; }
 		for (auto id = tok::Id{0}; id < model::sampled_vocabulary; ++id) {
 			if (!sched::ends_turn(id) && allowed(id)) { return id; }
@@ -624,19 +618,16 @@ auto dual_gpu_non_deadlocking_enqueue_and_settled_slot_abi(t::Context& ctx) -> v
 			    .rows = {{
 			        .row = sched_row,
 			        .source = spec::DraftSource::Dflash2,
-			        .presence_penalty = 0.0,
-			        .constraint = eng::StepConstraint::Unconstrained,
-			        .presence_bitsets = {},
-			        .grammar_masks = {},
+			        .presence = {0.0, sampling::PresenceSet{}},
 			        .proposals = {101, 202, 303},
 			    }},
+			    .grammar_masks = {},
 			    .deadline = deadline,
 			};
 
 			auto const launches_before = fake.launches().size();
-			auto const c0_ok = eng::launch_card_decode(hw, model::Card::Zero, decode_in);
-			auto const c1_ok = eng::launch_card_decode(hw, model::Card::One, decode_in);
-			ctx.expect(c0_ok.has_value() && c1_ok.has_value(), "both cards enqueue decode concurrently without blocking");
+			auto const launched = eng::CudaBackend{}.launch_decode(hw, decode_in);
+			ctx.expect(launched.has_value(), "both cards enqueue decode concurrently without blocking");
 			ctx.expect_eq(fake.live(fake_driver::Kind::Event), std::size_t{0});
 
 			// Verify neither card launched `hadal_gdn_replay_commit` prematurely before `settled_out` is read!
@@ -686,7 +677,7 @@ auto dual_gpu_non_deadlocking_enqueue_and_settled_slot_abi(t::Context& ctx) -> v
 			auto pre_in = eng::PrefillStepInput{
 			    .chunk = {.slot = slot5, .request = {1}, .from = 0, .tokens = {10, 20}, .read = sched::Read::Last, .rule = greedy_rule},
 			    .presence_penalty = 0.0,
-			    .constraint = eng::StepConstraint::Unconstrained, .presence_bitset = {}, .grammar_masks = {},
+			    .presence_bitset = {}, .grammar_masks = {},
 			    .deadline = deadline,
 			};
 			auto const pre_off_mark = fake.launches().size();
@@ -696,7 +687,7 @@ auto dual_gpu_non_deadlocking_enqueue_and_settled_slot_abi(t::Context& ctx) -> v
 			pre_in.logprobs = decode_in.rows[0].logprobs = json::Logprobs::On;
 			auto const lp_on_mark = fake.launches().size();
 			ctx.expect(eng::CudaBackend{}.launch_prefill(hw, pre_in).has_value() &&
-			           eng::launch_card_decode(hw, model::Card::Zero, decode_in).has_value() && eng::launch_card_decode(hw, model::Card::One, decode_in).has_value(), "Logprobs::On launched");
+			           eng::CudaBackend{}.launch_decode(hw, decode_in).has_value(), "Logprobs::On launched");
 			auto const check_top64 = [&](std::size_t from, std::size_t to, json::Logprobs mode) {
 				for (auto i = from; i < to; ++i) {
 					auto const& l = fake.launches()[i];

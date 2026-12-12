@@ -33,6 +33,14 @@ export inline constexpr std::size_t presence_card_words = qwen4_mega::lm_head_ma
 export inline constexpr std::size_t presence_full_words = 2 * presence_card_words;
 export inline constexpr std::size_t weight_upload_chunk_bytes = std::size_t{16} * 1024 * 1024;
 
+// Decode and its replay finish before prefill reuses token_ids. Both ranks consume the same packet.
+export struct DecodeControl {
+	std::array<std::uint32_t, model::max_verify_rows> token_ids, row_slots, row_positions;
+	std::array<sampling::Rule, model::slots> sampling_rules;
+	std::array<float, model::slots> presence_penalties;
+};
+static_assert(driver::Wire<DecodeControl> && sizeof(DecodeControl) <= model::prefill_max_chunk_tokens * sizeof(std::uint32_t));
+
 /** Compile-time 128-byte-aligned layout of all per-card persistent state, tables, masks, and weight descriptors inside `state_slabs[c]`. */
 export struct DeviceStateLayout {
 	std::size_t gdn_states;
@@ -54,6 +62,7 @@ export struct DeviceStateLayout {
 	std::size_t total_bytes;
 };
 
+constexpr DecodeControl decode_shape{};
 [[nodiscard]] consteval auto make_device_state_layout() -> DeviceStateLayout {
 	auto bump = model::BumpCursor{};
 	constexpr auto u32 = sizeof(std::uint32_t);
@@ -65,10 +74,10 @@ export struct DeviceStateLayout {
 	l.idx_k_tail = bump.reserve(model::slots * model::idx_k_tail_bytes_per_slot());
 	l.block_tables = bump.reserve(model::slots * model::kv_table_blocks * u32);
 	l.token_ids = bump.reserve(model::prefill_max_chunk_tokens * u32);
-	l.row_slots = bump.reserve(model::max_verify_rows * u32);
-	l.row_positions = bump.reserve(model::max_verify_rows * u32);
-	l.sampling_rules = bump.reserve(model::slots * sizeof(sampling::Rule));
-	l.presence_penalties = bump.reserve(model::slots * sizeof(float));
+	l.row_slots = l.token_ids + std::span{decode_shape.token_ids}.size_bytes();
+	l.row_positions = l.row_slots + std::span{decode_shape.row_slots}.size_bytes();
+	l.sampling_rules = l.row_positions + std::span{decode_shape.row_positions}.size_bytes();
+	l.presence_penalties = l.sampling_rules + std::span{decode_shape.sampling_rules}.size_bytes();
 	l.presence_bitsets = bump.reserve(model::slots * presence_card_words * u32);
 	l.prefill_presence_bitset = bump.reserve(presence_full_words * u32);
 	l.grammar_mask = bump.reserve(model::max_verify_rows * presence_card_words * u32);
@@ -79,6 +88,11 @@ export struct DeviceStateLayout {
 }
 
 export inline constexpr DeviceStateLayout device_state_layout = make_device_state_layout();
+static_assert(device_state_layout.presence_penalties + std::span{decode_shape.presence_penalties}.size_bytes() ==
+              device_state_layout.token_ids + sizeof(DecodeControl));
+static_assert(std::ranges::all_of(std::array{device_state_layout.row_slots, device_state_layout.row_positions,
+                                            device_state_layout.sampling_rules, device_state_layout.presence_penalties},
+                                  [](auto offset) { return offset % model::l2_line_bytes == 0; }));
 static_assert(model::allocated(device_state_layout.total_bytes) == model::tier_a_budget.slot_state);
 static_assert(qwen4_mega::mega_workspace.total_bytes <= qwen4_draft::Dflash2WorkspaceLayout::scratch.offset);
 static_assert(device_state_layout.mega_weights % model::l2_line_bytes == 0);
