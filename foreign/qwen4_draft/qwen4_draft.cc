@@ -4,7 +4,6 @@ module;
 export module engine.qwen4_draft;
 
 import std;
-import engine.core;
 import engine.driver;
 import engine.prims;
 import engine.ptx;
@@ -30,9 +29,5 @@ export using Dflash2DraftKernel = Spec<"hadal_dflash2_draft_block8", Dflash2Draf
 static_assert(driver::same_budget(Dflash2InjectKernel::budget, df2_inject_budget) &&
               driver::same_budget(Dflash2DraftKernel::budget, df2_draft_budget));
 export using DraftProgram = driver::Program<Dflash2InjectKernel, Dflash2DraftKernel>;
-export [[nodiscard]] auto load(driver::Context const& ctx) -> core::Result<DraftProgram, driver::DeviceError> { return driver::load_program<DraftProgram>(ctx); }
-
-export inline constexpr auto launch_dflash2_inject = driver::launcher<Dflash2InjectKernel>;
-export inline constexpr auto launch_dflash2_draft = driver::launcher<Dflash2DraftKernel>;
 
 }

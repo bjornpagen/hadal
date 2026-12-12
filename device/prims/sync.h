@@ -135,14 +135,19 @@ struct Mbarrier {
  */
 template<int stages_, unsigned fill_arrivals_, unsigned drain_arrivals_>
 struct StageRing {
+private:
+	using Protocol = StageProtocol<stages_, fill_arrivals_, drain_arrivals_>;
+
+	[[nodiscard]] __attribute__((device)) static auto barrier(SharedAddress base, StageCursor<stages_> cursor) -> Mbarrier {
+		return {.address = base.plus(8U * cursor.stage)};
+	}
+
+public:
 	static constexpr int stages = stages_;
-	static constexpr unsigned fill_arrivals = fill_arrivals_;
-	static constexpr unsigned drain_arrivals = drain_arrivals_;
-	using Cursor = StageCursor<stages>;
-	using Producer = ProducerCursor<stages>;
-	using Consumer = ConsumerCursor<stages>;
-	using Write = WriteTicket<stages>;
-	using Read = ReadTicket<stages>;
+	using Producer = Protocol::Producer;
+	using Consumer = Protocol::Consumer;
+	using Write = Protocol::Write;
+	using Read = Protocol::Read;
 
 	/** The barriers' storage, a member of the kernel's shared layout. */
 	using Storage = StageBarriers<stages>;
@@ -154,19 +159,11 @@ struct StageRing {
 		return {.full_base = shared_address(storage.full), .empty_base = shared_address(storage.empty)};
 	}
 
-	[[nodiscard]] __attribute__((device)) auto full(Cursor cursor) const -> Mbarrier {
-		return {.address = full_base.plus(8U * cursor.stage)};
-	}
-
-	[[nodiscard]] __attribute__((device)) auto empty(Cursor cursor) const -> Mbarrier {
-		return {.address = empty_base.plus(8U * cursor.stage)};
-	}
-
 	/** Arms every barrier; one thread, followed by a block-wide barrier before any other use. */
 	__attribute__((device)) void init() const {
 		for (unsigned stage = 0; stage < static_cast<unsigned>(stages); ++stage) {
-			Mbarrier{.address = full_base.plus(8U * stage)}.init(fill_arrivals);
-			Mbarrier{.address = empty_base.plus(8U * stage)}.init(drain_arrivals);
+			Mbarrier{.address = full_base.plus(8U * stage)}.init(fill_arrivals_);
+			Mbarrier{.address = empty_base.plus(8U * stage)}.init(drain_arrivals_);
 		}
 	}
 
@@ -178,21 +175,21 @@ struct StageRing {
 		}
 	}
 
-	/** Linear producer typestate: awaits a free stage and grants an exclusive `WriteTicket` for it. */
+	/** Linear producer typestate: awaits a free stage and grants an exclusive write ticket for it. */
 	[[nodiscard]] __attribute__((device, always_inline)) auto acquire_write(Producer&& cursor, Backoff backoff) const -> Write {
-		empty(cursor.inner_).wait(cursor.inner_.empty_parity(), backoff);
+		barrier(empty_base, cursor.inner_).wait(cursor.inner_.empty_parity(), backoff);
 		return Write{cursor.inner_};
 	}
 
 	/** Linear producer typestate: binds prior `cp.async` copies to the stage's full barrier and advances the cursor. */
 	[[nodiscard]] __attribute__((device, always_inline)) auto commit_filled(Write&& ticket) const -> Producer {
-		full(ticket.inner_).arrive_on_copies();
+		barrier(full_base, ticket.inner_).arrive_on_copies();
 		return Producer{ticket.inner_.next()};
 	}
 
-	/** Linear consumer typestate: awaits a filled stage and grants a `ReadTicket` for it. */
+	/** Linear consumer typestate: awaits a filled stage and grants a read ticket for it. */
 	[[nodiscard]] __attribute__((device, always_inline)) auto acquire_read(Consumer&& cursor, Backoff backoff) const -> Read {
-		full(cursor.inner_).wait(cursor.inner_.full_parity(), backoff);
+		barrier(full_base, cursor.inner_).wait(cursor.inner_.full_parity(), backoff);
 		return Read{cursor.inner_};
 	}
 
@@ -200,7 +197,7 @@ struct StageRing {
 	[[nodiscard]] __attribute__((device, always_inline)) auto release_drained_warp(Read&& ticket, unsigned lane_id) const -> Consumer {
 		sync_warp();
 		if (lane_id == 0U) {
-			empty(ticket.inner_).arrive();
+			barrier(empty_base, ticket.inner_).arrive();
 		}
 		return Consumer{ticket.inner_.next()};
 	}

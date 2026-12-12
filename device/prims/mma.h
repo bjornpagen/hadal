@@ -65,53 +65,78 @@ template<fragment::Transpose transpose>
 	return loaded;
 }
 
-/**
- * Loads a 16x16 `AFragment` from a `Swizzle`-laid-out BF16 shared tile at `(row_base, col_base)` where `col_base` is
- * in BF16 elements (multiple of 8). `Plain` maps `(row, col)` to `(m, k)`; `Transposed` maps `(row, col)` to `(k, m)`.
- */
-template<fragment::SwizzleLayout Swizzle, fragment::Transpose transpose>
-    requires(Swizzle::rows >= 16)
+// A and B visit the same 8-row phases in opposite orders. Each phase holds its chunk fixed,
+// so the eight-row conflict proof applies regardless of matrix order or register transposition.
+enum class MatrixOrder : unsigned char { ColumnMajor, RowMajor };
+
+template<fragment::Transpose transpose>
+inline constexpr auto a_order = transpose == fragment::Transpose::Plain ? MatrixOrder::ColumnMajor : MatrixOrder::RowMajor;
+template<fragment::Transpose transpose>
+inline constexpr auto b_order = transpose == fragment::Transpose::Plain ? MatrixOrder::RowMajor : MatrixOrder::ColumnMajor;
+
+template<class Layout, int phases, MatrixOrder order>
+concept MatrixTile = fragment::SwizzleLayout<Layout> && (phases == 2 || phases == 4) &&
+    (Layout::rows >= 8 * (order == MatrixOrder::ColumnMajor ? 2 : phases / 2)) &&
+    (Layout::chunks_per_row >= (order == MatrixOrder::ColumnMajor ? phases / 2 : 2)) && fragment::conflict_free<Layout>();
+
+template<class Layout, int phases, MatrixOrder order>
+    requires MatrixTile<Layout, phases, order>
+[[nodiscard]] __attribute__((always_inline)) constexpr auto
+matrix_row(SharedAddress base, int row, int col, unsigned lane) -> SharedAddress {
+	int const matrix = phases == 2 ? static_cast<int>((lane >> 3U) & 1U) : static_cast<int>(lane) / 8;
+	int const row_offset = order == MatrixOrder::ColumnMajor ? 8 * (matrix % 2) : 8 * (matrix / 2);
+	int const col_offset = order == MatrixOrder::ColumnMajor ? matrix / 2 : matrix % 2;
+	int const index = row + row_offset + static_cast<int>(lane) % 8;
+	int const chunk = col / 8 + col_offset;
+	return base.plus(static_cast<unsigned>(Layout::offset(index, chunk)));
+}
+
+// Check actual addresses against the register maps at a nonzero tile origin. Ignored x2 lanes
+// repeat valid addresses, and B2's second register pair belongs to the adjacent N tile.
+template<fragment::Transpose transpose>
+[[nodiscard]] consteval auto verify_matrix_rows() -> bool {
+	using Tile = fragment::XorSwizzle<128, 32>;
+	constexpr SharedAddress base{.value = 128U};
+	constexpr int row = 8, col = 16;
+	for (unsigned lane = 0; lane < fragment::lanes; ++lane) {
+		int const reg = static_cast<int>(lane / 8U);
+		auto const address = [lane](int r, int c) {
+			int const i = transpose == fragment::Transpose::Plain ? r : c;
+			int const j = transpose == fragment::Transpose::Plain ? c : r;
+			return base.value + static_cast<unsigned>(Tile::offset(row + i + static_cast<int>(lane % 8U), (col + j) / 8));
+		};
+		auto const a = fragment::a(0, reg, 0);
+		auto const b = fragment::b(0, reg % 2, 0);
+		if (matrix_row<Tile, 4, a_order<transpose>>(base, row, col, lane).value != address(a.row, a.column) ||
+		    matrix_row<Tile, 2, b_order<transpose>>(base, row, col, lane).value != address(b.column, b.row) ||
+		    matrix_row<Tile, 4, b_order<transpose>>(base, row, col, lane).value != address(b.column + 8 * (reg / 2), b.row)) {
+			return false;
+		}
+	}
+	return true;
+}
+static_assert(verify_matrix_rows<fragment::Transpose::Plain>() && verify_matrix_rows<fragment::Transpose::Transposed>());
+
+template<class Swizzle, fragment::Transpose transpose>
+    requires MatrixTile<Swizzle, 4, a_order<transpose>>
 [[nodiscard]] __attribute__((device, always_inline)) inline auto
 ldmatrix_a(SharedAddress tile_base, int row_base, int col_base, unsigned lane_id) -> AFragment {
-	int const matrix = static_cast<int>(lane_id) / 8;
-	int const row_offset = transpose == fragment::Transpose::Plain ? 8 * (matrix % 2) : 8 * (matrix / 2);
-	int const col_offset = transpose == fragment::Transpose::Plain ? (matrix / 2) : (matrix % 2);
-	int const row = row_base + row_offset + (static_cast<int>(lane_id) % 8);
-	int const chunk_col = (col_base / 8) + col_offset;
-	Matrices4 const m = ldmatrix_x4<transpose>(tile_base.plus(static_cast<unsigned>(Swizzle::offset(row, chunk_col))));
+	auto const m = ldmatrix_x4<transpose>(matrix_row<Swizzle, 4, a_order<transpose>>(tile_base, row_base, col_base, lane_id));
 	return {.reg = {m.reg[0], m.reg[1], m.reg[2], m.reg[3]}};
 }
 
-/**
- * Loads one 16x8 `BFragment` via `ldmatrix.m8n8.x2` from a `Swizzle` shared tile at `(row_base, col_base)`:
- * `Plain` requires `Swizzle::rows >= 8` (structurally eliminating OOB reads on 8-row tiles); `Transposed` requires `>= 16`.
- */
-template<fragment::SwizzleLayout Swizzle, fragment::Transpose transpose>
-    requires(transpose == fragment::Transpose::Plain ? Swizzle::rows >= 8 : Swizzle::rows >= 16)
+template<class Swizzle, fragment::Transpose transpose>
+    requires MatrixTile<Swizzle, 2, b_order<transpose>>
 [[nodiscard]] __attribute__((device, always_inline)) inline auto
 ldmatrix_b1(SharedAddress tile_base, int row_base, int col_base, unsigned lane_id) -> BFragment {
-	int const matrix = static_cast<int>((lane_id >> 3U) & 1U);
-	int const row_offset = transpose == fragment::Transpose::Plain ? 0 : 8 * matrix;
-	int const col_offset = transpose == fragment::Transpose::Plain ? matrix : 0;
-	int const row = row_base + row_offset + (static_cast<int>(lane_id) % 8);
-	int const chunk_col = (col_base / 8) + col_offset;
-	return ldmatrix_x2<transpose>(tile_base.plus(static_cast<unsigned>(Swizzle::offset(row, chunk_col))));
+	return ldmatrix_x2<transpose>(matrix_row<Swizzle, 2, b_order<transpose>>(tile_base, row_base, col_base, lane_id));
 }
 
-/**
- * Loads two 16x8 `BFragment`s (packed in `Matrices4`, `{reg[0], reg[1]}` and `{reg[2], reg[3]}`) from a `Swizzle`
- * shared tile at `(row_base, col_base)` (`col_base` in BF16 elements, multiple of 8; requires `Swizzle::rows >= 16`).
- */
-template<fragment::SwizzleLayout Swizzle, fragment::Transpose transpose>
-    requires(Swizzle::rows >= 16)
+template<class Swizzle, fragment::Transpose transpose>
+    requires MatrixTile<Swizzle, 4, b_order<transpose>>
 [[nodiscard]] __attribute__((device, always_inline)) inline auto
 ldmatrix_b2(SharedAddress tile_base, int row_base, int col_base, unsigned lane_id) -> Matrices4 {
-	int const matrix = static_cast<int>(lane_id) / 8;
-	int const row_offset = transpose == fragment::Transpose::Plain ? 8 * (matrix / 2) : 8 * (matrix % 2);
-	int const col_offset = transpose == fragment::Transpose::Plain ? (matrix % 2) : (matrix / 2);
-	int const row = row_base + row_offset + (static_cast<int>(lane_id) % 8);
-	int const chunk_col = (col_base / 8) + col_offset;
-	return ldmatrix_x4<transpose>(tile_base.plus(static_cast<unsigned>(Swizzle::offset(row, chunk_col))));
+	return ldmatrix_x4<transpose>(matrix_row<Swizzle, 4, b_order<transpose>>(tile_base, row_base, col_base, lane_id));
 }
 
 /** Builds a column-0 `BFragment` for `M = 1` tensor-core matvec from 16B-aligned SMEM `x_smem[k_base .. k_base + 15]`. */
@@ -180,21 +205,6 @@ __attribute__((device)) inline void mma(Accumulator& accumulator, AFragment cons
 }
 
 static_assert(decode::select_lut == 0xE4U, "decode_word spells the select table inline");
-
-/** Two k16 steps of A fragments from one lane's baked 16 bytes (`fragment::weight` order). */
-struct AFragments2 {
-	AFragment step[2];
-};
-
-[[nodiscard]] __attribute__((device)) inline auto decode_chunk(Chunk chunk) -> AFragments2 {
-	AFragments2 decoded{};
-	for (decltype(sizeof(0)) step = 0; step < 2; ++step) {
-		decode::Pairs const low_k = decode_word(chunk.word[2 * step]);
-		decode::Pairs const high_k = decode_word(chunk.word[2 * step + 1]);
-		decoded.step[step] = {.reg = {low_k.top.bits, low_k.bottom.bits, high_k.top.bits, high_k.bottom.bits}};
-	}
-	return decoded;
-}
 
 /** A bf16x2 register's first element widened to fp32, by a byte permute on the integer pipe. */
 [[nodiscard]] __attribute__((device)) inline auto widen_first(Bf16x2 pair) -> float {

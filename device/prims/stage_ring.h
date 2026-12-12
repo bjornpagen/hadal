@@ -54,88 +54,36 @@ template<class T>
 template<int stages_, unsigned fill_arrivals_, unsigned drain_arrivals_>
 struct StageRing;
 
-/** Move-only write ticket granted by `StageRing::acquire_write`; holds only `(stage, parity)` (0 extra registers). */
-template<int stages_>
-class [[nodiscard]] WriteTicket {
+// Equal stage counts do not imply equal arrival obligations. Only the matching ring can grant and retire a ticket.
+template<int stages, unsigned fill, unsigned drain>
+class StageProtocol {
+	static_assert(fill > 0U && drain > 0U);
+	using Cursor = StageCursor<stages>;
+	enum class Role : unsigned char { Producer, Consumer, Write, Read };
+
+	template<Role role>
+	class [[nodiscard]] Capability {
+		friend struct StageRing<stages, fill, drain>;
+		static constexpr bool is_cursor = role == Role::Producer || role == Role::Consumer;
+		Cursor inner_;
+		explicit constexpr Capability(Cursor inner) noexcept : inner_{inner} {}
+
+	public:
+		constexpr Capability(Capability&&) noexcept = default;
+		constexpr auto operator=(Capability&&) noexcept -> Capability& = default;
+
+		[[nodiscard]] static constexpr auto start() -> Capability requires is_cursor { return Capability{Cursor::start()}; }
+		[[nodiscard]] constexpr auto stage() const -> unsigned requires (!is_cursor) { return inner_.stage; }
+	};
+
 public:
-	static constexpr int stages = stages_;
-	WriteTicket(WriteTicket const&) = delete;
-	auto operator=(WriteTicket const&) -> WriteTicket& = delete;
-	constexpr WriteTicket(WriteTicket&&) noexcept = default;
-	constexpr auto operator=(WriteTicket&&) noexcept -> WriteTicket& = default;
-
-	[[nodiscard]] constexpr auto stage() const -> unsigned { return inner_.stage; }
-
-private:
-	explicit constexpr WriteTicket(StageCursor<stages_> inner) noexcept : inner_{inner} {}
-	template<int, unsigned, unsigned>
-	friend struct StageRing;
-
-	StageCursor<stages_> inner_;
+	using Producer = Capability<Role::Producer>;
+	using Consumer = Capability<Role::Consumer>;
+	using Write = Capability<Role::Write>;
+	using Read = Capability<Role::Read>;
+	static_assert(sizeof(Producer) == sizeof(Cursor) && sizeof(Consumer) == sizeof(Cursor) &&
+	              sizeof(Write) == sizeof(Cursor) && sizeof(Read) == sizeof(Cursor));
 };
-
-/** Move-only producer cursor with no public `.next()`; advances only through `acquire_write` -> `commit_filled`. */
-template<int stages_>
-class [[nodiscard]] ProducerCursor {
-public:
-	static constexpr int stages = stages_;
-	ProducerCursor(ProducerCursor const&) = delete;
-	auto operator=(ProducerCursor const&) -> ProducerCursor& = delete;
-	constexpr ProducerCursor(ProducerCursor&&) noexcept = default;
-	constexpr auto operator=(ProducerCursor&&) noexcept -> ProducerCursor& = default;
-
-	[[nodiscard]] static constexpr auto start() -> ProducerCursor { return ProducerCursor{StageCursor<stages_>::start()}; }
-
-private:
-	explicit constexpr ProducerCursor(StageCursor<stages_> inner) noexcept : inner_{inner} {}
-	template<int, unsigned, unsigned>
-	friend struct StageRing;
-
-	StageCursor<stages_> inner_;
-};
-
-/** Move-only read ticket granted by `StageRing::acquire_read`; holds only `(stage, parity)` (0 extra registers). */
-template<int stages_>
-class [[nodiscard]] ReadTicket {
-public:
-	static constexpr int stages = stages_;
-	ReadTicket(ReadTicket const&) = delete;
-	auto operator=(ReadTicket const&) -> ReadTicket& = delete;
-	constexpr ReadTicket(ReadTicket&&) noexcept = default;
-	constexpr auto operator=(ReadTicket&&) noexcept -> ReadTicket& = default;
-
-	[[nodiscard]] constexpr auto stage() const -> unsigned { return inner_.stage; }
-
-private:
-	explicit constexpr ReadTicket(StageCursor<stages_> inner) noexcept : inner_{inner} {}
-	template<int, unsigned, unsigned>
-	friend struct StageRing;
-
-	StageCursor<stages_> inner_;
-};
-
-/** Move-only consumer cursor with no public `.next()`; advances only through `acquire_read` -> `release_drained_warp`. */
-template<int stages_>
-class [[nodiscard]] ConsumerCursor {
-public:
-	static constexpr int stages = stages_;
-	ConsumerCursor(ConsumerCursor const&) = delete;
-	auto operator=(ConsumerCursor const&) -> ConsumerCursor& = delete;
-	constexpr ConsumerCursor(ConsumerCursor&&) noexcept = default;
-	constexpr auto operator=(ConsumerCursor&&) noexcept -> ConsumerCursor& = default;
-
-	[[nodiscard]] static constexpr auto start() -> ConsumerCursor { return ConsumerCursor{StageCursor<stages_>::start()}; }
-
-private:
-	explicit constexpr ConsumerCursor(StageCursor<stages_> inner) noexcept : inner_{inner} {}
-	template<int, unsigned, unsigned>
-	friend struct StageRing;
-
-	StageCursor<stages_> inner_;
-};
-
-static_assert(sizeof(ProducerCursor<3>) == sizeof(StageCursor<3>) && sizeof(WriteTicket<3>) == sizeof(StageCursor<3>) &&
-              sizeof(ConsumerCursor<3>) == sizeof(StageCursor<3>) && sizeof(ReadTicket<3>) == sizeof(StageCursor<3>));
 
 /** The storage of a ring's barriers: a full and an empty mbarrier (8 bytes each) per stage, in the kernel's layout. */
 template<int stages>

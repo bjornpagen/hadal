@@ -386,9 +386,9 @@ auto qwen4_all_kernels_load_and_launch(t::Context& ctx) -> void {
 			return;
 		}
 		auto stream = ctx0->create_stream();
-		auto mega_prog = mega::load(*ctx0);
-		auto pref_prog = prefill::load(*ctx0);
-		auto draft_prog = draft::load(*ctx0);
+		auto mega_prog = ctx0->load<mega::MegaProgram>();
+		auto pref_prog = ctx0->load<prefill::PrefillProgram>();
+		auto draft_prog = ctx0->load<draft::DraftProgram>();
 		if (!ctx.expect(stream && mega_prog && pref_prog && draft_prog, "all 3 Qwen4 PTX programs load and verify all ABI signatures")) {
 			return;
 		}
@@ -397,30 +397,30 @@ auto qwen4_all_kernels_load_and_launch(t::Context& ctx) -> void {
 		mega_params.active_rows = 4;
 		auto gdn_commit = mega::GdnCommitParams{};
 		gdn_commit.accepted_rows = 3;
-		ctx.expect(mega::launch_mega_step_tier_a_bf16kv(*ctx0, *mega_prog, *stream, mega_params).has_value(), "mega tier a bf16kv");
-		ctx.expect(mega::launch_gdn_replay_commit(*ctx0, *mega_prog, *stream, gdn_commit).has_value(), "gdn replay commit");
+		ctx.expect(ctx0->launch<mega::MegaStepTierABf16KvKernel>(*mega_prog, *stream, mega_params).has_value(), "mega tier a bf16kv");
+		ctx.expect(ctx0->launch<mega::GdnReplayCommitKernel>(*mega_prog, *stream, gdn_commit).has_value(), "gdn replay commit");
 
-		ctx.expect(prefill::launch_moe_grouped_nvfp4(*ctx0, *pref_prog, *stream, prefill::PrefillMoeGroupedParams{}).has_value(), "prefill 1");
-		ctx.expect(prefill::launch_gemm_int8(*ctx0, *pref_prog, *stream, prefill::PrefillParams{}).has_value(), "prefill 3");
-		ctx.expect(prefill::launch_gemm_bf16(*ctx0, *pref_prog, *stream, prefill::PrefillParams{}).has_value(), "prefill 4");
-		ctx.expect(prefill::launch_gdn_wy(*ctx0, *pref_prog, *stream, prefill::GdnWyParams{}).has_value(), "prefill 5");
-		ctx.expect(prefill::launch_qsa_fa2_bf16kv(*ctx0, *pref_prog, *stream, prefill::QsaFa2Params{}).has_value(), "prefill 6");
-		ctx.expect(prefill::launch_embed_hc_init(*ctx0, *pref_prog, *stream, prefill::PrefillEmbedParams{}).has_value(), "prefill 9");
-		ctx.expect(prefill::launch_hc_pre_norm(*ctx0, *pref_prog, *stream, prefill::PrefillHcNormParams{}).has_value(), "prefill 10");
-		ctx.expect(prefill::launch_hc_z_silu(*ctx0, *pref_prog, *stream, prefill::PrefillHcZParams{}).has_value(), "prefill 11");
-		ctx.expect(prefill::launch_hc_accum_lane(*ctx0, *pref_prog, *stream, prefill::PrefillHcLaneParams{}).has_value(), "prefill 12");
-		ctx.expect(prefill::launch_hc_post_inject(*ctx0, *pref_prog, *stream, prefill::PrefillHcInjectParams{}).has_value(), "prefill 13");
-		ctx.expect(prefill::launch_ple_unpack(*ctx0, *pref_prog, *stream, prefill::PrefillPleParams{}).has_value(), "prefill 14");
-		ctx.expect(prefill::launch_ple_gate_norm(*ctx0, *pref_prog, *stream, prefill::PrefillPleParams{}).has_value(), "prefill 15");
-		ctx.expect(prefill::launch_ple_conv(*ctx0, *pref_prog, *stream, prefill::PrefillPleParams{}).has_value(), "prefill 16");
-		ctx.expect(prefill::launch_gdn_ab(*ctx0, *pref_prog, *stream, prefill::PrefillGdnAbParams{}).has_value(), "prefill 17");
-		ctx.expect(prefill::launch_moe_route_csr(*ctx0, *pref_prog, *stream, prefill::PrefillMoeRouteParams{}).has_value(), "prefill 18");
-		ctx.expect(prefill::launch_swiglu(*ctx0, *pref_prog, *stream, prefill::PrefillSwigluParams{}).has_value(), "prefill 19");
-		ctx.expect(prefill::launch_moe_combine(*ctx0, *pref_prog, *stream, prefill::PrefillMoeCombineParams{}).has_value(), "prefill 20");
-		ctx.expect(prefill::launch_lm_head_last(*ctx0, *pref_prog, *stream, prefill::PrefillLmHeadParams{}).has_value(), "prefill 21");
+		ctx.expect(ctx0->launch<prefill::PrefillMoeGroupedNvFp4Kernel>(*pref_prog, *stream, prefill::PrefillMoeGroupedParams{}).has_value(), "prefill 1");
+		ctx.expect(ctx0->launch<prefill::PrefillGemmInt8Kernel>(*pref_prog, *stream, prefill::PrefillParams{}).has_value(), "prefill 3");
+		ctx.expect(ctx0->launch<prefill::PrefillGemmBf16Kernel>(*pref_prog, *stream, prefill::PrefillParams{}).has_value(), "prefill 4");
+		ctx.expect(ctx0->launch<prefill::PrefillGdnWyKernel>(*pref_prog, *stream, prefill::GdnWyParams{}).has_value(), "prefill 5");
+		ctx.expect(ctx0->launch<prefill::PrefillQsaFa2Bf16KvKernel>(*pref_prog, *stream, prefill::QsaFa2Params{}).has_value(), "prefill 6");
+		ctx.expect(ctx0->launch<prefill::PrefillEmbedHcInitKernel>(*pref_prog, *stream, prefill::PrefillEmbedParams{}).has_value(), "prefill 9");
+		ctx.expect(ctx0->launch<prefill::PrefillHcPreNormKernel>(*pref_prog, *stream, prefill::PrefillHcNormParams{}).has_value(), "prefill 10");
+		ctx.expect(ctx0->launch<prefill::PrefillHcZSiluKernel>(*pref_prog, *stream, prefill::PrefillHcZParams{}).has_value(), "prefill 11");
+		ctx.expect(ctx0->launch<prefill::PrefillHcAccumLaneKernel>(*pref_prog, *stream, prefill::PrefillHcLaneParams{}).has_value(), "prefill 12");
+		ctx.expect(ctx0->launch<prefill::PrefillHcPostInjectKernel>(*pref_prog, *stream, prefill::PrefillHcInjectParams{}).has_value(), "prefill 13");
+		ctx.expect(ctx0->launch<prefill::PrefillPleUnpackKernel>(*pref_prog, *stream, prefill::PrefillPleParams{}).has_value(), "prefill 14");
+		ctx.expect(ctx0->launch<prefill::PrefillPleGateNormKernel>(*pref_prog, *stream, prefill::PrefillPleParams{}).has_value(), "prefill 15");
+		ctx.expect(ctx0->launch<prefill::PrefillPleConvKernel>(*pref_prog, *stream, prefill::PrefillPleParams{}).has_value(), "prefill 16");
+		ctx.expect(ctx0->launch<prefill::PrefillGdnAbKernel>(*pref_prog, *stream, prefill::PrefillGdnAbParams{}).has_value(), "prefill 17");
+		ctx.expect(ctx0->launch<prefill::PrefillMoeRouteCsrKernel>(*pref_prog, *stream, prefill::PrefillMoeRouteParams{}).has_value(), "prefill 18");
+		ctx.expect(ctx0->launch<prefill::PrefillSwigluKernel>(*pref_prog, *stream, prefill::PrefillSwigluParams{}).has_value(), "prefill 19");
+		ctx.expect(ctx0->launch<prefill::PrefillMoeCombineKernel>(*pref_prog, *stream, prefill::PrefillMoeCombineParams{}).has_value(), "prefill 20");
+		ctx.expect(ctx0->launch<prefill::PrefillLmHeadLastKernel>(*pref_prog, *stream, prefill::PrefillLmHeadParams{}).has_value(), "prefill 21");
 
-		ctx.expect(draft::launch_dflash2_inject(*ctx0, *draft_prog, *stream, draft::Dflash2InjectParams{}).has_value(), "draft 1");
-		ctx.expect(draft::launch_dflash2_draft(*ctx0, *draft_prog, *stream, draft::Dflash2DraftParams{}).has_value(), "draft 2");
+		ctx.expect(ctx0->launch<draft::Dflash2InjectKernel>(*draft_prog, *stream, draft::Dflash2InjectParams{}).has_value(), "draft 1");
+		ctx.expect(ctx0->launch<draft::Dflash2DraftKernel>(*draft_prog, *stream, draft::Dflash2DraftParams{}).has_value(), "draft 2");
 
 		auto const launches = fake.launches();
 		constexpr auto count = mega::MegaProgram::kernel_count + prefill::PrefillProgram::kernel_count + draft::DraftProgram::kernel_count;
@@ -453,7 +453,7 @@ auto jit_rejection_and_exhaustive_fault_injection(t::Context& ctx) -> void {
 		{
 			auto ctx0 = driver::Context::retain(fake.driver().cuda, 0);
 			if (ctx.expect(ctx0.has_value(), "context retained")) {
-				auto const rejected = mega::load(*ctx0);
+				auto const rejected = ctx0->load<mega::MegaProgram>();
 				if (ctx.expect(!rejected.has_value(), "rejected JIT returns error")) {
 					auto const mod = core::alternative<driver::ModuleRejected>(rejected.error().reason);
 					ctx.expect(mod.has_value() && mod->status == driver::Status::UnsupportedPtxVersion && mod->log == "ptx 9.3 unsupported",
@@ -478,13 +478,13 @@ auto jit_rejection_and_exhaustive_fault_injection(t::Context& ctx) -> void {
 			auto vmm = s0 ? ctx0->allocate_vmm(vmm_granule) : core::Result<driver::VmmBuffer, driver::DeviceError>{std::unexpected(s0.error())};
 			auto slab = vmm ? ctx0->allocate_mapped_slab(4'096, slab_policy)
 			                : core::Result<driver::MappedSlab, driver::DeviceError>{std::unexpected(vmm.error())};
-			auto prog = slab ? mega::load(*ctx0) : core::Result<mega::MegaProgram, driver::DeviceError>{std::unexpected(slab.error())};
+			auto prog = slab ? ctx0->load<mega::MegaProgram>() : core::Result<mega::MegaProgram, driver::DeviceError>{std::unexpected(slab.error())};
 			if (prog) {
 				auto const ops = ctx0->copy_htod_vmm(*s0, *vmm, 0, *slab, 0, 128)
 				                     .and_then([&] { return ctx0->copy_dtod_vmm(*s0, *vmm, 256, *vmm, 0, 128); })
 				                     .and_then([&] { return ctx0->memset_vmm(*s0, *vmm, 512, 0x33U, 128); })
 				                     .and_then([&] { return ctx0->copy_dtoh_vmm(*s0, *slab, 0, *vmm, 512, 128); })
-				                     .and_then([&] { return mega::launch_gdn_replay_commit(*ctx0, *prog, *s0, mega::GdnCommitParams{}); });
+				                     .and_then([&] { return ctx0->launch<mega::GdnReplayCommitKernel>(*prog, *s0, mega::GdnCommitParams{}); });
 				ok = ops.has_value();
 			}
 			total = fake.calls();

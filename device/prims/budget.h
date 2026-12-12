@@ -187,9 +187,9 @@ template<class... Roles>
 /** Structural contract for any sm_86 kernel schedule: budget fits, SMEM fits budget, named barriers within hardware limit. */
 template<class S>
 concept ValidKernelSchedule = requires {
-	{ auto(S::budget) } -> fragment::detail::SameAs<Budget>;
-	{ +S::smem_bytes } -> fragment::detail::SameAs<int>;
-	{ +S::named_barriers_used } -> fragment::detail::SameAs<int>;
+	{ auto(S::budget) } -> detail::SameAs<Budget>;
+	{ +S::smem_bytes } -> detail::SameAs<int>;
+	{ +S::named_barriers_used } -> detail::SameAs<int>;
 } && fits(S::budget) && (S::smem_bytes >= 0) && (S::smem_bytes <= S::budget.shared_bytes) &&
     (S::named_barriers_used >= 0) && (S::named_barriers_used < sm86.named_barriers);
 
@@ -201,7 +201,7 @@ concept WarpSpecializedSchedule =
 	    typename S::Producers;
 	    typename S::Consumers;
 	    typename S::ActSwizzle;
-	    { +S::stages } -> fragment::detail::SameAs<int>;
+	    { +S::stages } -> detail::SameAs<int>;
     } && fragment::SwizzleLayout<typename S::ActSwizzle> &&
     tiles<typename S::Producers, typename S::Consumers>(S::budget) && (S::stages >= 2) &&
     fragment::conflict_free<typename S::ActSwizzle>();

@@ -256,11 +256,11 @@ template<kv::Geometry G>
 	if (!transfer_streams) { return std::unexpected(transfer_streams.error()); }
 	auto completions = acquire([&](std::size_t c) { return contexts[c].create_event(); });
 	if (!completions) { return std::unexpected(completions.error()); }
-	auto mega = acquire([&](std::size_t c) { return qwen4_mega::load(contexts[c]); });
+	auto mega = acquire([&](std::size_t c) { return contexts[c].load<qwen4_mega::MegaProgram>(); });
 	if (!mega) { return std::unexpected(mega.error()); }
-	auto prefill = acquire([&](std::size_t c) { return qwen4_prefill::load(contexts[c]); });
+	auto prefill = acquire([&](std::size_t c) { return contexts[c].load<qwen4_prefill::PrefillProgram>(); });
 	if (!prefill) { return std::unexpected(prefill.error()); }
-	auto draft = acquire([&](std::size_t c) { return qwen4_draft::load(contexts[c]); });
+	auto draft = acquire([&](std::size_t c) { return contexts[c].load<qwen4_draft::DraftProgram>(); });
 	if (!draft) { return std::unexpected(draft.error()); }
 
 	auto const w_bytes = weights_vmm_bytes(budget);

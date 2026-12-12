@@ -34,12 +34,13 @@ static_assert(cursor_wraps_exact<2>() && cursor_wraps_exact<5>() &&
               !ModelBarrier{.expected = 1, .pending = 1, .phase = 0}.test(prims::StageCursor<4>::start().full_parity()) &&
               ModelBarrier{.expected = 1, .pending = 1, .phase = 0}.test(prims::StageCursor<4>::start().empty_parity()));
 
-static_assert(sizeof(prims::ProducerCursor<3>) == 8U && sizeof(prims::WriteTicket<3>) == 8U &&
-              sizeof(prims::ConsumerCursor<3>) == 8U && sizeof(prims::ReadTicket<3>) == 8U &&
-              !std::is_copy_constructible_v<prims::ProducerCursor<3>> && !std::is_copy_assignable_v<prims::ProducerCursor<3>> &&
-              !std::is_copy_constructible_v<prims::WriteTicket<3>> && !std::is_copy_constructible_v<prims::ConsumerCursor<3>> &&
-              !std::is_copy_constructible_v<prims::ReadTicket<3>> && std::is_move_constructible_v<prims::ProducerCursor<3>> &&
-              std::is_move_constructible_v<prims::ConsumerCursor<3>> && !std::is_default_constructible_v<prims::PeerArrived> &&
+using Ring = prims::StageProtocol<3, 128, 4>;
+static_assert(sizeof(Ring::Producer) == 8U && sizeof(Ring::Write) == 8U &&
+              sizeof(Ring::Consumer) == 8U && sizeof(Ring::Read) == 8U &&
+              !std::is_copy_constructible_v<Ring::Producer> && !std::is_copy_assignable_v<Ring::Producer> &&
+              !std::is_copy_constructible_v<Ring::Write> && !std::is_copy_constructible_v<Ring::Consumer> &&
+              !std::is_copy_constructible_v<Ring::Read> && std::is_move_constructible_v<Ring::Producer> &&
+              std::is_move_constructible_v<Ring::Consumer> && !std::is_default_constructible_v<prims::PeerArrived> &&
               !std::is_default_constructible_v<prims::PeerDrained> && std::is_empty_v<prims::PeerArrived> &&
               std::is_empty_v<prims::PeerDrained>);
 

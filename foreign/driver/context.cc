@@ -206,8 +206,9 @@ public:
 	[[nodiscard]] auto create_timed_event() const -> core::Result<TimedEvent, DeviceError> { return create_marker<Timing::On>(0U); }
 
 	/** JIT-loads the program's PTX image and verifies every declared kernel's exact by-value parameter ABI. */
-	template<Kernel... Ks>
-	[[nodiscard]] auto load() const -> core::Result<Program<Ks...>, DeviceError> {
+	template<class P>
+	    requires requires { { P::image } -> std::convertible_to<ptx::Image>; }
+	[[nodiscard]] auto load() const -> core::Result<P, DeviceError> {
 		if (auto current = make_current(); !current) {
 			return std::unexpected(current.error());
 		}
@@ -216,21 +217,14 @@ public:
 		// The JIT reads the log buffer size option as an integer carried in the pointer-sized slot.
 		auto values = std::array<void*, 2>{log.data(), std::bit_cast<void*>(std::uintptr_t{log.size()})};
 		auto module = CUmodule{};
-		if (auto const status = state_->api.module_load_data_ex(&module, Program<Ks...>::image.text.data(),
+		if (auto const status = state_->api.module_load_data_ex(&module, P::image.text.data(),
 		                                                        core::narrow<unsigned int>(options.size()), options.data(), values.data());
 		    status != Status::Success) {
 			log.resize(std::min(log.find('\0'), log.size()));
 			return std::unexpected(DeviceError{.reason = ModuleRejected{.status = status, .log = std::move(log)}});
 		}
-		auto program = Program<Ks...>{state_->api, state_->ordinal, module};
-		auto found = core::Result<void, DeviceError>{};
-		auto const look_up = [&]<Kernel K>() {
-			if (found) {
-				found = find<K>(program);
-			}
-		};
-		(look_up.template operator()<Ks>(), ...);
-		return found.transform([&] { return std::move(program); });
+		auto program = P{state_->api, state_->ordinal, module};
+		return resolve(program).transform([&] { return std::move(program); });
 	}
 
 	/** Typed launch primitive: geometry, residency, and shared memory come strictly from `K`. */
@@ -347,6 +341,14 @@ private:
 		return std::optional{size};
 	}
 
+	template<Kernel... Ks>
+	[[nodiscard]] auto resolve(Program<Ks...>& program) const -> core::Result<void, DeviceError> {
+		auto result = core::Result<void, DeviceError>{};
+		// Stop at the first missing entry or ABI mismatch, in program order.
+		std::ignore = ((result = find<Ks>(program)).has_value() && ...);
+		return result;
+	}
+
 	template<Kernel K, Kernel... Ks>
 	[[nodiscard]] auto find(Program<Ks...>& program) const -> core::Result<void, DeviceError> {
 		auto fn = CUfunction{};
@@ -371,36 +373,5 @@ private:
 
 	Owned<ContextState, release_context> state_;
 };
-
-template<class P>
-struct ProgramLoader;
-
-template<Kernel... Ks>
-struct ProgramLoader<Program<Ks...>> {
-	[[nodiscard]] static auto load(Context const& context) -> core::Result<Program<Ks...>, DeviceError> { return context.load<Ks...>(); }
-};
-
-export template<class P>
-[[nodiscard]] auto load_program(Context const& context) -> core::Result<P, DeviceError> {
-	return ProgramLoader<P>::load(context);
-}
-
-export template<Kernel K, Kernel... Ks>
-[[nodiscard]] auto launch(Context const& context, Program<Ks...> const& program, Stream const& stream, typename K::Params const& params)
-    -> core::Result<void, DeviceError> {
-	return context.launch<K>(program, stream, params);
-}
-
-export template<Kernel K>
-struct Launcher {
-	template<Kernel... Ks>
-	[[nodiscard]] auto operator()(Context const& context, Program<Ks...> const& program, Stream const& stream,
-	                              typename K::Params const& params) const -> core::Result<void, DeviceError> {
-		return context.launch<K>(program, stream, params);
-	}
-};
-
-export template<Kernel K>
-inline constexpr Launcher<K> launcher{};
 
 }

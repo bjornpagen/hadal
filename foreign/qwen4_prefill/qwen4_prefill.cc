@@ -4,7 +4,6 @@ module;
 export module engine.qwen4_prefill;
 
 import std;
-import engine.core;
 import engine.driver;
 import engine.prims;
 import engine.ptx;
@@ -56,29 +55,5 @@ export using PrefillProgram =
                     PrefillHcPostInjectKernel, PrefillPleUnpackKernel, PrefillPleGateNormKernel, PrefillPleConvKernel,
                     PrefillGdnAbKernel, PrefillMoeRouteCsrKernel, PrefillSwigluKernel, PrefillMoeCombineKernel,
                     PrefillLmHeadLastKernel>;
-
-export [[nodiscard]] auto load(driver::Context const& ctx) -> core::Result<PrefillProgram, driver::DeviceError> { return driver::load_program<PrefillProgram>(ctx); }
-export template<driver::Kernel K>
-[[nodiscard]] auto launch(driver::Context const& ctx, PrefillProgram const& prog, driver::Stream const& s, typename K::Params const& p)
-    -> core::Result<void, driver::DeviceError> { return ctx.launch<K>(prog, s, p); }
-
-export inline constexpr auto launch_moe_grouped_nvfp4 = driver::launcher<PrefillMoeGroupedNvFp4Kernel>;
-export inline constexpr auto launch_gemm_int8 = driver::launcher<PrefillGemmInt8Kernel>;
-export inline constexpr auto launch_gemm_bf16 = driver::launcher<PrefillGemmBf16Kernel>;
-export inline constexpr auto launch_gdn_wy = driver::launcher<PrefillGdnWyKernel>;
-export inline constexpr auto launch_qsa_fa2_bf16kv = driver::launcher<PrefillQsaFa2Bf16KvKernel>;
-export inline constexpr auto launch_embed_hc_init = driver::launcher<PrefillEmbedHcInitKernel>;
-export inline constexpr auto launch_hc_pre_norm = driver::launcher<PrefillHcPreNormKernel>;
-export inline constexpr auto launch_hc_z_silu = driver::launcher<PrefillHcZSiluKernel>;
-export inline constexpr auto launch_hc_accum_lane = driver::launcher<PrefillHcAccumLaneKernel>;
-export inline constexpr auto launch_hc_post_inject = driver::launcher<PrefillHcPostInjectKernel>;
-export inline constexpr auto launch_ple_unpack = driver::launcher<PrefillPleUnpackKernel>;
-export inline constexpr auto launch_ple_gate_norm = driver::launcher<PrefillPleGateNormKernel>;
-export inline constexpr auto launch_ple_conv = driver::launcher<PrefillPleConvKernel>;
-export inline constexpr auto launch_gdn_ab = driver::launcher<PrefillGdnAbKernel>;
-export inline constexpr auto launch_moe_route_csr = driver::launcher<PrefillMoeRouteCsrKernel>;
-export inline constexpr auto launch_swiglu = driver::launcher<PrefillSwigluKernel>;
-export inline constexpr auto launch_moe_combine = driver::launcher<PrefillMoeCombineKernel>;
-export inline constexpr auto launch_lm_head_last = driver::launcher<PrefillLmHeadLastKernel>;
 
 }

@@ -4,7 +4,6 @@ module;
 export module engine.qwen4_mega;
 
 import std;
-import engine.core;
 import engine.driver;
 import engine.prims;
 import engine.ptx;
@@ -37,8 +36,5 @@ export using GdnReplayCommitKernel = Spec<"hadal_gdn_replay_commit", Ordinary, G
 static_assert(driver::same_budget(MegaStepTierABf16KvKernel::budget, mega_budget) &&
               driver::same_budget(GdnReplayCommitKernel::budget, gdn_commit_budget));
 export using MegaProgram = driver::Program<MegaStepTierABf16KvKernel, GdnReplayCommitKernel>;
-export [[nodiscard]] auto load(driver::Context const& ctx) -> core::Result<MegaProgram, driver::DeviceError> { return driver::load_program<MegaProgram>(ctx); }
-export inline constexpr auto launch_mega_step_tier_a_bf16kv = driver::launcher<MegaStepTierABf16KvKernel>;
-export inline constexpr auto launch_gdn_replay_commit = driver::launcher<GdnReplayCommitKernel>;
 
 }

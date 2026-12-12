@@ -11,19 +11,6 @@
 
 namespace engine::device::prims {
 
-namespace detail {
-
-template<class A, class B>
-inline constexpr bool same_type = false;
-
-template<class A>
-inline constexpr bool same_type<A, A> = true;
-
-template<class A, class B>
-concept SameAs = same_type<A, B>;
-
-}
-
 // A byte tile packs each m16n8k16 A fragment into two consecutive words. Only the byte decoding and scale granularity differ.
 template<class Format>
 struct ByteTile {
