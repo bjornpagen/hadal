@@ -18,12 +18,7 @@
 namespace engine::device::qwen4_draft {
 
 enum class ConvSide : unsigned char { Input = 0, Output = 1 };
-enum class TapInputMode : unsigned char { Contiguous = 0, SplitTap = 1 };
 enum class Df2Epilogue : unsigned char { StoreGlobal = 0, StoreSmemGate = 1, FusedSwigluToGlobal = 2 };
-
-struct TapSlice {
-	unsigned stride_rows, tok_offset;
-};
 
 using Df2ActSwizzle = prims::fragment::XorSwizzle<128, 8>;
 using Df2QSwizzle = prims::fragment::XorSwizzle<256, 64>;
@@ -87,12 +82,12 @@ __attribute__((device, always_inline)) inline void df2_norm_heads(prims::Bf16* r
 }
 
 /** Warp-specialized strictly-BF16 block-8 GEMM (`[32 rows, K] @ [K, 8] -> [32, 8]`) over hoisted linear `Df2GemmRing` cursors. */
-template<unsigned KDim, unsigned OutStride, TapInputMode InputMode, Df2Epilogue Epilogue>
+template<unsigned KDim, unsigned OutStride, Df2Epilogue Epilogue, class Activation>
 __attribute__((device, always_inline)) inline void
-df2_bf16_gemm_block8_32rows(prims::Chunk const* weight_base, prims::Bf16 const* act_in, unsigned row_base, prims::Bf16* out_bf16,
+df2_bf16_gemm_block8_32rows(prims::Chunk const* weight_base, Activation activation, unsigned row_base, prims::Bf16* out_bf16,
                             prims::Bf16* gate_smem, unsigned valid_tokens, unsigned char (&act_stage)[3][Df2ActSwizzle::bytes],
                             unsigned char (&weight_stage)[3][4096], float* acc_merge, Df2GemmRing ring, Df2GemmRing::Producer& pcur,
-                            Df2GemmRing::Consumer& ccur, TapSlice tap_slice) {
+                            Df2GemmRing::Consumer& ccur) {
 	static_assert(KDim % 64U == 0U);
 	constexpr unsigned k_stages = KDim / 64U;
 	unsigned const warp = prims::warp_in_block(), ln = prims::lane();
@@ -115,12 +110,8 @@ df2_bf16_gemm_block8_32rows(prims::Chunk const* weight_base, prims::Bf16 const* 
 				unsigned const tok = ptid >> 3U, kc = ptid & 7U;
 				unsigned const dst_off = static_cast<unsigned>(Df2ActSwizzle::offset(static_cast<int>(tok), static_cast<int>(kc)));
 				if (tok < valid_tokens) {
-					Count const a_idx = InputMode == TapInputMode::SplitTap
-					                        ? ((static_cast<Count>(ks >> 5U) * tap_slice.stride_rows + (tap_slice.tok_offset + tok)) *
-					                               model::hidden +
-					                           static_cast<Count>(ks & 31U) * 64U + static_cast<Count>(kc) * 8U)
-					                        : (static_cast<Count>(tok) * KDim + static_cast<Count>(ks) * 64U + static_cast<Count>(kc) * 8U);
-					prims::copy_async<prims::Prefetch::None>(a_dst.plus(dst_off), aligned_ptr<prims::Chunk>(act_in + a_idx), reused);
+					auto const* const src = activation(tok, ks * 64U);
+					prims::copy_async<prims::Prefetch::None>(a_dst.plus(dst_off), qwen4::vector_at<prims::Chunk>(src, kc), reused);
 				} else {
 					prims::store_shared(a_dst.plus(dst_off), prims::Chunk{.word = {0U, 0U, 0U, 0U}});
 				}
@@ -356,11 +347,16 @@ __attribute__((device, always_inline)) inline void hadal_dflash2_inject_taps_imp
 		auto gc_cur = Df2GemmRing::Consumer::start();
 		for (unsigned tok_base = 0U; tok_base < params.inject_count; tok_base += static_cast<unsigned>(model::df2_block_size)) {
 			unsigned const rem = params.inject_count - tok_base;
-			df2_bf16_gemm_block8_32rows<static_cast<unsigned>(df2_tap_dim), static_cast<unsigned>(model::hidden),
-			                            TapInputMode::SplitTap, Df2Epilogue::StoreGlobal>(
-			    w->tap_fc, params.target_taps.mix_hidden, cta * 32U, tap_proj + static_cast<Count>(tok_base) * model::hidden, nullptr,
+			// Each projection tile stays in one tap plane. Prompt and verification planes have different row strides.
+			static_assert(model::hidden % 64U == 0U);
+			auto const tap = [&] __attribute__((always_inline)) (unsigned tok, unsigned k) {
+				Count const row = (k / model::hidden) * params.target_taps.tap_stride_rows + (tok_base + tok);
+				return params.target_taps.mix_hidden + row * model::hidden + k % model::hidden;
+			};
+			df2_bf16_gemm_block8_32rows<static_cast<unsigned>(df2_tap_dim), static_cast<unsigned>(model::hidden), Df2Epilogue::StoreGlobal>(
+			    w->tap_fc, tap, cta * 32U, tap_proj + static_cast<Count>(tok_base) * model::hidden, nullptr,
 			    rem < static_cast<unsigned>(model::df2_block_size) ? rem : static_cast<unsigned>(model::df2_block_size), smem.act_stage,
-			    smem.weight_stage, smem.acc_merge, gemm_ring, gp_cur, gc_cur, {.stride_rows = params.target_taps.tap_stride_rows, .tok_offset = tok_base});
+			    smem.weight_stage, smem.acc_merge, gemm_ring, gp_cur, gc_cur);
 		}
 		if (Df2Producers::holds(warp)) { prims::wait_all_copies(); }
 	});
@@ -402,7 +398,6 @@ __attribute__((device, always_inline)) inline void hadal_dflash2_draft_block8_im
 	auto& smem = prims::shared_layout<df2_draft_budget, Dflash2DraftShared>();
 	unsigned const cta = prims::block(), tid = prims::thread_in_block(), warp = prims::warp_in_block(), ln = prims::lane();
 	qwen4::BlockSync sync{};
-	constexpr TapSlice no_tap = {.stride_rows = 0U, .tok_offset = 0U};
 
 	Dflash2Weights const* const w = params.weights;
 	auto ws = [&] __attribute__((always_inline)) <class T>(Count off) -> T* { return ws_ptr<T>(params.workspace, off); };
@@ -429,9 +424,10 @@ __attribute__((device, always_inline)) inline void hadal_dflash2_draft_block8_im
 	auto handoff = [&] __attribute__((always_inline)) () { qwen4::cluster_handoff<df2_grid_blocks>(cta_epochs, cta, epoch); };
 	auto run_gemm = [&] __attribute__((always_inline)) <unsigned KDim, unsigned OutStride, Df2Epilogue Epilogue>(
 	                    prims::Chunk const* wt, prims::Bf16 const* in, unsigned row_base, prims::Bf16* out) {
-		df2_bf16_gemm_block8_32rows<KDim, OutStride, TapInputMode::Contiguous, Epilogue>(
-		    wt, in, row_base, out, smem.act_vec, static_cast<unsigned>(model::df2_block_size), smem.act_stage, smem.weight_stage,
-		    smem.acc_merge, gemm_ring, gp_cur, gc_cur, no_tap);
+		auto const row = [=] __attribute__((always_inline)) (unsigned tok, unsigned k) { return in + static_cast<Count>(tok) * KDim + k; };
+		df2_bf16_gemm_block8_32rows<KDim, OutStride, Epilogue>(
+		    wt, row, row_base, out, smem.act_vec, static_cast<unsigned>(model::df2_block_size), smem.act_stage, smem.weight_stage,
+		    smem.acc_merge, gemm_ring, gp_cur, gc_cur);
 	};
 	auto run_norm_rows = [&] __attribute__((always_inline)) (prims::Bf16 const* nw, unsigned row_off, unsigned count) {
 		if (cta < count) {
