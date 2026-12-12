@@ -98,19 +98,8 @@ template<class T>
 	return mask;
 }
 
-/** Canonical per-row metadata for 3-plane bit-split exact BF16 `lm_head` (binary-identical to `src/bake/lm_head_split.cc`). */
-struct alignas(4) LmHeadRowMeta {
-	float scale, l2_err, max_err, row_l2;
-	unsigned exception_begin;
-	unsigned short exception_count;
-	unsigned char max_exp, pad;
-};
-
-struct alignas(4) LmHeadException {
-	unsigned short col, bf16_bits;
-};
-
-static_assert(sizeof(LmHeadRowMeta) == 24 && sizeof(LmHeadException) == 4);
+using model::LmHeadException;
+using model::LmHeadRowMeta;
 
 #if defined(__CUDA_ARCH__)
 

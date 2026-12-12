@@ -3,6 +3,7 @@ export module engine.bake:lm_head_split;
 
 import std;
 import engine.core;
+import engine.model;
 import :error;
 import :mma_pack;
 
@@ -11,23 +12,8 @@ namespace engine::bake {
 inline constexpr std::uint16_t lo12_escape_nonzero = 0xfffU;
 inline constexpr std::uint16_t lo12_escape_zero_mag = 0x7ffU;
 
-export struct LmHeadRowMeta {
-	float scale;
-	float l2_err;
-	float max_err;
-	float row_l2;
-	std::uint32_t exception_begin;
-	std::uint16_t exception_count;
-	std::uint8_t max_exp;
-	std::uint8_t pad;
-	[[nodiscard]] constexpr auto operator==(LmHeadRowMeta const&) const -> bool = default;
-};
-
-export struct LmHeadException {
-	std::uint16_t col;
-	std::uint16_t bf16_bits;
-	[[nodiscard]] constexpr auto operator==(LmHeadException const&) const -> bool = default;
-};
+export using model::LmHeadException;
+export using model::LmHeadRowMeta;
 
 /** 3-plane bit-split exact BF16 `lm_head`: `hi4` screening plane + `mid4`/`lo8` 0-ULP residual + row bounds. */
 export struct LmHeadPlanes {

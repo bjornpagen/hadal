@@ -416,6 +416,22 @@ inline constexpr Count card_mask_words = divide_up(vocab_per_card, 64);
 static_assert(vocab % cards == 0 && vocab_per_card == 124'160);
 static_assert(vocab_per_card % 64 == 0, "each card's lm_head rows start on a 64-bit mask word");
 
+/** QW4I and the warp loader share the same six-word row and one-word escape. */
+struct alignas(4) LmHeadRowMeta {
+	float scale, l2_err, max_err, row_l2;
+	unsigned exception_begin;
+	unsigned short exception_count;
+	unsigned char max_exp, pad;
+	[[nodiscard]] constexpr auto operator==(LmHeadRowMeta const&) const -> bool = default;
+};
+
+struct alignas(4) LmHeadException {
+	unsigned short col, bf16_bits;
+	[[nodiscard]] constexpr auto operator==(LmHeadException const&) const -> bool = default;
+};
+
+static_assert(sizeof(LmHeadRowMeta) == 24 && sizeof(LmHeadException) == 4);
+
 /** Compile-time routed-expert weight precision tier. */
 enum class WeightTier : unsigned char {
 	TierA_NvFp4,
@@ -545,8 +561,8 @@ static_assert(max_draft_tokens == 63 && mtp_max_draft_depth >= 1 && mtp_max_draf
 	Count const shared_rows = moe_layers * (2 * shared_inter_per_card + hidden);
 	Count const hc_mixers = 2 * layers + 1 + extra_mtp * 3;
 	Count const hc_injects = 2 * layers + extra_mtp * 2;
-	Count const hc_elems = hc_mixers * (2 * hc_lowrank * hc_hidden) + hc_injects * (hc_count * hc_hidden);
-	Count const hc_rows = hc_mixers * (hc_lowrank + hc_hidden) + hc_injects * hc_count;
+	Count const hc_elems = hc_mixers * (2 * hc_lowrank * hc_hidden);
+	Count const hc_rows = hc_mixers * (hc_lowrank + hc_hidden);
 	Count const mtp_fc_elems = extra_mtp * 2 * hidden * hidden;
 	Count const mtp_fc_rows = extra_mtp * 2 * hidden;
 
@@ -562,14 +578,15 @@ static_assert(max_draft_tokens == 63 && mtp_max_draft_depth >= 1 && mtp_max_draf
 	Count const gdn_sens_bytes =
 	    gdn_layers *
 	    ((2 * gdn_v_heads_per_card * hidden + gdn_conv_channels_per_card * gdn_conv_k + gdn_head_dim) * 2 + 2 * gdn_v_heads_per_card * 4);
-	Count const norm_bytes = (hc_mixers * hc_hidden + qsa_total * 2 * qsa_head_dim + moe_layers * hidden + extra_mtp * (hidden + hc_hidden)) * 2;
+	Count const norm_bytes = ((hc_mixers + hc_injects * hc_count) * hc_hidden + qsa_total * 2 * qsa_head_dim +
+	                          moe_layers * hidden + extra_mtp * (hidden + hc_hidden)) * 2;
 
 	return allocated(quant_bytes + router_bytes + indexer_bytes + ple_proj_bytes + gdn_sens_bytes + norm_bytes);
 }
 
 [[nodiscard]] consteval auto lm_head_bytes_per_card() -> Count {
-	// 3-plane bit-split exact BF16 packs hi4 + lo12 into the same 2 bytes/element as plain BF16.
-	return allocated(vocab_per_card * hidden * 2);
+	// The three planes retain all 16 bits. Variable escapes must fit the baked card's remaining VMM space.
+	return allocated(vocab_per_card * (hidden * 2 + sizeof(LmHeadRowMeta)));
 }
 
 [[nodiscard]] consteval auto dflash2_bytes_per_card() -> Count {

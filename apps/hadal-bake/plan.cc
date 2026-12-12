@@ -133,7 +133,7 @@ export [[nodiscard]] auto format_plan_report(PlanReport const& r) -> std::string
 	    "  Per-Card Source:    {} tensors (replicated={}, split_rows={}, split_cols={}, split_gdn_qkv={})\n"
 	    "  Per-Card QW4I:      {} baked entries (128 B aligned, SHA-256 verified)\n\n"
 	    "Per-Card VRAM Breakdown (24.00 GiB physical / 2 MiB VMM pages, {} live slots):\n"
-	    "  Weights Total:      {:>10}  (experts={}, dense={}, lm_head={}, dflash2={}{})\n"
+	    "  Weights Total:      {:>10}  ({} bytes, experts={}, dense={}, lm_head={}, dflash2={}{})\n"
 	    "  Slot State:         {:>10}  (FP32 GDN + conv1d + PLE conv + DFlash2 ring + replay)\n"
 	    "  Workspace:          {:>10}  (derived max of qwen4_mega & qwen4_prefill M_max={})\n"
 	    "  Driver Reserve:     {:>10}  (cudaLimitStackSize=0)\n"
@@ -149,7 +149,7 @@ export [[nodiscard]] auto format_plan_report(PlanReport const& r) -> std::string
 	    "  1 GiB Page Floor:   {} x 1 GiB hugepages (BF16 floor={}, FP8 floor={}; matches setup_host.sh)\n",
 	    tier_labels.name(r.options.tier), dense_labels.name(r.options.dense), kv_labels.name(r.options.kv), draft_labels.name(r.drafts),
 	    r.checkpoint_tensors, r.host_pinned_tensors, r.card_source_tensors, r.replicated_tensors, r.split_rows_tensors, r.split_cols_tensors,
-	    r.split_gdn_qkv_tensors, r.card_baked_entries, model::slots, cli::format_gib(weights), cli::format_gib(r.vram.routed_experts),
+	    r.split_gdn_qkv_tensors, r.card_baked_entries, model::slots, cli::format_gib(weights), weights, cli::format_gib(r.vram.routed_experts),
 	    cli::format_gib(r.vram.dense_body), cli::format_mib(r.vram.lm_head), cli::format_mib(r.vram.dflash2),
 	    r.options.dflash2 == Dflash2Mode::Omitted ? " [omitted from image; VRAM slot reserved by model::vram_budget]" : "",
 	    cli::format_mib(r.vram.slot_state), cli::format_mib(r.vram.workspace), model::prefill_max_chunk_tokens,
