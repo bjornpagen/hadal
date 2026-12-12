@@ -30,7 +30,6 @@ export template<class Src>
 }
 
 export inline constexpr std::size_t presence_card_words = qwen4_mega::lm_head_mask_words_u32;
-export inline constexpr std::size_t presence_full_words = 2 * presence_card_words;
 export inline constexpr std::size_t weight_upload_chunk_bytes = std::size_t{16} * 1024 * 1024;
 
 // Decode and its replay finish before prefill reuses token_ids. Both ranks consume the same packet.
@@ -55,11 +54,15 @@ export struct DeviceStateLayout {
 	std::size_t sampling_rules;
 	std::size_t presence_penalties;
 	std::size_t presence_bitsets;
-	std::size_t prefill_presence_bitset;
 	std::size_t grammar_mask;
 	std::size_t mega_weights;
 	std::size_t dflash2_weights;
 	std::size_t total_bytes;
+
+	// Prefill follows decode retirement and writes the same card-local slot slice.
+	[[nodiscard]] constexpr auto presence(std::size_t slot) const -> std::size_t {
+		return presence_bitsets + slot * presence_card_words * sizeof(std::uint32_t);
+	}
 };
 
 constexpr DecodeControl decode_shape{};
@@ -79,7 +82,6 @@ constexpr DecodeControl decode_shape{};
 	l.sampling_rules = l.row_positions + std::span{decode_shape.row_positions}.size_bytes();
 	l.presence_penalties = l.sampling_rules + std::span{decode_shape.sampling_rules}.size_bytes();
 	l.presence_bitsets = bump.reserve(model::slots * presence_card_words * u32);
-	l.prefill_presence_bitset = bump.reserve(presence_full_words * u32);
 	l.grammar_mask = bump.reserve(model::max_verify_rows * presence_card_words * u32);
 	l.mega_weights = bump.reserve(sizeof(qwen4_mega::MegaWeights));
 	l.dflash2_weights = bump.reserve(sizeof(qwen4_draft::Dflash2Weights));
@@ -88,6 +90,7 @@ constexpr DecodeControl decode_shape{};
 }
 
 export inline constexpr DeviceStateLayout device_state_layout = make_device_state_layout();
+static_assert(device_state_layout.presence(model::slots) <= device_state_layout.grammar_mask);
 static_assert(device_state_layout.presence_penalties + std::span{decode_shape.presence_penalties}.size_bytes() ==
               device_state_layout.token_ids + sizeof(DecodeControl));
 static_assert(std::ranges::all_of(std::array{device_state_layout.row_slots, device_state_layout.row_positions,

@@ -14,17 +14,14 @@ namespace engine::device::qwen4_mega::lm_head {
 
 [[nodiscard]] __attribute__((device, always_inline)) inline auto
 token_presence_penalty(MegaParams const& params, unsigned row, unsigned slot, unsigned local_r, unsigned global_tok) -> float {
-	if (params.presence_penalties == nullptr || !(params.presence_penalties[slot] > 0.0F)) {
-		return 0.0F;
-	}
-	bool present = params.presence_bitsets != nullptr &&
-	               (((params.presence_bitsets[static_cast<model::Count>(slot) * lm_head_mask_words_u32 + (local_r >> 5U)] >> (local_r & 31U)) &
-	                 1U) != 0U);
+	float const penalty = params.presence_penalties[slot];
+	if (!(penalty > 0.0F)) { return 0.0F; }
+	bool present = qwen4::present(params.presence_bitsets + static_cast<model::Count>(slot) * lm_head_mask_words_u32, local_r);
 	// The committed bitset covers the anchor. Each later row consumes one proposal before predicting the next.
 	for (unsigned i = row; !present && i > 0U && params.row_slots[i - 1U] == slot; --i) {
 		present = params.token_ids[i] == global_tok;
 	}
-	return present ? params.presence_penalties[slot] : 0.0F;
+	return present ? penalty : 0.0F;
 }
 
 /** 4-row-tiled 3-plane screened exact TP2 `lm_head`, 512 B NVLink4 top-64 push, and SMEM verification & sampling. */

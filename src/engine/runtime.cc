@@ -116,8 +116,7 @@ using Constraint = std::variant<std::monostate, grammar::Matcher, openai::Overra
 
 /** The scheduler owns the token context. The suffix drafter exists only once decoding starts. */
 struct SlotExecution {
-	double presence_penalty;
-	std::unique_ptr<sampling::PresenceSet> presence;
+	std::unique_ptr<ReplyPresence> presence;
 	std::optional<spec::SpecController> spec_controller;
 	std::string tag;
 	std::optional<openai::Reply> reply;
@@ -389,7 +388,7 @@ public:
 
 	/** Submits a prepared request, allocating its fresh per-reply `PresenceSet`. */
 	[[nodiscard]] auto submit_request(RuntimeRequest request) -> core::Result<sched::Submitted, sched::SubmitError> {
-		auto const penalty = sampling::presence_penalty_of(request.submission.sampling);
+		auto const penalty = static_cast<float>(sampling::presence_penalty_of(request.submission.sampling));
 		auto submitted = scheduler_->submit(std::move(request.submission));
 		if (!submitted) {
 			return std::unexpected(submitted.error());
@@ -401,8 +400,7 @@ public:
 		}
 		slots_.emplace(submitted->request.bits,
 		               SlotExecution{
-		                   .presence_penalty = penalty,
-		                   .presence = std::make_unique<sampling::PresenceSet>(),
+		                   .presence = std::make_unique<ReplyPresence>(penalty),
 		                   .spec_controller = std::nullopt,
 		                   .tag = std::move(request.tag),
 		                   .reply = std::move(request.reply),
@@ -476,6 +474,7 @@ public:
 			return {};
 		};
 
+		auto const presence = [&](sched::RequestHandle request) -> ReplyPresence const& { return *slots_.at(request.bits).presence; };
 		// Prefill reuses the control DMA source and the GDN replay arena. Both ranks must have committed first.
 		auto decode_out = std::optional<DecodeStepOutput>{};
 		if (decode_in) {
@@ -488,7 +487,7 @@ public:
 					if (auto ok = stage(dst, history, tokens); !ok) { return std::unexpected(ok.error()); }
 				}
 			}
-			if (auto ok = backend_.launch_decode(*hardware_, *decode_in); !ok) {
+			if (auto ok = backend_.launch_decode(*hardware_, *decode_in, presence); !ok) {
 				return std::unexpected(ok.error());
 			}
 			auto dec = backend_.complete_decode(*hardware_, *decode_in);
@@ -502,7 +501,7 @@ public:
 			auto dst = hardware_->ple_staging_slab.host();
 			auto history = ple::history_after({}, scheduler_->context(chunk.request).first(chunk.from));
 			if (auto ok = stage(dst, history, chunk.tokens); !ok) { return std::unexpected(ok.error()); }
-			if (auto ok = backend_.launch_prefill(*hardware_, *prefill_in); !ok) {
+			if (auto ok = backend_.launch_prefill(*hardware_, *prefill_in, presence); !ok) {
 				return std::unexpected(ok.error());
 			}
 			auto pre = backend_.complete_prefill(*hardware_, *prefill_in);
@@ -682,10 +681,8 @@ public:
 	/** Borrows the per-reply `PresenceSet` of a live request (for testing reply-scoped presence isolation). */
 	[[nodiscard]] auto presence_of(sched::RequestHandle handle) const -> std::optional<sampling::PresenceSet const&> {
 		auto const found = slots_.find(handle.bits);
-		if (found == slots_.end() || !found->second.presence) {
-			return std::nullopt;
-		}
-		return *found->second.presence;
+		if (found == slots_.end()) { return std::nullopt; }
+		return found->second.presence->tokens;
 	}
 
 private:
@@ -745,12 +742,8 @@ private:
 		if (auto const matcher = core::alternative<grammar::Matcher>(slot.grammar); matcher && chunk.read == sched::Read::Last) {
 			grammar_masks.emplace(*matcher, 0UZ, 1UZ);
 		}
-		auto presence = std::vector<std::uint32_t>{};
-		if (slot.presence_penalty > 0.0 && !slot.presence->empty()) { presence.assign_range(slot.presence->words()); }
 		return PrefillStepInput{
 		    .chunk = chunk,
-		    .presence_penalty = slot.presence_penalty,
-		    .presence_bitset = std::move(presence),
 		    .grammar_masks = std::move(grammar_masks),
 		    .deadline = deadline,
 		    .logprobs = slot.logprobs,
@@ -823,7 +816,6 @@ private:
 			rows.push_back(DecodeRowInput{
 			    .row = row,
 			    .source = source,
-			    .presence = {slot.presence_penalty, *slot.presence},
 			    .proposals = *std::move(proposals),
 			    .logprobs = slot.logprobs,
 			});
@@ -840,7 +832,7 @@ private:
 		auto& slot = slots_.at(generated.request.bits);
 		auto const matcher = core::alternative<grammar::Matcher>(slot.grammar);
 		for (auto const [tok_idx, tok] : std::views::enumerate(generated.tokens)) {
-			slot.presence->record(tok);
+			slot.presence->tokens.record(tok);
 			if (matcher) {
 				auto const stepped = matcher->advance(grammar_vocab_, tok);
 				if (!stepped) {

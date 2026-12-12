@@ -232,8 +232,6 @@ private:
 /** Owning descriptor of one prefill chunk handed to a `DeviceBackend`. */
 export struct PrefillStepInput {
 	sched::Chunk chunk;
-	double presence_penalty;
-	std::vector<std::uint32_t> presence_bitset;
 	std::optional<GrammarRows> grammar_masks;
 	std::chrono::steady_clock::time_point deadline;
 	json::Logprobs logprobs = json::Logprobs::Off;
@@ -242,29 +240,24 @@ export struct PrefillStepInput {
 /** Outcome of one prefill chunk returned by a `DeviceBackend`. */
 export struct PrefillStepOutput { sched::ChunkDone done; std::optional<RowScores> scores = std::nullopt; };
 
-// A positive penalty reads the shared grid pointer even when this reply has no set bits.
-export class DecodePresence {
-public:
-	DecodePresence(double penalty, sampling::PresenceSet const& reply) : penalty_{penalty} {
-		static_assert(decltype(reply.words())::extent == presence_full_words);
-		if (penalty > 0.0) { words_.assign_range(reply.words()); }
-	}
-	[[nodiscard]] auto penalty() const -> double { return penalty_; }
-	[[nodiscard]] auto card(std::size_t index) const -> std::span<std::uint32_t const> {
-		if (!(penalty_ > 0.0)) { return {}; }
-		return std::span{words_}.subspan(index * presence_card_words, presence_card_words);
-	}
+// The request owns its mask until retirement. Launch only copies its two contiguous card slices.
+export struct ReplyPresence {
+	float penalty;
+	sampling::PresenceSet tokens;
 
-private:
-	double penalty_;
-	std::vector<std::uint32_t> words_;
+	[[nodiscard]] auto card(std::size_t idx) const {
+		static_assert(decltype(tokens.words())::extent == model::cards * presence_card_words);
+		return tokens.words().subspan(idx * presence_card_words).first<presence_card_words>();
+	}
 };
+
+template<class F>
+concept ReplyLookup = std::same_as<std::invoke_result_t<F&, sched::RequestHandle>, ReplyPresence const&>;
 
 /** Owning per-row descriptor inside one decode/verify batch handed to a `DeviceBackend`. */
 export struct DecodeRowInput {
 	sched::Row row;
 	spec::DraftSource source;
-	DecodePresence presence;
 	std::vector<tokenizer::Id> proposals;
 	json::Logprobs logprobs = json::Logprobs::Off;
 };
@@ -294,12 +287,13 @@ export struct DecodeStepOutput {
  */
 export template<class B>
 concept DeviceBackend = requires(B& backend, DeviceHardware& hw, std::span<kv::Command const> ops,
-                                 PrefillStepInput const& prefill_in, DecodeStepInput const& decode_in) {
+                                 PrefillStepInput const& prefill_in, DecodeStepInput const& decode_in,
+                                 ReplyPresence const& (&presence)(sched::RequestHandle)) {
 	{ backend.open_driver() } -> std::same_as<core::Result<driver::Driver, driver::DeviceError>>;
 	{ backend.apply_kv(hw, ops) } -> std::same_as<core::Result<void, EngineError>>;
-	{ backend.launch_prefill(hw, prefill_in) } -> std::same_as<core::Result<void, EngineError>>;
+	{ backend.launch_prefill(hw, prefill_in, presence) } -> std::same_as<core::Result<void, EngineError>>;
 	{ backend.complete_prefill(hw, prefill_in) } -> std::same_as<core::Result<PrefillStepOutput, EngineError>>;
-	{ backend.launch_decode(hw, decode_in) } -> std::same_as<core::Result<void, EngineError>>;
+	{ backend.launch_decode(hw, decode_in, presence) } -> std::same_as<core::Result<void, EngineError>>;
 	{ backend.complete_decode(hw, decode_in) } -> std::same_as<core::Result<DecodeStepOutput, EngineError>>;
 };
 
@@ -410,7 +404,9 @@ using VerifyTaps = TapPlanes<qwen4_mega::mega_workspace.df2_mix_taps, model::max
 struct PrefillCardView {
 	DeviceHardware& hw;
 	PrefillStepInput const& input;
+	ReplyPresence const& reply;
 	model::Card card;
+	float penalty = reply.tokens.empty() ? 0.0F : reply.penalty;
 	std::size_t idx = std::to_underlying(card);
 	driver::Context const& ctx = hw.contexts[idx];
 	driver::Stream const& stream = hw.compute_streams[idx];
@@ -523,8 +519,8 @@ struct PrefillCardView {
 
 		if (auto ok = stage_and_upload(hw, idx, device_state_layout.token_ids, input.chunk.tokens); !ok) { return ok; }
 		if (input.chunk.read == sched::Read::Last) {
-			if (!input.presence_bitset.empty()) {
-				if (auto ok = stage_and_upload(hw, idx, device_state_layout.prefill_presence_bitset, input.presence_bitset); !ok) { return ok; }
+			if (penalty > 0.0F) {
+				if (auto ok = stage_and_upload(hw, idx, device_state_layout.presence(slot), reply.card(idx)); !ok) { return ok; }
 			}
 			if (auto ok = stage_masks(hw, idx, input.grammar_masks, 1); !ok) { return ok; }
 		}
@@ -738,10 +734,8 @@ struct PrefillCardView {
 			bind_device(lm.row_meta, device_address_of(mega_w.lm_head.row_meta));
 			bind_device(lm.exceptions, device_address_of(mega_w.lm_head.exceptions));
 			bind_device(lm.grammar_mask, mask_address(input.grammar_masks, st_base));
-			bind_device(lm.presence_bitset, !input.presence_bitset.empty() && input.presence_penalty > 0.0
-			                                    ? st_base + device_state_layout.prefill_presence_bitset
-			                                    : driver::CUdeviceptr{0});
-			lm.presence_penalty = static_cast<float>(input.presence_penalty);
+			bind_device(lm.presence_bitset, st_base + device_state_layout.presence(slot));
+			lm.presence_penalty = penalty;
 			lm.card = card;
 			lm.slot = slot;
 			lm.position = prompt_len - 1U;
@@ -768,6 +762,9 @@ export [[nodiscard]] auto draft_tokens(DeviceHardware& hw, sched::Row const& row
     -> core::Result<std::vector<tokenizer::Id>, EngineError> {
 	auto const count = std::size_t{plan.draft_depth};
 	core::invariant(count > 0 && count < model::df2_block_size && (!masks || count == 1));
+	// A rejected copy on rank one must not strand rank zero waiting for its proposals.
+	auto const staged = both_cards([&](std::size_t i) { return stage_masks(hw, i, masks, 1); });
+	if (!staged) { return std::unexpected(staged.error()); }
 	++hw.draft;
 	auto const enqueued = both_cards([&](std::size_t idx) -> core::Result<void, EngineError> {
 		auto const st = hw.state_slabs[idx].address();
@@ -776,7 +773,6 @@ export [[nodiscard]] auto draft_tokens(DeviceHardware& hw, sched::Row const& row
 		bind_device(df2.workspace, hw.workspace_slabs[idx].address() + qwen4_draft::Dflash2WorkspaceLayout::scratch.offset);
 		bind_device(df2.peer_workspace, hw.workspace_slabs[1 - idx].address() + qwen4_draft::Dflash2WorkspaceLayout::scratch.offset);
 		bind_device(df2.ring, st + device_state_layout.dflash2_rings + row.slot.index() * model::df2_ring_bytes_per_slot());
-		if (auto ok = stage_masks(hw, idx, masks, 1); !ok) { return ok; }
 		bind_device(df2.grammar_mask, mask_address(masks, st));
 		bind_device(df2.results, hw.step_results.device_address());
 		df2.anchor_token = row.token;
@@ -793,17 +789,23 @@ export [[nodiscard]] auto draft_tokens(DeviceHardware& hw, sched::Row const& row
 	return std::vector<tokenizer::Id>{tokens.begin(), tokens.end()};
 }
 
-[[nodiscard]] auto pack_decode(DecodeControl& control, DecodeStepInput const& input) -> qwen4_mega::MegaParams {
+using DecodeReplies = std::array<std::optional<ReplyPresence const&>, model::slots>;
+
+[[nodiscard]] auto pack_decode(DecodeControl& control, DecodeStepInput const& input, ReplyLookup auto& presence, DecodeReplies& uploads)
+    -> qwen4_mega::MegaParams {
 	auto mega = qwen4_mega::MegaParams{};
 	static_assert(model::slots <= std::numeric_limits<decltype(mega.slot_mask)>::digits);
 	for (auto const& r : input.rows) {
 		auto const slot = core::narrow<unsigned>(r.row.slot.index());
 		auto const bit = 1U << slot;
-		// Repeated slots would rewrite a presence image still being read by DMA.
+		// Two rows for one physical slot would share a single penalty and history.
 		core::invariant((mega.slot_mask & bit) == 0U);
 		if (r.logprobs == json::Logprobs::On) { mega.score_slots |= bit; }
 		control.sampling_rules[slot] = r.row.rule;
-		control.presence_penalties[slot] = static_cast<float>(r.presence.penalty());
+		auto const& reply = presence(r.row.request);
+		control.presence_penalties[slot] = reply.penalty;
+		// Even an empty positive-penalty reply must overwrite the previous occupant's bits.
+		if (reply.penalty > 0.0F) { uploads[slot] = reply; }
 		mega.slot_mask |= bit;
 		core::invariant(r.proposals.size() < model::max_verify_rows - mega.active_rows);
 		auto pos = r.row.position;
@@ -817,7 +819,8 @@ export [[nodiscard]] auto draft_tokens(DeviceHardware& hw, sched::Row const& row
 	return mega;
 }
 
-[[nodiscard]] auto stage_card_decode(DeviceHardware& hw, model::Card card, DecodeStepInput const& input, qwen4_mega::MegaParams mega)
+[[nodiscard]] auto stage_card_decode(DeviceHardware& hw, model::Card card, DecodeStepInput const& input, DecodeReplies const& uploads,
+                                     qwen4_mega::MegaParams mega)
     -> core::Result<qwen4_mega::MegaParams, EngineError> {
 	auto const idx = std::size_t{std::to_underlying(card)};
 	auto const& ctx = hw.contexts[idx];
@@ -826,16 +829,10 @@ export [[nodiscard]] auto draft_tokens(DeviceHardware& hw, sched::Row const& row
 	auto const ws_base = hw.workspace_slabs[idx].address();
 	auto const peer_ws = hw.workspace_slabs[1 - idx].address();
 
-	auto any_presence = false;
-
-	for (auto const& r : input.rows) {
-		auto const slot = core::narrow<std::size_t>(r.row.slot.index());
-		if (auto const words = r.presence.card(idx); !words.empty()) {
-			any_presence = true;
-			auto const off = slot * presence_card_words * sizeof(std::uint32_t);
-			if (auto const ok = stage_and_upload(hw, idx, device_state_layout.presence_bitsets + off, words); !ok) {
-				return std::unexpected(ok.error());
-			}
+	for (auto slot = 0UZ; slot < uploads.size(); ++slot) {
+		if (auto const& reply = uploads[slot]) {
+			auto const ok = stage_and_upload(hw, idx, device_state_layout.presence(slot), reply->card(idx));
+			if (!ok) { return std::unexpected(ok.error()); }
 		}
 	}
 	if (auto ok = stage_masks(hw, idx, input.grammar_masks, mega.active_rows); !ok) { return std::unexpected(ok.error()); }
@@ -860,7 +857,7 @@ export [[nodiscard]] auto draft_tokens(DeviceHardware& hw, sched::Row const& row
 	bind_device(mega.row_slots, st_base + device_state_layout.row_slots);
 	bind_device(mega.row_positions, st_base + device_state_layout.row_positions);
 	bind_device(mega.grammar_mask, mask_address(input.grammar_masks, st_base));
-	bind_device(mega.presence_bitsets, any_presence ? st_base + device_state_layout.presence_bitsets : driver::CUdeviceptr{0});
+	bind_device(mega.presence_bitsets, st_base + device_state_layout.presence_bitsets);
 	bind_device(mega.presence_penalties, st_base + device_state_layout.presence_penalties);
 	bind_device(mega.sampling_rules, st_base + device_state_layout.sampling_rules);
 	mega.ple_weight_scale = hw.ple_weight_scale;
@@ -1057,9 +1054,12 @@ export struct CudaBackend {
 		return applied;
 	}
 
-	[[nodiscard]] auto launch_prefill(DeviceHardware& hw, PrefillStepInput const& input) const -> core::Result<void, EngineError> {
+	[[nodiscard]] auto launch_prefill(DeviceHardware& hw, PrefillStepInput const& input, ReplyLookup auto& presence) const
+	    -> core::Result<void, EngineError> {
 		core::invariant(!input.chunk.tokens.empty() && input.chunk.tokens.size() <= sched::tuning.chunk_tokens);
-		auto const cards = std::array{PrefillCardView{.hw = hw, .input = input, .card = model::Card::Zero}, PrefillCardView{.hw = hw, .input = input, .card = model::Card::One}};
+		auto const& reply = presence(input.chunk.request);
+		auto const cards = std::array{PrefillCardView{.hw = hw, .input = input, .reply = reply, .card = model::Card::Zero},
+		                              PrefillCardView{.hw = hw, .input = input, .reply = reply, .card = model::Card::One}};
 		if (auto ok = both_cards([&](std::size_t i) { return cards[i].begin(); }); !ok) { return ok; }
 		// A full host launch queue can block behind a kernel waiting for its peer. Enqueue both ends before the next phase.
 		for (auto layer = std::uint32_t{0}; layer < model::layers; ++layer) {
@@ -1097,12 +1097,14 @@ export struct CudaBackend {
 		return output;
 	}
 
-	[[nodiscard]] auto launch_decode(DeviceHardware& hw, DecodeStepInput const& input) const -> core::Result<void, EngineError> {
-		auto const mega = pack_decode(hw.host_control_slab.host().front().decode, input);
+	[[nodiscard]] auto launch_decode(DeviceHardware& hw, DecodeStepInput const& input, ReplyLookup auto& presence) const
+	    -> core::Result<void, EngineError> {
+		auto uploads = DecodeReplies{};
+		auto const mega = pack_decode(hw.host_control_slab.host().front().decode, input, presence, uploads);
 		// Failed DMA setup must not leave a running peer kernel polling for its partner.
-		auto const zero = stage_card_decode(hw, model::Card::Zero, input, mega);
+		auto const zero = stage_card_decode(hw, model::Card::Zero, input, uploads, mega);
 		if (!zero) { return std::unexpected(zero.error()); }
-		auto const one = stage_card_decode(hw, model::Card::One, input, mega);
+		auto const one = stage_card_decode(hw, model::Card::One, input, uploads, mega);
 		if (!one) { return std::unexpected(one.error()); }
 		return both_cards([&](std::size_t i) {
 			return hw.contexts[i].launch<qwen4_mega::MegaStepTierABf16KvKernel>(hw.mega_programs[i], hw.compute_streams[i], i == 0 ? *zero : *one)

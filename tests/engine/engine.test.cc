@@ -277,10 +277,10 @@ struct DoubleBackend {
 		return eng::CudaBackend{}.apply_kv(hw, ops);
 	}
 
-	[[nodiscard]] auto launch_prefill(eng::DeviceHardware& hw, eng::PrefillStepInput const& input)
+	[[nodiscard]] auto launch_prefill(eng::DeviceHardware& hw, eng::PrefillStepInput const& input, auto& lookup)
 	    -> core::Result<void, eng::EngineError> {
 		prefill_calls += 1;
-		return eng::CudaBackend{}.launch_prefill(hw, input);
+		return eng::CudaBackend{}.launch_prefill(hw, input, lookup);
 	}
 
 	[[nodiscard]] static auto synthetic_top64(tok::Id primary) -> std::array<sampling::Candidate, sampling::top_k_bound> {
@@ -305,10 +305,13 @@ struct DoubleBackend {
 		return eng::PrefillStepOutput{.done = {.sampled = sampled, .took = std::chrono::microseconds{250}}, .scores = scores};
 	}
 
-	[[nodiscard]] auto launch_decode(eng::DeviceHardware& hw, eng::DecodeStepInput const& input)
+	[[nodiscard]] auto launch_decode(eng::DeviceHardware& hw, eng::DecodeStepInput const& input, auto& lookup)
 	    -> core::Result<void, eng::EngineError> {
 		decode_calls += model::cards;
-		return eng::CudaBackend{}.launch_decode(hw, input);
+		for (auto const& r : input.rows) {
+			if (lookup(r.row.request).penalty > 0.0F) { ++observed_presence_uploads; }
+		}
+		return eng::CudaBackend{}.launch_decode(hw, input, lookup);
 	}
 
 	[[nodiscard]] auto complete_decode(eng::DeviceHardware& hw, eng::DecodeStepInput const& input)
@@ -328,9 +331,6 @@ struct DoubleBackend {
 			auto const open = !input.grammar_masks || input.grammar_masks->open(row_cursor);
 			if (open) { observed_unconstrained_steps += 1; }
 			else { observed_constrained_masks += 1; }
-			if (!r.presence.card(0).empty()) {
-				observed_presence_uploads += 1;
-			}
 			auto const source = r.source;
 			auto const drafted = r.proposals.size();
 			auto committed = std::vector<tok::Id>{};
@@ -618,7 +618,6 @@ auto dual_gpu_non_deadlocking_enqueue_and_settled_slot_abi(t::Context& ctx) -> v
 			    .rows = {{
 			        .row = sched_row,
 			        .source = spec::DraftSource::Dflash2,
-			        .presence = {0.0, sampling::PresenceSet{}},
 			        .proposals = {101, 202, 303},
 			    }},
 			    .grammar_masks = {},
@@ -626,7 +625,9 @@ auto dual_gpu_non_deadlocking_enqueue_and_settled_slot_abi(t::Context& ctx) -> v
 			};
 
 			auto const launches_before = fake.launches().size();
-			auto const launched = eng::CudaBackend{}.launch_decode(hw, decode_in);
+			auto const reply = eng::ReplyPresence{};
+			auto const lookup = [&](sched::RequestHandle) -> eng::ReplyPresence const& { return reply; };
+			auto const launched = eng::CudaBackend{}.launch_decode(hw, decode_in, lookup);
 			ctx.expect(launched.has_value(), "both cards enqueue decode concurrently without blocking");
 			ctx.expect_eq(fake.live(fake_driver::Kind::Event), std::size_t{0});
 
@@ -672,18 +673,17 @@ auto dual_gpu_non_deadlocking_enqueue_and_settled_slot_abi(t::Context& ctx) -> v
 			results.settled[5] = {.accepted = 0, .token = 888};
 			auto pre_in = eng::PrefillStepInput{
 			    .chunk = {.slot = slot5, .request = {1}, .from = 0, .tokens = {10, 20}, .read = sched::Read::Last, .rule = greedy_rule},
-			    .presence_penalty = 0.0,
-			    .presence_bitset = {}, .grammar_masks = {},
+			    .grammar_masks = {},
 			    .deadline = deadline,
 			};
 			auto const pre_off_mark = fake.launches().size();
-			ctx.expect(eng::CudaBackend{}.launch_prefill(hw, pre_in).has_value(), "prefill Off launched");
+			ctx.expect(eng::CudaBackend{}.launch_prefill(hw, pre_in, lookup).has_value(), "prefill Off launched");
 			auto const pre_done = eng::CudaBackend{}.complete_prefill(hw, pre_in);
 			ctx.expect(pre_done && pre_done->done.sampled == std::optional{tok::Id{888}} && !pre_done->scores.has_value() && done && done->rows[0].scores.empty(), "Logprobs::Off skips top64 readback");
 			pre_in.logprobs = decode_in.rows[0].logprobs = json::Logprobs::On;
 			auto const lp_on_mark = fake.launches().size();
-			ctx.expect(eng::CudaBackend{}.launch_prefill(hw, pre_in).has_value() &&
-			           eng::CudaBackend{}.launch_decode(hw, decode_in).has_value(), "Logprobs::On launched");
+			ctx.expect(eng::CudaBackend{}.launch_prefill(hw, pre_in, lookup).has_value() &&
+			           eng::CudaBackend{}.launch_decode(hw, decode_in, lookup).has_value(), "Logprobs::On launched");
 			auto const check_top64 = [&](std::size_t from, std::size_t to, json::Logprobs mode) {
 				auto const output = mode == json::Logprobs::On ? qmega::ScoreOutput::Copy : qmega::ScoreOutput::Omit;
 				for (auto i = from; i < to; ++i) {

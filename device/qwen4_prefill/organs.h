@@ -301,11 +301,8 @@ __attribute__((device, always_inline)) inline void run_lm_head_last(PrefillLmHea
 	    planes, sh.x_smem, row_begin, row_end, params.row_approx, params.row_upper, sh.cta_top64,
 	    params.cta_top64 + static_cast<model::Count>(cta) * lm_head_top_k, sh.warp_l1, sh.warp_l2, tid, prims::warp_in_block(),
 	    ln, sync, params.grammar_mask,
-	    [&] __attribute__((always_inline)) (unsigned gr) -> float {
-		    return (params.presence_bitset != nullptr && params.presence_penalty != 0.0F &&
-		            ((params.presence_bitset[gr >> 5U] >> (gr & 31U)) & 1U) != 0U)
-		               ? params.presence_penalty
-		               : 0.0F;
+	    [&] __attribute__((always_inline)) (unsigned local_row) -> float {
+		    return params.presence_penalty > 0.0F && qwen4::present(params.presence_bitset, local_row) ? params.presence_penalty : 0.0F;
 	    });
 
 	if (tid == 0U) { prims::release_add(params.phase_sync_counter, 1U); }

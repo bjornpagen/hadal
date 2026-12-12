@@ -14,6 +14,11 @@ inline constexpr unsigned nvlink_top64_bytes = lm_head_top_k_bound * static_cast
 static_assert(2U * sizeof(sampling::Candidate) == sizeof(prims::Chunk));
 static_assert(nvlink_top64_bytes == 512U && model::vocab_per_card == 124'160 && model::vocab_per_card % 32 == 0);
 
+// Both ranks address the same local token range in their own slot slice.
+[[nodiscard]] constexpr auto present(unsigned const* words, unsigned local_row) -> bool {
+	return ((words[local_row >> 5U] >> (local_row & 31U)) & 1U) != 0U;
+}
+
 // Masked and seeded rows have no upper bound left to check. Ties can still win by ID.
 [[nodiscard]] constexpr auto can_rescore(float upper, float cutoff) -> bool {
 	return upper > padding.logit && upper >= cutoff;
@@ -260,7 +265,7 @@ screen_and_rescore_cta(LmHeadPlanes const& planes, ActElem const (&h_smem)[model
 		if (lane == 0U) {
 			float approx = padding.logit, upper = padding.logit;
 			compute_sound_screen_bounds(qsum[0], load_screen_meta(planes.row_meta[local_row], prims::policy<prims::Eviction::First>()),
-			                            norm_l1, norm_l2, penalty_fn(global_row), approx, upper);
+			                            norm_l1, norm_l2, penalty_fn(local_row), approx, upper);
 			approx_buf[local_row] = approx;
 			upper_buf[local_row] = upper;
 		}
@@ -279,7 +284,7 @@ screen_and_rescore_cta(LmHeadPlanes const& planes, ActElem const (&h_smem)[model
 		unsigned const lr = static_cast<unsigned>(smem_topk[idx].id);
 		if (lr < static_cast<unsigned>(model::vocab_per_card)) {
 			unsigned const gr = planes.row_offset + lr;
-			float const exact = exact_row_dot_warp(planes, h_smem, lr, lane) - penalty_fn(gr);
+			float const exact = exact_row_dot_warp(planes, h_smem, lr, lane) - penalty_fn(lr);
 			if (lane == 0U) { smem_topk[idx] = {.logit = exact, .id = static_cast<int>(gr)}; upper_buf[lr] = padding.logit; }
 		}
 	}
@@ -292,8 +297,7 @@ screen_and_rescore_cta(LmHeadPlanes const& planes, ActElem const (&h_smem)[model
 
 	for (unsigned lr = row_begin + warp; lr < row_end; lr += 8U) {
 		if (can_rescore(upper_buf[lr], tau)) {
-			unsigned const gr = planes.row_offset + lr;
-			float const exact = exact_row_dot_warp(planes, h_smem, lr, lane) - penalty_fn(gr);
+			float const exact = exact_row_dot_warp(planes, h_smem, lr, lane) - penalty_fn(lr);
 			if (lane == 0U) { approx_buf[lr] = exact; }
 		}
 	}
