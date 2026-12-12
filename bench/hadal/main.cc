@@ -22,14 +22,14 @@ using CliOutcome = std::variant<cli::HelpRequested, cli::CliError, h::BenchConfi
 	    "  hadal-bench --server <ip:port|localhost:port> --preset <preset> [overrides...]\n"
 	    "  hadal-bench --server <ip:port|localhost:port> --mode <mode> [required mode flags...]\n\n"
 	    "Presets (--preset): plan-m5-prefill | plan-m5-decode | plan-m5-prefix-cache | plan-m5-repeat-check |\n"
-	    "                    lmx-c1 | lmx-r1 | lmx-c4 | humaneval-plus\n\n"
+	    "                    lmx-c1 | lmx-r1 | lmx-c4\n\n"
 	    "Options:\n"
 	    "  --server <addr:port>       Target server IPv4:port or localhost:port (required).\n"
 	    "  --mode <mode>              prefill | prefix-cache | decode | repeat-check (optional with --preset).\n"
 	    "  --api <chat|responses>     Endpoint: chat (/v1/chat/completions, default) or responses (/v1/responses).\n"
 	    "  --model <name>             Model id (default: {}).\n"
 	    "  --workload <kind>          plain | prose | code | wide64 | grammar-json | grammar-tool.\n"
-	    "  --prompt-file <path>       UTF-8 prompt file (overrides --workload).\n"
+	    "  --prompt-file <path>       UTF-8 prompt file (decode only, overrides --workload).\n"
 	    "  --concurrency <csv>        Comma-separated concurrency counts in [1, {}] (decode).\n"
 	    "  --prompt-tokens <csv>      Comma-separated prompt lengths in [1, {}] (prefill / repeat-check).\n"
 	    "  --context-tokens <n>       Base context tokens in [1, {}] (prefix-cache).\n"
@@ -122,20 +122,19 @@ struct PresetSpec {
 constexpr auto conc_one = std::array<std::size_t, 1>{1};
 constexpr auto conc_four = std::array<std::size_t, 1>{4};
 
-constexpr auto preset_specs = std::array<PresetSpec, 8>{{
+constexpr auto preset_specs = std::to_array<PresetSpec>({
     {.mode = h::Mode::Prefill, .workload = h::WorkloadKind::Plain, .max_tokens = h::provisional_prefill_output_tokens,
      .runs = 1, .prompt_tokens = h::published_prefill_lengths},
     {.concurrency = h::published_concurrency_levels},
-    {.mode = h::Mode::PrefixCache, .max_tokens = h::provisional_prefix_output_tokens, .runs = 1,
+    {.mode = h::Mode::PrefixCache, .workload = h::WorkloadKind::Plain, .max_tokens = h::provisional_prefix_output_tokens, .runs = 1,
      .context_tokens = h::provisional_prefix_context_tokens, .turns = h::provisional_prefix_turns},
     {.mode = h::Mode::RepeatCheck, .workload = h::WorkloadKind::Plain, .max_tokens = h::provisional_repeat_output_tokens,
      .runs = std::nullopt, .repeats = h::provisional_repeat_count, .prompt_tokens = h::published_repeat_lengths},
     {.concurrency = conc_one},
     {.workload = h::WorkloadKind::Prose, .effort = h::EffortKind::High, .concurrency = conc_one},
     {.concurrency = conc_four},
-    {.concurrency = conc_one},
-}};
-static_assert(std::to_underlying(h::PresetKind::HumanEvalPlus) + 1 == preset_specs.size());
+});
+static_assert(preset_specs.size() == h::preset_names.entries.size());
 
 auto apply_preset_defaults(h::PresetKind preset, DraftCli& d) -> void {
 	auto const& s = preset_specs.at(std::to_underlying(preset));
@@ -201,9 +200,13 @@ auto apply_preset_defaults(h::PresetKind preset, DraftCli& d) -> void {
 	auto const mode = d.mode.value();
 	auto const max_tokens = d.max_tokens.value();
 	auto const timeout = d.timeout.value();
+	if ((mode == h::Mode::Prefill || mode == h::Mode::PrefixCache) && d.workload && *d.workload != h::WorkloadKind::Plain) {
+		return fail("prefill and prefix-cache use fixed plain prompts");
+	}
 
 	auto custom_prompt = std::optional<std::string>{};
 	if (d.prompt_file) {
+		if (mode != h::Mode::Decode) { return fail("--prompt-file requires decode mode"); }
 		auto const& pf = *d.prompt_file;
 		auto loaded = cli::read_text_file(pf);
 		if (!loaded) { return loaded.error(); }
@@ -276,9 +279,9 @@ auto main(int argc, char** argv) -> int {
 		for (auto const& rec : ledger.records) {
 			if (rec.outcome == h::Outcome::Failed && rec.repeat_detail) {
 				auto const& d = *rec.repeat_detail;
-				std::println("FAIL: deterministic divergence on '{}' at repeat {} byte {} (baseline_toks={}, observed_toks={})", rec.label,
-				             d.first_mismatch_run.value_or(0), d.first_mismatch_byte.value_or(0), d.baseline_output_tokens,
-				             d.observed_output_tokens);
+				auto const where = d.first_mismatch_byte ? std::format("byte {}", *d.first_mismatch_byte) : "reasoning, tool arguments, finish reason or token counts";
+				std::println("FAIL: '{}' diverged at repeat {} in {} (baseline_toks={}, observed_toks={})", rec.label,
+				             d.first_mismatch_run.value(), where, d.baseline_output_tokens, d.observed_output_tokens);
 			} else if (rec.outcome == h::Outcome::Failed) {
 				std::println("FAIL: case '{}' failed verification gate", rec.label);
 			}

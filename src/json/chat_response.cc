@@ -12,7 +12,7 @@ namespace engine::json {
 export inline constexpr std::string_view chat_stream_done = "[DONE]";
 export enum class FinishReason : std::uint8_t { Stop, Length, ToolCalls };
 
-inline constexpr auto finish_reason_names = core::EnumMap<FinishReason, 3>{{{
+export inline constexpr auto finish_reason_names = core::EnumMap<FinishReason, 3>{{{
     {"stop", FinishReason::Stop}, {"length", FinishReason::Length}, {"tool_calls", FinishReason::ToolCalls},
 }}};
 static_assert(finish_reason_names.valid_unique());

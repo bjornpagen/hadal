@@ -12,7 +12,6 @@ target_link_libraries(engine_hadal PUBLIC
 	engine_json
 	engine_http
 	engine_net
-	engine_exec
 	engine_handle
 )
 

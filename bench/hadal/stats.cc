@@ -37,7 +37,7 @@ export enum class Mode : std::uint8_t { Prefill, PrefixCache, Decode, RepeatChec
 export enum class ApiEndpoint : std::uint8_t { ChatCompletions, Responses };
 export enum class WorkloadKind : std::uint8_t { Plain, Prose, Code, Wide64, GrammarJson, GrammarTool, CustomPrompt };
 export enum class PresetKind : std::uint8_t {
-	PlanM5Prefill, PlanM5Decode, PlanM5PrefixCache, PlanM5RepeatCheck, LmxC1, LmxR1, LmxC4, HumanEvalPlus,
+	PlanM5Prefill, PlanM5Decode, PlanM5PrefixCache, PlanM5RepeatCheck, LmxC1, LmxR1, LmxC4,
 };
 export enum class EffortKind : std::uint8_t { Off, Low, High, XHigh };
 export enum class StatusProbe : std::uint8_t { Enabled, Disabled };
@@ -53,11 +53,10 @@ export inline constexpr auto workload_cli_names = core::EnumMap<WorkloadKind, 6>
     {"plain", WorkloadKind::Plain}, {"prose", WorkloadKind::Prose}, {"code", WorkloadKind::Code},
     {"wide64", WorkloadKind::Wide64}, {"grammar-json", WorkloadKind::GrammarJson}, {"grammar-tool", WorkloadKind::GrammarTool},
 }}};
-export inline constexpr auto preset_names = core::EnumMap<PresetKind, 8>{{{
+export inline constexpr auto preset_names = core::EnumMap<PresetKind, 7>{{{
     {"plan-m5-prefill", PresetKind::PlanM5Prefill}, {"plan-m5-decode", PresetKind::PlanM5Decode},
     {"plan-m5-prefix-cache", PresetKind::PlanM5PrefixCache}, {"plan-m5-repeat-check", PresetKind::PlanM5RepeatCheck},
     {"lmx-c1", PresetKind::LmxC1}, {"lmx-r1", PresetKind::LmxR1}, {"lmx-c4", PresetKind::LmxC4},
-    {"humaneval-plus", PresetKind::HumanEvalPlus},
 }}};
 export inline constexpr auto effort_names = core::EnumMap<EffortKind, 4>{{{
     {"off", EffortKind::Off}, {"low", EffortKind::Low}, {"high", EffortKind::High}, {"xhigh", EffortKind::XHigh},
@@ -186,19 +185,18 @@ export struct EngineCounters {
 };
 
 export struct StreamSample {
-	std::size_t lane;
 	net::Deadline sent;
 	net::Deadline first_token;
 	net::Deadline finished;
-	std::vector<double> itl_ms;
+	std::vector<double> inter_chunk_ms;
 	TokenUsage usage;
-	std::string finish_reason;
+	json::FinishReason finish_reason;
+	std::string reasoning;
 	std::string transcript;
+	std::optional<std::string> arguments;
 };
 
 export struct RepeatDetail {
-	std::size_t repeats;
-	Outcome outcome;
 	std::optional<std::size_t> first_mismatch_run;
 	std::optional<std::size_t> first_mismatch_byte;
 	std::uint64_t baseline_output_tokens;
@@ -210,9 +208,9 @@ export struct CaseRecord {
 	std::size_t concurrency;
 	std::size_t target_prompt_tokens;
 	std::size_t runs;
-	TokenUsage usage;
+	TokenUsage total_usage;
 	Distribution ttft_ms;
-	Distribution itl_ms;
+	Distribution inter_chunk_ms;
 	Distribution tpot_ms;
 	double prefill_tok_s;
 	double decode_tok_s_aggregate;
@@ -275,10 +273,11 @@ auto put_record(json::Elements<O>& elements, CaseRecord const& rec) -> void {
 		out.integer("concurrency", rec.concurrency); out.integer("target_prompt_tokens", rec.target_prompt_tokens);
 		out.integer("runs", rec.runs);
 		out.object("usage", [&rec](json::Members<O>& u) {
-			u.integer("prompt_tokens", rec.usage.prompt_tokens); u.integer("cached_tokens", rec.usage.cached_tokens);
-			u.integer("output_tokens", rec.usage.output_tokens); u.integer("reasoning_tokens", rec.usage.reasoning_tokens);
+			auto const per_run = rec.total_usage.averaged(rec.runs);
+			u.integer("prompt_tokens", per_run.prompt_tokens); u.integer("cached_tokens", per_run.cached_tokens);
+			u.integer("output_tokens", per_run.output_tokens); u.integer("reasoning_tokens", per_run.reasoning_tokens);
 		});
-		put_dist(out, "ttft_ms", rec.ttft_ms); put_dist(out, "itl_ms", rec.itl_ms); put_dist(out, "tpot_ms", rec.tpot_ms);
+		put_dist(out, "ttft_ms", rec.ttft_ms); put_dist(out, "inter_chunk_ms", rec.inter_chunk_ms); put_dist(out, "tpot_ms", rec.tpot_ms);
 		out.real("prefill_tok_s", rec.prefill_tok_s); out.real("decode_tok_s_aggregate", rec.decode_tok_s_aggregate);
 		out.real("decode_tok_s_per_stream", rec.decode_tok_s_per_stream); out.real("decode_tok_s_best", rec.decode_tok_s_best);
 		out.real("decode_tok_s_spread", rec.decode_tok_s_spread); out.real("total_tok_s", rec.total_tok_s);
@@ -289,13 +288,14 @@ auto put_record(json::Elements<O>& elements, CaseRecord const& rec) -> void {
 				m.integer("cycles", c.cycles); m.integer("drafted_tokens", c.drafted_tokens);
 				m.integer("accepted_tokens", c.accepted_tokens); m.integer("prefill_chunks", c.prefill_chunks);
 				m.integer("prefill_tokens", c.prefill_tokens);
-				m.real("tokens_per_cycle", c.cycles > 0 ? static_cast<double>(rec.usage.output_tokens) / static_cast<double>(c.cycles) : 0.0);
+				if (c.cycles == 0) { m.null("tokens_per_cycle"); }
+				else { m.real("tokens_per_cycle", static_cast<double>(rec.total_usage.output_tokens) / static_cast<double>(c.cycles)); }
 			});
 		} else { out.null("engine_counters"); }
 		if (rec.repeat_detail) {
 			auto const& d = *rec.repeat_detail;
-			out.object("repeat_check", [&d](json::Members<O>& r) {
-				r.integer("repeats", d.repeats); r.string("status", spelling(d.outcome));
+			out.object("repeat_check", [&d, &rec](json::Members<O>& r) {
+				r.integer("repeats", rec.runs); r.string("status", spelling(rec.outcome));
 				r.nullable("first_mismatch_run", d.first_mismatch_run); r.nullable("first_mismatch_byte", d.first_mismatch_byte);
 				r.integer("baseline_output_tokens", d.baseline_output_tokens); r.integer("observed_output_tokens", d.observed_output_tokens);
 			});
@@ -307,7 +307,7 @@ auto put_record(json::Elements<O>& elements, CaseRecord const& rec) -> void {
 export [[nodiscard]] auto encode_ledger(Ledger const& l) -> std::string {
 	return json::encode([&l](auto& out) {
 		json::write_object(out, [&l]<class O>(json::Members<O>& root) {
-			root.integer("schema_version", 1); root.string("timestamp_utc", l.timestamp_utc);
+			root.integer("schema_version", 2); root.string("timestamp_utc", l.timestamp_utc);
 			root.string("status", spelling(l.outcome)); root.string("server", l.server_text);
 			root.string("api", spelling(l.api)); root.string("api_path", api_path(l.api));
 			root.string("mode", spelling(l.mode));
@@ -331,12 +331,13 @@ export [[nodiscard]] auto format_summary_table(Ledger const& l) -> std::string {
 	                       "{:<22} {:>4} {:>8} {:>8} {:>8} {:>10} {:>10} {:>10} {:>9} {:>9} {:>9} {:>7}\n",
 	                       spelling(l.mode), spelling(l.api), api_path(l.api), spelling(l.workload), l.model, l.temperature,
 	                       spelling(l.outcome), "case", "c", "in_tok", "cached", "out_tok", "prefill/s", "dec_agg/s", "dec_best",
-	                       "ttft_p50", "itl_p50", "itl_p99", "status");
+	                       "ttft_p50", "chunk_p50", "chunk_p99", "status");
 	out += std::string(126, '-') + "\n";
 	for (auto const& r : l.records) {
+		auto const usage = r.total_usage.averaged(r.runs);
 		out += std::format("{:<22} {:>4} {:>8} {:>8} {:>8} {:>10.1f} {:>10.1f} {:>10.1f} {:>8.2f}m {:>8.2f}m {:>8.2f}m {:>7}\n", r.label,
-		                   r.concurrency, r.usage.prompt_tokens, r.usage.cached_tokens, r.usage.output_tokens, r.prefill_tok_s,
-		                   r.decode_tok_s_aggregate, r.decode_tok_s_best, r.ttft_ms.p50, r.itl_ms.p50, r.itl_ms.p99, spelling(r.outcome));
+		                   r.concurrency, usage.prompt_tokens, usage.cached_tokens, usage.output_tokens, r.prefill_tok_s,
+		                   r.decode_tok_s_aggregate, r.decode_tok_s_best, r.ttft_ms.p50, r.inter_chunk_ms.p50, r.inter_chunk_ms.p99, spelling(r.outcome));
 	}
 	return out;
 }

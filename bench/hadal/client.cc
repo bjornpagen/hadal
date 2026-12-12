@@ -3,7 +3,6 @@ export module engine.hadal:client;
 
 import std;
 import engine.core;
-import engine.exec;
 import engine.handle;
 import engine.http;
 import engine.json;
@@ -12,8 +11,6 @@ import engine.net;
 import :stats;
 
 namespace engine::hadal {
-
-namespace ex = engine::exec;
 
 inline constexpr json::Bounds wire_json_bounds{
     .document_bytes = http::max_event_bytes, .depth = json::request_bounds.depth, .string_bytes = http::max_event_bytes,
@@ -88,22 +85,7 @@ using BenchResult = core::Result<T, BenchError>;
 }
 
 struct MessageTurn { std::string role; std::string content; };
-enum class ConstraintKind : std::uint8_t { None, JsonSchema, ForcedTool };
-
-struct RequestSpec {
-	std::vector<MessageTurn> turns;
-	ConstraintKind constraint;
-	std::uint32_t max_tokens;
-	double temperature;
-	std::int64_t seed;
-	EffortKind effort;
-	std::string model;
-};
-
-[[nodiscard]] auto make_request(BenchConfig const& c, std::vector<MessageTurn> turns, ConstraintKind constraint) -> RequestSpec {
-	return {.turns = std::move(turns), .constraint = constraint, .max_tokens = c.max_tokens, .temperature = c.temperature,
-	        .seed = c.seed, .effort = c.effort, .model = c.model};
-}
+using Turns = std::vector<MessageTurn>;
 
 /** Deterministic UTF-8 prompt sized to ~3.6 bytes/token; stamped with `nonce` to defeat prefix cache on cold prefill. */
 [[nodiscard]] auto build_sized_prompt(std::size_t target_tokens, std::uint64_t nonce, std::string_view task_footer) -> std::string {
@@ -189,12 +171,6 @@ struct RequestSpec {
 	std::unreachable();
 }
 
-[[nodiscard]] constexpr auto constraint_of(WorkloadKind w) -> ConstraintKind {
-	if (w == WorkloadKind::GrammarJson) { return ConstraintKind::JsonSchema; }
-	if (w == WorkloadKind::GrammarTool) { return ConstraintKind::ForcedTool; }
-	return ConstraintKind::None;
-}
-
 template<json::Sink O>
 auto put_chunked_text_content(json::Members<O>& msg, std::string_view text, std::string_view part_type) -> void {
 	if (text.size() <= max_prompt_part_bytes) { msg.string("content", text); return; }
@@ -206,63 +182,91 @@ auto put_chunked_text_content(json::Members<O>& msg, std::string_view text, std:
 	});
 }
 
+constexpr std::string_view schedule_tool = "edit_kernel_schedule";
+enum class Field : std::uint8_t { Text, Count, Flag, Stages };
+constexpr auto field_types = core::EnumMap<Field, 4>{{{
+    {"string", Field::Text}, {"integer", Field::Count}, {"boolean", Field::Flag}, {"array", Field::Stages},
+}}};
+struct PropertyView { std::string_view name; Field field; std::span<std::string_view const> choices; };
+constexpr auto tiers = std::to_array<std::string_view>({"tier_a_nvfp4", "tier_b_fp8"});
+constexpr auto weights = std::to_array<std::string_view>({"nvfp4", "fp8"});
+constexpr auto formats = std::to_array<std::string_view>({"bf16", "fp8_e4m3"});
+constexpr auto stage_fields = std::to_array<PropertyView>({
+    {.name = "name", .field = Field::Text, .choices = {}}, {.name = "nvlink_sync", .field = Field::Flag, .choices = {}},
+});
+constexpr auto plan_fields = std::to_array<PropertyView>({
+    {.name = "architecture", .field = Field::Text, .choices = {}}, {.name = "precision_tier", .field = Field::Text, .choices = tiers},
+    {.name = "cta_count", .field = Field::Count, .choices = {}}, {.name = "stages", .field = Field::Stages, .choices = {}},
+});
+constexpr auto schedule_fields = std::to_array<PropertyView>({
+    {.name = "cta_count", .field = Field::Count, .choices = {}}, {.name = "threads_per_cta", .field = Field::Count, .choices = {}},
+    {.name = "weight_tier", .field = Field::Text, .choices = weights}, {.name = "kv_format", .field = Field::Text, .choices = formats},
+});
+
 template<json::Sink O>
-auto put_str_array(json::Members<O>& obj, std::string_view key, std::initializer_list<std::string_view> items) -> void {
-	obj.array(key, [items](json::Elements<O>& out) { for (auto const item : items) { out.string(item); } });
+auto put_schema(json::Members<O>& obj, std::span<PropertyView const> fields) -> void {
+	obj.string("type", "object");
+	obj.boolean("additionalProperties", false);
+	obj.array("required", [fields](json::Elements<O>& out) { for (auto const& f : fields) { out.string(f.name); } });
+	obj.object("properties", [fields](json::Members<O>& props) {
+		for (auto const& f : fields) {
+			props.object(f.name, [&f](json::Members<O>& p) {
+				p.string("type", field_types.name(f.field));
+				if (!f.choices.empty()) { p.array("enum", [&f](json::Elements<O>& a) { for (auto const v : f.choices) { a.string(v); } }); }
+				if (f.field == Field::Stages) { p.object("items", [](json::Members<O>& item) { put_schema(item, stage_fields); }); }
+			});
+		}
+	});
 }
-template<json::Sink O, class Fill>
-auto put_schema_obj(json::Members<O>& s, std::initializer_list<std::string_view> req, Fill const& fill) -> void {
-	s.string("type", "object"); s.boolean("additionalProperties", false); put_str_array(s, "required", req); s.object("properties", fill);
-}
-template<json::Sink O>
-auto put_prop(json::Members<O>& p, std::string_view key, std::string_view type) -> void {
-	p.object(key, [type](json::Members<O>& f) { f.string("type", type); });
-}
-template<json::Sink O>
-auto put_enum_prop(json::Members<O>& p, std::string_view key, std::initializer_list<std::string_view> vals) -> void {
-	p.object(key, [vals](json::Members<O>& f) { f.string("type", "string"); put_str_array(f, "enum", vals); });
+
+// Check the returned bytes independently of the server's constrained decoder.
+[[nodiscard]] auto conforms(json::DomValue const& value, std::span<PropertyView const> fields) -> bool {
+	auto const obj = core::alternative<json::DomObject>(value.held);
+	if (!obj || obj->members.size() != fields.size()) { return false; }
+	return std::ranges::all_of(fields, [&](PropertyView f) {
+		auto const member = obj->find(f.name);
+		if (!member) { return false; }
+		switch (f.field) {
+		case Field::Text: {
+			auto const str = core::alternative<std::string>(member->held);
+			return str && (f.choices.empty() || std::ranges::contains(f.choices, *str));
+		}
+		case Field::Count: {
+			auto const number = core::alternative<json::DomNumber>(member->held);
+			return number && number->text.find_first_of(".eE") == std::string::npos;
+		}
+		case Field::Flag: return std::holds_alternative<bool>(member->held);
+		case Field::Stages: {
+			auto const stages = core::alternative<json::DomArray>(member->held);
+			return stages && std::ranges::all_of(*stages, [](auto const& stage) { return conforms(stage, stage_fields); });
+		}
+		}
+		std::unreachable();
+	});
 }
 
 template<json::Sink O>
 auto put_json_schema_format(json::Members<O>& obj) -> void {
 	obj.string("name", "kernel_execution_plan"); obj.boolean("strict", true);
-	obj.object("schema", [](json::Members<O>& s) {
-		put_schema_obj(s, {"architecture", "precision_tier", "cta_count", "stages"}, [](json::Members<O>& props) {
-			put_prop(props, "architecture", "string");
-			put_enum_prop(props, "precision_tier", {"tier_a_nvfp4", "tier_b_fp8"});
-			put_prop(props, "cta_count", "integer");
-			props.object("stages", [](json::Members<O>& f) {
-				f.string("type", "array");
-				f.object("items", [](json::Members<O>& item) {
-					put_schema_obj(item, {"name", "nvlink_sync"}, [](json::Members<O>& ip) {
-						put_prop(ip, "name", "string"); put_prop(ip, "nvlink_sync", "boolean");
-					});
-				});
-			});
-		});
-	});
+	obj.object("schema", [](json::Members<O>& s) { put_schema(s, plan_fields); });
 }
 
 template<json::Sink O>
 auto put_tool_fn_fields(json::Members<O>& obj) -> void {
-	obj.string("name", "edit_kernel_schedule");
+	obj.string("name", schedule_tool);
 	obj.string("description", "Configure persistent dual-3090 kernel schedule parameters.");
 	obj.boolean("strict", true);
-	obj.object("parameters", [](json::Members<O>& s) {
-		put_schema_obj(s, {"cta_count", "threads_per_cta", "weight_tier", "kv_format"}, [](json::Members<O>& props) {
-			put_prop(props, "cta_count", "integer"); put_prop(props, "threads_per_cta", "integer");
-			put_enum_prop(props, "weight_tier", {"nvfp4", "fp8"}); put_enum_prop(props, "kv_format", {"bf16", "fp8_e4m3"});
-		});
-	});
+	obj.object("parameters", [](json::Members<O>& s) { put_schema(s, schedule_fields); });
 }
 
-[[nodiscard]] auto encode_request_body(ApiEndpoint api, RequestSpec const& spec) -> std::string {
-	return json::encode([api, &spec](auto& out) {
-		json::write_object(out, [api, &spec]<class O>(json::Members<O>& body) {
+[[nodiscard]] auto encode_request_body(BenchConfig const& cfg, Turns const& turns) -> std::string {
+	return json::encode([&](auto& out) {
+		json::write_object(out, [&]<class O>(json::Members<O>& body) {
+			auto const api = cfg.api;
 			auto const chat = api == ApiEndpoint::ChatCompletions;
-			body.string("model", spec.model);
-			body.array(chat ? "messages" : "input", [chat, &spec](json::Elements<O>& items) {
-				for (auto const& turn : spec.turns) {
+			body.string("model", cfg.model);
+			body.array(chat ? "messages" : "input", [chat, &turns](json::Elements<O>& items) {
+				for (auto const& turn : turns) {
 					items.object([chat, &turn](json::Members<O>& item) {
 						if (!chat) { item.string("type", "message"); }
 						item.string("role", turn.role);
@@ -273,18 +277,18 @@ auto put_tool_fn_fields(json::Members<O>& obj) -> void {
 				}
 			});
 			body.boolean("stream", true);
-			body.real("temperature", spec.temperature);
+			body.real("temperature", cfg.temperature);
 			if (chat) {
 				body.object("stream_options", [](json::Members<O>& opts) { opts.boolean("include_usage", true); });
-				body.integer("seed", spec.seed);
-				body.integer("max_completion_tokens", spec.max_tokens);
-				body.string("reasoning_effort", spelling(spec.effort, api));
+				body.integer("seed", cfg.seed);
+				body.integer("max_completion_tokens", cfg.max_tokens);
+				body.string("reasoning_effort", spelling(cfg.effort, api));
 			} else {
 				body.boolean("store", false);
-				body.integer("max_output_tokens", spec.max_tokens);
-				body.object("reasoning", [api, &spec](json::Members<O>& r) { r.string("effort", spelling(spec.effort, api)); });
+				body.integer("max_output_tokens", cfg.max_tokens);
+				body.object("reasoning", [api, &cfg](json::Members<O>& r) { r.string("effort", spelling(cfg.effort, api)); });
 			}
-			if (spec.constraint == ConstraintKind::JsonSchema) {
+			if (cfg.workload == WorkloadKind::GrammarJson) {
 				auto const put_fmt = [](json::Members<O>& f) { f.string("type", "json_schema"); put_json_schema_format(f); };
 				if (chat) {
 					body.object("response_format", [](json::Members<O>& rf) {
@@ -293,7 +297,7 @@ auto put_tool_fn_fields(json::Members<O>& obj) -> void {
 				} else {
 					body.object("text", [&](json::Members<O>& t) { t.object("format", put_fmt); });
 				}
-			} else if (spec.constraint == ConstraintKind::ForcedTool) {
+			} else if (cfg.workload == WorkloadKind::GrammarTool) {
 				auto const put_fn_or_flat = [chat](json::Members<O>& obj, auto const& fill) {
 					obj.string("type", "function");
 					if (chat) { obj.object("function", fill); } else { fill(obj); }
@@ -302,16 +306,16 @@ auto put_tool_fn_fields(json::Members<O>& obj) -> void {
 					tools.object([&](json::Members<O>& tool) { put_fn_or_flat(tool, [](json::Members<O>& f) { put_tool_fn_fields(f); }); });
 				});
 				body.object("tool_choice", [&](json::Members<O>& choice) {
-					put_fn_or_flat(choice, [](json::Members<O>& f) { f.string("name", "edit_kernel_schedule"); });
+					put_fn_or_flat(choice, [](json::Members<O>& f) { f.string("name", schedule_tool); });
 				});
 			}
 		});
 	});
 }
 
-[[nodiscard]] auto build_http_post(net::Endpoint server, ApiEndpoint api, RequestSpec const& spec) -> std::string {
-	auto req = http::ClientRequest::post_json(std::string{api_path(api)}, encode_request_body(api, spec));
-	req.host = http::format_endpoint(server);
+[[nodiscard]] auto build_http_post(BenchConfig const& cfg, Turns const& turns) -> std::string {
+	auto req = http::ClientRequest::post_json(std::string{api_path(cfg.api)}, encode_request_body(cfg, turns));
+	req.host = http::format_endpoint(cfg.server);
 	return http::format_http_request(req);
 }
 
@@ -322,14 +326,11 @@ auto put_tool_fn_fields(json::Members<O>& obj) -> void {
 	return std::move(*obj);
 }
 
-[[nodiscard]] auto read_uint64_at(WireObject& obj, std::initializer_list<json::Step> path, std::string_view label)
-    -> BenchResult<std::optional<std::uint64_t>> {
+[[nodiscard]] auto count_at(WireObject& obj, std::initializer_list<json::Step> path) -> std::optional<std::uint64_t> {
 	auto const num = json::integer_at(obj, path);
-	if (!num) { return fail_bench(BenchFault::JsonDecode, std::format("expected integer for '{}'", label)); }
-	if (!*num) { return std::nullopt; }
-	auto const narrowed = core::try_narrow<std::uint64_t>(**num);
-	if (!narrowed) { return fail_bench(BenchFault::JsonDecode, std::format("negative integer for '{}'", label)); }
-	return *narrowed;
+	if (!num || !*num) { return std::nullopt; }
+	auto const count = core::try_narrow<std::uint64_t>(**num);
+	return count ? std::optional{*count} : std::nullopt;
 }
 
 [[nodiscard]] auto read_string_at(WireObject& obj, std::initializer_list<json::Step> path, std::string_view label)
@@ -345,50 +346,55 @@ constexpr auto chat_usage_keys = UsageKeys{.in = "prompt_tokens", .out = "comple
 constexpr auto resp_usage_keys = UsageKeys{.in = "input_tokens", .out = "output_tokens",
                                            .in_det = "input_tokens_details", .out_det = "output_tokens_details"};
 
-[[nodiscard]] auto absorb_usage(WireObject& owner, std::initializer_list<json::Step> path, ApiEndpoint api, TokenUsage& dst)
-    -> BenchResult<void> {
-	auto usage_opt = json::object_at(owner, path);
-	if (!usage_opt) { return fail_bench(BenchFault::JsonDecode, "malformed usage object"); }
-	if (!*usage_opt) { return {}; }
-	auto& u = **usage_opt;
-	auto const& k = api == ApiEndpoint::ChatCompletions ? chat_usage_keys : resp_usage_keys;
-	auto const prompt = read_uint64_at(u, {k.in}, k.in);
-	auto const output = read_uint64_at(u, {k.out}, k.out);
-	auto const cached = read_uint64_at(u, {k.in_det, "cached_tokens"}, "cached_tokens");
-	auto const reasoning = read_uint64_at(u, {k.out_det, "reasoning_tokens"}, "reasoning_tokens");
-	if (!prompt || !output || !cached || !reasoning) { return fail_bench(BenchFault::JsonDecode, "malformed token counts in usage object"); }
-	dst = {.prompt_tokens = prompt->value_or(0), .cached_tokens = cached->value_or(0),
-	       .output_tokens = output->value_or(0), .reasoning_tokens = reasoning->value_or(0)};
-	return {};
+[[nodiscard]] auto read_usage(WireObject& owner, UsageKeys k) -> BenchResult<TokenUsage> {
+	auto usage = json::object_at(owner, {"usage"});
+	if (!usage || !*usage) { return fail_bench(BenchFault::JsonDecode, "expected stream usage"); }
+	auto& u = **usage;
+	auto const prompt = count_at(u, {k.in}), output = count_at(u, {k.out}), total = count_at(u, {"total_tokens"});
+	auto const cached = count_at(u, {k.in_det, "cached_tokens"}), reasoning = count_at(u, {k.out_det, "reasoning_tokens"});
+	// SSE deltas can split or coalesce tokens, so only the engine's complete accounting can support a measurement.
+	if (!prompt || !output || !cached || !reasoning || !total || *prompt == 0 || *output == 0 || *cached > *prompt ||
+	    *reasoning > *output || *prompt + *output != *total || *total > model::max_positions) {
+		return fail_bench(BenchFault::JsonDecode, "invalid stream token counts");
+	}
+	return TokenUsage{.prompt_tokens = *prompt, .cached_tokens = *cached, .output_tokens = *output, .reasoning_tokens = *reasoning};
 }
 
+struct Finish { net::Deadline at; json::FinishReason reason; };
+struct Completed { Finish finish; TokenUsage usage; };
+struct AwaitDone { Completed measured; };
+struct OutputTimes { net::Deadline first; net::Deadline last; };
+
 struct StreamAccumulator {
-	enum class Terminal : std::uint8_t { Open, Closed };
-	std::optional<net::Deadline> first_token;
-	std::optional<net::Deadline> last_delta;
-	std::optional<net::Deadline> finished;
-	std::vector<double> itl_ms;
-	TokenUsage usage;
-	std::string finish_reason;
+	std::optional<OutputTimes> output;
+	std::vector<double> inter_chunk_ms;
+	std::string reasoning;
 	std::string transcript;
-	std::uint64_t delta_events = 0;
-	Terminal terminal = Terminal::Open;
+	std::optional<std::string> arguments;
+	// Chat follows the finish event with usage and [DONE]. Responses delivers the same facts together.
+	std::variant<std::monostate, Finish, AwaitDone, Completed> tail;
+
+	[[nodiscard]] auto start_call(std::string_view name) -> bool {
+		if (arguments || name != schedule_tool) { return false; }
+		arguments.emplace();
+		return true;
+	}
 
 	auto record_output_tick(net::Deadline now) -> void {
-		if (!first_token) { first_token = now; }
-		else if (last_delta) { itl_ms.push_back(elapsed_ms(*last_delta, now)); }
-		last_delta = now;
-		++delta_events;
+		if (!output) { output = OutputTimes{.first = now, .last = now}; return; }
+		inter_chunk_ms.push_back(elapsed_ms(output->last, now));
+		output->last = now;
 	}
 };
 
 [[nodiscard]] auto absorb_chat_event(WireReader& reader, std::string_view data, net::Deadline now, StreamAccumulator& acc)
     -> BenchResult<void> {
-	if (data == json::chat_stream_done) {
-		acc.terminal = StreamAccumulator::Terminal::Closed;
-		if (!acc.finished) { acc.finished = now; }
+	if (auto const pending = core::alternative<AwaitDone>(acc.tail)) {
+		if (data != json::chat_stream_done) { return fail_bench(BenchFault::HttpProtocol, "expected [DONE] after usage"); }
+		acc.tail = Completed{pending->measured};
 		return {};
 	}
+	if (data == json::chat_stream_done) { return fail_bench(BenchFault::HttpProtocol, "chat stream ended before finish and usage"); }
 	auto obj_res = read_root_object(reader, data, "chat.completion.chunk");
 	if (!obj_res) { return std::unexpected(obj_res.error()); }
 	auto& obj = *obj_res;
@@ -399,27 +405,32 @@ struct StreamAccumulator {
 		auto msg = json::string_at(obj, {"error", "message"});
 		return fail_bench(BenchFault::StreamError, msg && *msg ? std::move(**msg) : std::string{"stream error"});
 	}
-	if (auto const ok = absorb_usage(obj, {"usage"}, ApiEndpoint::ChatCompletions, acc.usage); !ok) { return ok; }
+	if (auto const finish = core::alternative<Finish>(acc.tail)) {
+		auto const usage = read_usage(obj, chat_usage_keys);
+		if (!usage) { return std::unexpected(usage.error()); }
+		acc.tail = AwaitDone{.measured = {.finish = *finish, .usage = *usage}};
+		return {};
+	}
 
 	auto choice_opt = json::object_at(obj, {"choices", std::size_t{0}});
-	if (!choice_opt) { return fail_bench(BenchFault::JsonDecode, "malformed choices array in chat SSE"); }
-	if (!*choice_opt) { return {}; }
+	if (!choice_opt || !*choice_opt) { return fail_bench(BenchFault::JsonDecode, "expected a chat choice before finish"); }
 	auto& choice = **choice_opt;
 	auto const fr = read_string_at(choice, {"finish_reason"}, "finish_reason");
 	if (!fr) { return std::unexpected(fr.error()); }
-	if (*fr) { acc.finish_reason = **fr; acc.finished = now; }
+	if (*fr) {
+		auto const reason = json::finish_reason_names.parse(**fr);
+		if (!reason) { return fail_bench(BenchFault::JsonDecode, "unknown finish_reason"); }
+		acc.tail = Finish{.at = now, .reason = *reason};
+	}
 
 	auto delta_opt = json::object_at(choice, {"delta"});
 	if (!delta_opt) { return fail_bench(BenchFault::JsonDecode, "malformed delta in choices[0]"); }
 	if (!*delta_opt) { return {}; }
 	auto& delta = **delta_opt;
-	auto emitted = std::size_t{0};
-	auto const add_text = [&](std::string_view s) { if (!s.empty()) { acc.transcript += s; emitted += s.size(); } };
-	for (auto const field : std::array<std::string_view, 2>{"reasoning_content", "content"}) {
-		auto const text = read_string_at(delta, {field}, field);
-		if (!text) { return std::unexpected(text.error()); }
-		if (*text) { add_text(**text); }
-	}
+	auto const content = json::string_at(delta, {"content"}), reasoning = json::string_at(delta, {"reasoning_content"});
+	if (!content || !reasoning) { return fail_bench(BenchFault::JsonDecode, "malformed chat text"); }
+	if (*content && !(*content)->empty()) { acc.transcript += **content; acc.record_output_tick(now); }
+	if (*reasoning && !(*reasoning)->empty()) { acc.reasoning += **reasoning; acc.record_output_tick(now); }
 	auto calls = json::array_at(delta, {"tool_calls"});
 	if (!calls) { return fail_bench(BenchFault::JsonDecode, "malformed tool_calls in delta"); }
 	if (*calls) {
@@ -429,16 +440,15 @@ struct StreamAccumulator {
 			if (!elem) { return fail_bench(BenchFault::JsonDecode, "malformed tool_calls element"); }
 			if (!*elem) { break; }
 			auto item = elem->value().as_object();
-			auto fn = item ? json::object_at(*item, {"function"}) : core::Result<std::optional<WireObject>, json::ReadError>{std::nullopt};
-			if (!fn || !*fn) { continue; }
-			auto& fn_obj = **fn;
-			if (auto const name = json::string_at(fn_obj, {"name"}); name && *name && !(*name)->empty()) {
-				acc.transcript += std::format("<tool:{}>", **name); emitted += (*name)->size();
-			}
-			if (auto const args = json::string_at(fn_obj, {"arguments"}); args && *args) { add_text(**args); }
+			if (!item) { return fail_bench(BenchFault::JsonDecode, "malformed tool call"); }
+			auto fn = json::object_at(*item, {"function"});
+			if (!fn || !*fn) { return fail_bench(BenchFault::JsonDecode, "missing tool function"); }
+			auto const name = json::string_at(**fn, {"name"}), args = json::string_at(**fn, {"arguments"});
+			if (!name || !args) { return fail_bench(BenchFault::JsonDecode, "malformed tool function"); }
+			if ((*name && !acc.start_call(**name)) || !acc.arguments) { return fail_bench(BenchFault::StreamError, "unexpected tool call"); }
+			if (*args && !(*args)->empty()) { *acc.arguments += **args; acc.record_output_tick(now); }
 		}
 	}
-	if (emitted > 0) { acc.record_output_tick(now); }
 	return {};
 }
 
@@ -450,20 +460,37 @@ struct StreamAccumulator {
 	auto const type = read_string_at(obj, {"type"}, "type");
 	if (!type || !*type) { return fail_bench(BenchFault::JsonDecode, "Responses SSE event missing 'type'"); }
 	auto const& ev = **type;
-	if (ev == "response.output_text.delta" || ev == "response.reasoning_text.delta" ||
-	    ev == "response.function_call_arguments.delta" || ev == "response.custom_tool_call_input.delta") {
-		auto const delta = read_string_at(obj, {"delta"}, "delta");
-		if (!delta) { return std::unexpected(delta.error()); }
-		if (*delta && !(*delta)->empty()) { acc.transcript += **delta; acc.record_output_tick(now); }
+	if (ev == "response.output_item.added") {
+		auto const kind = json::string_at(obj, {"item", "type"});
+		if (!kind || !*kind) { return fail_bench(BenchFault::JsonDecode, "missing output item type"); }
+		if (**kind == "function_call") {
+			auto const name = json::string_at(obj, {"item", "name"});
+			if (!name || !*name || !acc.start_call(**name)) { return fail_bench(BenchFault::StreamError, "unexpected tool call"); }
+		}
+	}
+	if (ev == "response.output_text.delta" || ev == "response.reasoning_text.delta" || ev == "response.function_call_arguments.delta") {
+		auto const delta = json::string_at(obj, {"delta"});
+		if (!delta || !*delta) { return fail_bench(BenchFault::JsonDecode, "missing output delta"); }
+		if ((*delta)->empty()) { return {}; }
+		if (ev == "response.output_text.delta") { acc.transcript += **delta; }
+		else if (ev == "response.reasoning_text.delta") { acc.reasoning += **delta; }
+		else if (acc.arguments) { *acc.arguments += **delta; }
+		else { return fail_bench(BenchFault::StreamError, "arguments without a tool call"); }
+		acc.record_output_tick(now);
 		return {};
 	}
 	if (ev == "response.completed" || ev == "response.incomplete") {
-		acc.finish_reason = ev == "response.completed" ? "completed" : "incomplete";
-		acc.finished = now;
-		acc.terminal = StreamAccumulator::Terminal::Closed;
 		auto resp = json::object_at(obj, {"response"});
 		if (!resp || !*resp) { return fail_bench(BenchFault::JsonDecode, "terminal Responses event missing 'response' object"); }
-		return absorb_usage(**resp, {"usage"}, ApiEndpoint::Responses, acc.usage);
+		auto const status = json::string_at(**resp, {"status"});
+		if (!status || !*status || ev != "response." + **status) {
+			return fail_bench(BenchFault::JsonDecode, "terminal event and response status disagree");
+		}
+		auto const usage = read_usage(**resp, resp_usage_keys);
+		if (!usage) { return std::unexpected(usage.error()); }
+		auto const reason = ev == "response.completed" ? json::FinishReason::Stop : json::FinishReason::Length;
+		acc.tail = Completed{.finish = {.at = now, .reason = reason}, .usage = *usage};
+		return {};
 	}
 	if (ev == "response.failed") { return fail_bench(BenchFault::StreamError, "server emitted response.failed"); }
 	if (ev == "error") {
@@ -508,8 +535,9 @@ enum class ByteProgress : std::uint8_t { None, Moved };
 }
 
 /** Runs one concurrent wave of `requests.size()` HTTP/SSE streams on a single owner-driven `net::Poller`. */
-[[nodiscard]] auto run_wave(net::Endpoint server, ApiEndpoint api, std::span<RequestSpec const> requests,
-                            std::chrono::milliseconds timeout) -> BenchResult<std::vector<StreamSample>> {
+[[nodiscard]] auto run_wave(BenchConfig const& cfg, std::span<Turns const> requests) -> BenchResult<std::vector<StreamSample>> {
+	auto const api = cfg.api;
+	auto const timeout = cfg.timeout;
 	core::invariant(!requests.empty() && requests.size() <= max_concurrency);
 	auto poller = net::Poller::open();
 	if (!poller) { return fail_net(poller.error()); }
@@ -520,11 +548,11 @@ enum class ByteProgress : std::uint8_t { None, Moved };
 	auto handles = std::vector<ConnHandle>{};
 	handles.reserve(requests.size());
 
-	for (auto const [idx, spec] : std::views::enumerate(requests)) {
-		auto sock = net::Socket::connect(server);
+	for (auto const [idx, turns] : std::views::enumerate(requests)) {
+		auto sock = net::Socket::connect(cfg.server);
 		if (!sock) { return fail_net(sock.error()); }
 		auto const handle = table->insert(ActiveConn{
-		    .lane = core::narrow<std::size_t>(idx), .socket = std::move(*sock), .request = build_http_post(server, api, spec),
+		    .lane = core::narrow<std::size_t>(idx), .socket = std::move(*sock), .request = build_http_post(cfg, turns),
 		    .http_parser = {}, .sse = {}, .error_body = {}, .acc = {}, .quiet_by = net::Clock::now() + timeout,
 		});
 		core::invariant(handle.has_value());
@@ -532,16 +560,17 @@ enum class ByteProgress : std::uint8_t { None, Moved };
 	}
 
 	auto const wave_sent = net::Clock::now();
-	auto samples = std::vector<std::optional<StreamSample>>(requests.size());
-	auto completed = std::size_t{0};
+	auto samples = std::vector<StreamSample>{};
+	samples.reserve(requests.size());
 
-	auto const drain_one = [&](ConnHandle handle, net::Deadline now) -> BenchResult<void> {
+	auto const drain_one = [&](ConnHandle handle) -> BenchResult<void> {
 		if (!table->try_get(handle)) { return {}; }
 		for (;;) {
 			auto& conn = table->get(handle);
 			auto const pushed = push_request_bytes(conn);
 			if (!pushed) { return std::unexpected(pushed.error()); }
 			auto const recv = conn.socket.receive(*recv_buf);
+			auto const now = net::Clock::now();
 			auto moved = *pushed;
 			auto extent = http::BodyExtent::Open;
 			auto piece = std::string{};
@@ -577,6 +606,9 @@ enum class ByteProgress : std::uint8_t { None, Moved };
 						auto events = conn.sse.feed(piece);
 						if (!events) { return from_http_error(events.error()); }
 						for (auto const& ev : *events) {
+							if (std::holds_alternative<Completed>(conn.acc.tail)) {
+								return fail_bench(BenchFault::HttpProtocol, "event after terminal SSE event");
+							}
 							auto const absorbed = api == ApiEndpoint::ChatCompletions
 							                          ? absorb_chat_event(*reader, ev.data, now, conn.acc)
 							                          : absorb_responses_event(*reader, ev.data, now, conn.acc);
@@ -584,18 +616,21 @@ enum class ByteProgress : std::uint8_t { None, Moved };
 						}
 					}
 					if (extent == http::BodyExtent::Complete) {
-						if (conn.acc.terminal != StreamAccumulator::Terminal::Closed) {
-							return fail_bench(BenchFault::HttpProtocol, "SSE stream ended without terminal event");
+						auto const end = core::alternative<Completed>(conn.acc.tail);
+						if (!end || !conn.acc.output) { return fail_bench(BenchFault::HttpProtocol, "expected output and terminal SSE event"); }
+						if (end->usage.output_tokens > cfg.max_tokens) {
+							return fail_bench(BenchFault::HttpProtocol, "stream exceeded requested token budget");
 						}
-						auto const finish_at = conn.acc.finished.value_or(now);
-						if (conn.acc.usage.output_tokens == 0 && conn.acc.delta_events > 0) { conn.acc.usage.output_tokens = conn.acc.delta_events; }
-						samples[conn.lane] = StreamSample{
-						    .lane = conn.lane, .sent = wave_sent, .first_token = conn.acc.first_token.value_or(finish_at),
-						    .finished = finish_at, .itl_ms = std::move(conn.acc.itl_ms), .usage = conn.acc.usage,
-						    .finish_reason = std::move(conn.acc.finish_reason), .transcript = std::move(conn.acc.transcript),
-						};
+						if (conn.acc.arguments && !conn.acc.transcript.empty()) {
+							return fail_bench(BenchFault::StreamError, "unexpected text alongside tool call");
+						}
+						samples.push_back({
+						    .sent = wave_sent, .first_token = conn.acc.output->first, .finished = end->finish.at,
+						    .inter_chunk_ms = std::move(conn.acc.inter_chunk_ms), .usage = end->usage, .finish_reason = end->finish.reason,
+						    .reasoning = std::move(conn.acc.reasoning), .transcript = std::move(conn.acc.transcript),
+						    .arguments = std::move(conn.acc.arguments),
+						});
 						table->release(handle);
-						++completed;
 						return {};
 					}
 				}
@@ -609,9 +644,9 @@ enum class ByteProgress : std::uint8_t { None, Moved };
 	};
 
 	for (auto const handle : handles) {
-		if (auto const drained = drain_one(handle, wave_sent); !drained) { return std::unexpected(drained.error()); }
+		if (auto const drained = drain_one(handle); !drained) { return std::unexpected(drained.error()); }
 	}
-	while (completed < requests.size()) {
+	while (samples.size() < requests.size()) {
 		auto nearest = std::optional<net::Deadline>{};
 		for (auto const h : table->handles()) {
 			auto const d = table->get(h).quiet_by;
@@ -622,7 +657,7 @@ enum class ByteProgress : std::uint8_t { None, Moved };
 		auto const now = net::Clock::now();
 		for (auto const& fact : facts->view()) {
 			if (auto const ready = core::alternative<net::Ready>(fact)) {
-				if (auto const drained = drain_one(ConnHandle{.bits = ready->token}, now); !drained) { return std::unexpected(drained.error()); }
+				if (auto const drained = drain_one(ConnHandle{.bits = ready->token}); !drained) { return std::unexpected(drained.error()); }
 			}
 		}
 		for (auto const h : table->handles()) {
@@ -633,10 +668,19 @@ enum class ByteProgress : std::uint8_t { None, Moved };
 		}
 	}
 
-	auto out = std::vector<StreamSample>{};
-	out.reserve(samples.size());
-	for (auto& s : samples) { core::invariant(s.has_value()); out.push_back(std::move(s).value()); }
-	return out;
+	auto const tool = cfg.workload == WorkloadKind::GrammarTool;
+	for (auto const& s : samples) {
+		if (tool != s.arguments.has_value() || (s.finish_reason == json::FinishReason::ToolCalls) != (tool && api == ApiEndpoint::ChatCompletions)) {
+			return fail_bench(BenchFault::StreamError, "unexpected tool output or finish reason");
+		}
+		if (tool || cfg.workload == WorkloadKind::GrammarJson) {
+			auto const doc = json::parse_dom(*reader, s.arguments ? *s.arguments : s.transcript, json::RawNumber{});
+			if (s.finish_reason == json::FinishReason::Length || !doc || !conforms(*doc, tool ? schedule_fields : plan_fields)) {
+				return fail_bench(BenchFault::StreamError, "output violates requested schema");
+			}
+		}
+	}
+	return samples;
 }
 
 /** Reads engine counters from `GET /status` if available; returns `nullopt` when absent or unreported. */
@@ -656,9 +700,9 @@ enum class ByteProgress : std::uint8_t { None, Moved };
 	constexpr auto keys = std::array<std::string_view, 5>{"cycles", "drafted_tokens", "accepted_tokens", "prefill_chunks", "prefill_tokens"};
 	auto vals = std::array<std::uint64_t, 5>{};
 	for (auto const [i, key] : std::views::enumerate(keys)) {
-		auto const v = read_uint64_at(cnt, {key}, key);
+		auto const v = count_at(cnt, {key});
 		if (!v) { return std::nullopt; }
-		vals[core::narrow<std::size_t>(i)] = v->value_or(0);
+		vals[core::narrow<std::size_t>(i)] = *v;
 	}
 	return EngineCounters{.cycles = vals[0], .drafted_tokens = vals[1], .accepted_tokens = vals[2],
 	                      .prefill_chunks = vals[3], .prefill_tokens = vals[4]};
@@ -669,29 +713,15 @@ struct MeasuredWave {
 	std::optional<EngineCounters> counter_delta;
 };
 
-template<class T, class Sndr>
-[[nodiscard]] auto await_bench(Sndr&& sndr, std::string_view stopped_msg) -> BenchResult<T> {
-	auto waited = ex::wait<BenchError>(std::forward<Sndr>(sndr));
-	if (!waited) { return fail_bench(BenchFault::Disconnected, std::string{stopped_msg}); }
-	if (!*waited) { return std::unexpected(waited->error()); }
-	return std::get<0>(std::move(**waited));
-}
-
-[[nodiscard]] auto run_single_wave_sync(net::Endpoint server, ApiEndpoint api, std::vector<RequestSpec> requests,
-                                        std::chrono::milliseconds timeout, StatusProbe probe) -> BenchResult<MeasuredWave> {
-	auto pipeline =
-	    ex::from_result<std::optional<EngineCounters>, BenchError>([=] { return read_status_counters(server, timeout, probe); }) |
-	    ex::let_value([server, api, reqs = std::move(requests), timeout, probe](std::optional<EngineCounters> before) mutable {
-		    return ex::from_result<std::vector<StreamSample>, BenchError>(
-		               [server, api, post_reqs = std::move(reqs), timeout] { return run_wave(server, api, post_reqs, timeout); }) |
-		           ex::let_value([server, timeout, probe, before](std::vector<StreamSample> samples) {
-			           return ex::from_result<std::optional<EngineCounters>, BenchError>([=] { return read_status_counters(server, timeout, probe); }) |
-			                  ex::then([before, collected = std::move(samples)](std::optional<EngineCounters> after) mutable {
-				                  return MeasuredWave{.samples = std::move(collected), .counter_delta = EngineCounters::delta(before, after)};
-			                  });
-		           });
-	    });
-	return await_bench<MeasuredWave>(std::move(pipeline), "benchmark sender stopped unexpectedly");
+[[nodiscard]] auto measure_wave(BenchConfig const& cfg, std::span<Turns const> requests) -> BenchResult<MeasuredWave> {
+	auto const counters = [&cfg] { return read_status_counters(cfg.server, cfg.timeout, cfg.status_probe); };
+	auto const before = counters();
+	if (!before) { return std::unexpected(before.error()); }
+	auto samples = run_wave(cfg, requests);
+	if (!samples) { return std::unexpected(samples.error()); }
+	auto const after = counters();
+	if (!after) { return std::unexpected(after.error()); }
+	return MeasuredWave{.samples = std::move(*samples), .counter_delta = EngineCounters::delta(*before, *after)};
 }
 
 template<class MakeReqs>
@@ -699,7 +729,7 @@ template<class MakeReqs>
 	auto waves = std::vector<MeasuredWave>{};
 	waves.reserve(count);
 	for (auto idx = std::size_t{0}; idx < count; ++idx) {
-		auto wave = run_single_wave_sync(cfg.server, cfg.api, make_reqs(idx), cfg.timeout, cfg.status_probe);
+		auto wave = measure_wave(cfg, make_reqs(idx));
 		if (!wave) { return std::unexpected(wave.error()); }
 		waves.push_back(std::move(*wave));
 	}
@@ -709,47 +739,46 @@ template<class MakeReqs>
 [[nodiscard]] auto aggregate_waves(std::string label, std::size_t concurrency, std::size_t target_prompt_tokens,
                                    std::span<MeasuredWave const> waves) -> CaseRecord {
 	core::invariant(!waves.empty());
-	auto ttfts = std::vector<double>{}, itls = std::vector<double>{}, tpots = std::vector<double>{};
+	auto ttfts = std::vector<double>{}, chunk_intervals = std::vector<double>{}, tpots = std::vector<double>{};
 	auto dec_rates = std::vector<double>{}, pre_rates = std::vector<double>{}, tot_rates = std::vector<double>{}, ps_rates = std::vector<double>{};
 	auto total_usage = TokenUsage{};
-	auto summed = std::optional<EngineCounters>{};
+	auto summed = std::optional{EngineCounters{}};
 
 	for (auto const& wave : waves) {
 		core::invariant(!wave.samples.empty());
-		auto t_sent = wave.samples.front().sent, t_first = wave.samples.front().first_token, t_end = wave.samples.front().finished;
+		auto const t_sent = wave.samples.front().sent;
+		auto t_first = wave.samples.front().first_token, t_last_first = t_first, t_end = wave.samples.front().finished;
 		auto wu = TokenUsage{};
 		for (auto const& s : wave.samples) {
-			t_sent = std::min(t_sent, s.sent); t_first = std::min(t_first, s.first_token); t_end = std::max(t_end, s.finished);
+			t_first = std::min(t_first, s.first_token); t_last_first = std::max(t_last_first, s.first_token); t_end = std::max(t_end, s.finished);
 			auto const ttft_ms = elapsed_ms(s.sent, s.first_token), decode_ms = elapsed_ms(s.first_token, s.finished);
 			ttfts.push_back(ttft_ms);
-			itls.insert(itls.end(), s.itl_ms.begin(), s.itl_ms.end());
+			chunk_intervals.insert(chunk_intervals.end(), s.inter_chunk_ms.begin(), s.inter_chunk_ms.end());
 			if (s.usage.output_tokens > 1 && decode_ms > 0.0) {
 				tpots.push_back(decode_ms / static_cast<double>(s.usage.output_tokens - 1));
-				ps_rates.push_back(static_cast<double>(s.usage.output_tokens) / (decode_ms / 1000.0));
-			} else if (s.usage.output_tokens > 0 && ttft_ms > 0.0) { tpots.push_back(ttft_ms); }
+				ps_rates.push_back(static_cast<double>(s.usage.output_tokens - 1) / (decode_ms / 1000.0));
+			}
 			wu += s.usage;
 		}
 		total_usage += wu;
 		auto const rate = [](std::uint64_t n, double sec) { return sec > 0.0 ? static_cast<double>(n) / sec : 0.0; };
-		dec_rates.push_back(rate(wu.output_tokens, elapsed_seconds(t_first, t_end)));
+		// The first token of each stream belongs to time-to-first-token, outside its decode interval.
+		dec_rates.push_back(rate(wu.output_tokens - wave.samples.size(), elapsed_seconds(t_first, t_end)));
 		tot_rates.push_back(rate(wu.output_tokens, elapsed_seconds(t_sent, t_end)));
-		pre_rates.push_back(rate(wu.prompt_tokens > wu.cached_tokens ? wu.prompt_tokens - wu.cached_tokens : 0, elapsed_seconds(t_sent, t_first)));
-		if (wave.counter_delta.has_value()) {
-			auto const& d = wave.counter_delta.value();
-			if (!summed) { summed = d; } else { summed.value() += d; }
-		}
+		pre_rates.push_back(rate(wu.prompt_tokens - wu.cached_tokens, elapsed_seconds(t_sent, t_last_first)));
+		// A partial cycle count cannot be paired with the output of every run.
+		if (!wave.counter_delta.has_value()) { summed.reset(); }
+		else if (summed.has_value()) { summed.value() += wave.counter_delta.value(); }
 	}
 
 	auto const dec = summarize(dec_rates);
 	return CaseRecord{
 	    .label = std::move(label), .concurrency = concurrency, .target_prompt_tokens = target_prompt_tokens, .runs = waves.size(),
-	    .usage = total_usage.averaged(waves.size()), .ttft_ms = summarize(ttfts), .itl_ms = summarize(itls), .tpot_ms = summarize(tpots),
+	    .total_usage = total_usage, .ttft_ms = summarize(ttfts), .inter_chunk_ms = summarize(chunk_intervals), .tpot_ms = summarize(tpots),
 	    .prefill_tok_s = summarize(pre_rates).mean, .decode_tok_s_aggregate = dec.mean, .decode_tok_s_per_stream = summarize(ps_rates).mean,
 	    .decode_tok_s_best = dec.max, .decode_tok_s_spread = dec.max > 0.0 ? (dec.max - dec.min) / dec.max : 0.0,
 	    .total_tok_s = summarize(tot_rates).mean,
-	    .cache_hit_ratio = total_usage.prompt_tokens > 0
-	                           ? static_cast<double>(total_usage.cached_tokens) / static_cast<double>(total_usage.prompt_tokens)
-	                           : 0.0,
+	    .cache_hit_ratio = static_cast<double>(total_usage.cached_tokens) / static_cast<double>(total_usage.prompt_tokens),
 	    .engine_counters = summed, .repeat_detail = std::nullopt, .outcome = Outcome::Passed,
 	};
 }
@@ -760,12 +789,14 @@ template<class MakeReqs>
 	auto nonce = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
 	for (auto const len : cfg.prompt_tokens) {
 		auto waves = collect_waves(cfg, cfg.runs, [&](std::size_t) {
-			return std::vector<RequestSpec>{make_request(
-			    cfg, {{.role = "user", .content = build_sized_prompt(len, ++nonce, "Reply with the single word OK.")}}, ConstraintKind::None)};
+			return std::array{Turns{{.role = "user", .content = build_sized_prompt(len, ++nonce, "Reply with the single word OK.")}}};
 		});
 		if (!waves) { return std::unexpected(waves.error()); }
 		auto rec = aggregate_waves(std::format("prefill_{}", len), 1, len, *waves);
-		if (rec.usage.prompt_tokens > 0 && rec.usage.cached_tokens == rec.usage.prompt_tokens) { rec.outcome = Outcome::Failed; }
+		if (std::ranges::any_of(*waves, [](MeasuredWave const& w) {
+			    auto const& usage = w.samples.front().usage;
+			    return usage.cached_tokens == usage.prompt_tokens;
+		    })) { rec.outcome = Outcome::Failed; }
 		records.push_back(std::move(rec));
 	}
 	return records;
@@ -775,11 +806,12 @@ template<class MakeReqs>
 	auto records = std::vector<CaseRecord>{};
 	records.reserve(cfg.turns + 1);
 	auto const nonce = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
-	auto history = std::vector<MessageTurn>{
+	auto requests = std::array{Turns{
 	    {.role = "system", .content = "You are a senior CUDA/C++26 kernel engineer reviewing a dual-3090 inference codebase. Be concise."},
 	    {.role = "user", .content = build_sized_prompt(cfg.context_tokens, nonce,
 	                                                   "Turn 0: Summarize the memory layout of the persistent kernel in two sentences.")},
-	};
+	}};
+	auto& history = requests.front();
 	for (auto turn = std::size_t{0}; turn <= cfg.turns; ++turn) {
 		if (turn > 0) {
 			history.push_back({.role = "user",
@@ -787,12 +819,15 @@ template<class MakeReqs>
 			                       "Turn {}: Focusing on layer {}, explain how the NVLink4 sentinel avoids an extra grid barrier in two sentences.",
 			                       turn, (turn * 3) % model::layers)});
 		}
-		auto wave = run_single_wave_sync(cfg.server, cfg.api, {make_request(cfg, history, ConstraintKind::None)}, cfg.timeout, cfg.status_probe);
+		auto wave = measure_wave(cfg, requests);
 		if (!wave) { return std::unexpected(wave.error()); }
-		auto const reply = wave->samples.front().transcript;
-		auto const single = std::array<MeasuredWave, 1>{std::move(*wave)};
-		records.push_back(aggregate_waves(turn == 0 ? std::string{"turn_0_cold"} : std::format("turn_{}_warm", turn), 1, cfg.context_tokens, single));
-		history.push_back({.role = "assistant", .content = reply.empty() ? std::string{"Acknowledged."} : reply});
+		auto reply = std::move(wave->samples.front().transcript);
+		auto const single = std::array{std::move(*wave)};
+		auto rec = aggregate_waves(turn == 0 ? std::string{"turn_0_cold"} : std::format("turn_{}_warm", turn), 1, cfg.context_tokens, single);
+		// A warm latency measurement requires the engine to have reused some of this prefix.
+		if (turn > 0 && rec.total_usage.cached_tokens == 0) { rec.outcome = Outcome::Failed; }
+		records.push_back(std::move(rec));
+		history.push_back({.role = "assistant", .content = std::move(reply)});
 	}
 	return records;
 }
@@ -801,17 +836,16 @@ template<class MakeReqs>
 	auto records = std::vector<CaseRecord>{};
 	records.reserve(cfg.concurrency.size());
 	auto const base_prompt = workload_prompt(cfg.workload, cfg.custom_prompt);
-	auto const constraint = constraint_of(cfg.workload);
 	auto nonce = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
 	for (auto const conc : cfg.concurrency) {
 		auto waves = collect_waves(cfg, cfg.runs, [&](std::size_t run_idx) {
-			auto reqs = std::vector<RequestSpec>{};
+			auto reqs = std::vector<Turns>{};
 			reqs.reserve(conc);
 			for (auto lane = std::size_t{0}; lane < conc; ++lane) {
 				++nonce;
 				auto prompt = conc == 1 ? base_prompt
 				                        : std::format("[stream {} run {} nonce {:08x}]\n{}", lane, run_idx, nonce & 0xffffffffU, base_prompt);
-				reqs.push_back(make_request(cfg, {{.role = "user", .content = std::move(prompt)}}, constraint));
+				reqs.push_back({{.role = "user", .content = std::move(prompt)}});
 			}
 			return reqs;
 		});
@@ -829,63 +863,57 @@ template<class MakeReqs>
 [[nodiscard]] auto run_repeat_check_mode(BenchConfig const& cfg) -> BenchResult<std::vector<CaseRecord>> {
 	auto records = std::vector<CaseRecord>{};
 	records.reserve(cfg.prompt_tokens.size());
-	auto const constraint = constraint_of(cfg.workload);
 	for (auto const len : cfg.prompt_tokens) {
-		// Deterministic prompt derived solely from target_len and seed so every repeat sends identical bytes.
-		auto const prompt = build_sized_prompt(len, static_cast<std::uint64_t>(cfg.seed) ^ static_cast<std::uint64_t>(len),
-		                                       "List the exact prime numbers between 100 and 150 and explain how each is verified.");
-		auto waves = collect_waves(cfg, cfg.repeats, [&](std::size_t) {
-			auto req = make_request(cfg, {{.role = "user", .content = prompt}}, constraint);
-			req.temperature = 0.0;
-			return std::vector<RequestSpec>{std::move(req)};
-		});
+		auto const nonce = static_cast<std::uint64_t>(cfg.seed) ^ static_cast<std::uint64_t>(len);
+		auto const task = cfg.workload == WorkloadKind::Plain ? "List the exact prime numbers between 100 and 150 and explain how each is verified."
+		                                                      : workload_prompt(cfg.workload, cfg.custom_prompt);
+		auto const requests = std::array{Turns{{.role = "user", .content = build_sized_prompt(len, nonce, task)}}};
+		auto waves = collect_waves(cfg, cfg.repeats, [&](std::size_t) { return std::span{requests}; });
 		if (!waves) { return std::unexpected(waves.error()); }
 		auto const& base = waves->front().samples.front();
-		auto detail = RepeatDetail{.repeats = cfg.repeats, .outcome = Outcome::Passed, .first_mismatch_run = std::nullopt,
+		auto detail = RepeatDetail{.first_mismatch_run = std::nullopt,
 		                           .first_mismatch_byte = std::nullopt, .baseline_output_tokens = base.usage.output_tokens,
 		                           .observed_output_tokens = base.usage.output_tokens};
 		for (auto rep = std::size_t{1}; rep < waves->size(); ++rep) {
 			auto const& s = (*waves)[rep].samples.front();
-			if (auto const mm = find_first_mismatch_byte(base.transcript, s.transcript); mm || s.usage.output_tokens != base.usage.output_tokens) {
-				detail.outcome = Outcome::Failed; detail.first_mismatch_run = rep;
-				detail.first_mismatch_byte = mm.value_or(base.transcript.size()); detail.observed_output_tokens = s.usage.output_tokens;
+			auto const mm = find_first_mismatch_byte(base.transcript, s.transcript);
+			// Cache hits may differ between identical replays, whereas a truncated answer is a different result.
+			if (mm || s.reasoning != base.reasoning || s.arguments != base.arguments || s.finish_reason != base.finish_reason ||
+			    s.usage.output_tokens != base.usage.output_tokens || s.usage.reasoning_tokens != base.usage.reasoning_tokens ||
+			    s.usage.prompt_tokens != base.usage.prompt_tokens) {
+				detail.first_mismatch_run = rep;
+				detail.first_mismatch_byte = mm;
+				detail.observed_output_tokens = s.usage.output_tokens;
 				break;
 			}
 		}
 		auto rec = aggregate_waves(std::format("repeat_{}", len), 1, len, *waves);
-		rec.outcome = detail.outcome;
+		rec.outcome = detail.first_mismatch_run ? Outcome::Failed : Outcome::Passed;
 		rec.repeat_detail = detail;
 		records.push_back(std::move(rec));
 	}
 	return records;
 }
 
-/** Executes a validated benchmark configuration through an `engine.exec` sender pipeline, returning the ledger. */
 export [[nodiscard]] auto run_benchmark(BenchConfig const& config) -> BenchResult<Ledger> {
-	auto pipeline =
-	    ex::just(config) | ex::let_value([](BenchConfig cfg) {
-		    return ex::from_result<std::vector<CaseRecord>, BenchError>([run_cfg = std::move(cfg)] {
-			    switch (run_cfg.mode) {
-			    case Mode::Prefill: return run_prefill_mode(run_cfg);
-			    case Mode::PrefixCache: return run_prefix_cache_mode(run_cfg);
-			    case Mode::Decode: return run_decode_mode(run_cfg);
-			    case Mode::RepeatCheck: return run_repeat_check_mode(run_cfg);
-			    }
-			    std::unreachable();
-		    });
-	    }) |
-	    ex::then([config](std::vector<CaseRecord> records) {
-		    auto const any_failed = std::ranges::any_of(records, [](CaseRecord const& r) { return r.outcome == Outcome::Failed; });
-		    return Ledger{
-		        .timestamp_utc = utc_timestamp_compact(), .server_text = format_endpoint(config.server), .api = config.api,
-		        .mode = config.mode, .preset = config.preset, .workload = config.workload, .model = config.model,
-		        .effort = config.effort, .temperature = config.mode == Mode::RepeatCheck ? 0.0 : config.temperature,
-		        .seed = config.seed, .max_tokens = config.max_tokens,
-		        .runs = config.mode == Mode::RepeatCheck ? config.repeats : config.runs, .timeout = config.timeout,
-		        .outcome = any_failed ? Outcome::Failed : Outcome::Passed, .records = std::move(records),
-		    };
-	    });
-	return await_bench<Ledger>(std::move(pipeline), "benchmark execution stopped");
+	auto records = [&] {
+		switch (config.mode) {
+		case Mode::Prefill: return run_prefill_mode(config);
+		case Mode::PrefixCache: return run_prefix_cache_mode(config);
+		case Mode::Decode: return run_decode_mode(config);
+		case Mode::RepeatCheck: return run_repeat_check_mode(config);
+		}
+		std::unreachable();
+	}();
+	if (!records) { return std::unexpected(records.error()); }
+	auto const failed = std::ranges::contains(*records, Outcome::Failed, &CaseRecord::outcome);
+	return Ledger{
+	    .timestamp_utc = utc_timestamp_compact(), .server_text = format_endpoint(config.server), .api = config.api,
+	    .mode = config.mode, .preset = config.preset, .workload = config.workload, .model = config.model,
+	    .effort = config.effort, .temperature = config.temperature, .seed = config.seed, .max_tokens = config.max_tokens,
+	    .runs = config.mode == Mode::RepeatCheck ? config.repeats : config.runs, .timeout = config.timeout,
+	    .outcome = failed ? Outcome::Failed : Outcome::Passed, .records = std::move(*records),
+	};
 }
 
 }

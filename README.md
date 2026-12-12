@@ -410,24 +410,26 @@ numactl --cpunodebind=0 --membind=0 \
 ./build/release/bench/hadal/hadal-bench --server 127.0.0.1:8080 --preset plan-m5-repeat-check
 ./build/release/bench/hadal/hadal-bench --server 127.0.0.1:8080 --preset plan-m5-decode
 python3 bench/hadal/scripts/dump_golden.py --model /models/Qwen4-35B-A3B --out golden.pt
-bash bench/hadal/scripts/run_world_record_ledger.sh --server 127.0.0.1:8080 --tier A
+bash bench/hadal/scripts/run_world_record_ledger.sh --server 127.0.0.1:8080 --tier A --skip-teacher --skip-oc-jitter
 ```
 
----
+The ledger marks skipped stages as partial. A successful measurement requires a complete stream, consistent finish events and positive usage. The v2 report measures gaps between output chunks (`inter_chunk_ms`). A chunk can contain several tokens. Prompt sizes in the throughput workloads are targets. The needle workflow checks actual prompt usage and reserves 64 tokens for the answer.
 
-## 12. Honest Verification Boundary & License
+### Teacher-forced scoring
 
-**Verified today on macOS arm64 (LLVM Clang 23.1.6, libc++, CMake 4.5.1, Ninja 1.13.2):**
-- **683 / 683 tests passing (100%)** across `dev`, `release` (`-O3` + ThinLTO + `-fvisibility=hidden`), and `asan-ubsan`, with **0 warnings (`-Werror`)** and **0 ASan/UBSan/leak findings**.
-- **0 `clang-tidy` findings** across the entire `lint` build (zero `NOLINT` in dialect code) and **`loc_gate` passing (`82,544 / 83,500 LOC`)**.
-- **2 / 2 real `Qwen4-35B-A3B` checkpoint parity tests** (`tokenizer.checkpoint`, `chat.checkpoint`) verified 100% against official Hugging Face files.
-- **Real 41.76 GiB Tier A (`10.81 GiB` card0 + `10.81 GiB` card1 + `20.14 GiB` host) & Tier B 3-file `"QW4I"` v2 bundles** baked from official checkpoints and SHA-256 verified end-to-end via `hadal inspect`.
-- **All 36 PTX 9.3 (`sm_86`) kernels emitted with no explicit PTX local memory** and 0 unhinted 1-byte global loads; dual-GPU VMM weight streaming, concurrent non-deadlocking enqueue, all 7 `kv::Command`s, linear PLE staging ring, bounded `/v1/chat/completions` `logprobs` / `top_logprobs` (`0..20`) with exact FP64 `log_softmax` (`verify_teacher.py` wire contract), and `DedicatedWorker` HTTP verified end-to-end against `driver_double`.
+Chat log probabilities cover generated tokens and use a merged candidate list. Teacher comparison requires the probability of the **same next token given the same prefix** on both sides. Hadal currently has no full-vocabulary student export. Supply independently computed student scores to run this step.
 
-**Pending bare-metal Linux x86_64 2× RTX 3090 silicon bring-up (no fake GPU numbers before silicon):**
-- `ptxas -arch=sm_86 -v --warn-on-spills --Werror` SASS register allocation.
-- Live dual-3090 NVLink4 execution with `Zagitta/gpu-unlock`, `hadal_bar0.ko`, `io_uring`, and 1 GiB `hugetlbfs`.
-- Layer-by-layer numerical parity (`dump_golden.py`), HF BF16 teacher NLL/KL parity (`verify_teacher.py`), 1M needle recall (`needle_1m.py`), `plan-m5-repeat-check`, and live tok/s ledgers (`run_world_record_ledger.sh`).
+Each JSONL record in `corpus.jsonl` has a unique string `id` and a `token_ids` array. The two score files contain `schema_version` 2, the SHA-256 of the corpus bytes as `corpus_sha256`, `model`, `tier` and `sequences`. For an input of N tokens, each sequence ID maps to N−1 lists of `[token_id, natural_log_probability]` pairs. Position i scores token i+1. Each list must include that target, with probabilities normalized over the full vocabulary. Use tier `BF16` for the teacher and `A` or `B` for the student. Top-k KL is reported only with full coverage of the teacher's support at every position.
+
+```sh
+python3 bench/hadal/scripts/verify_teacher.py --prompts-file corpus.jsonl --dump-teacher-only --out teacher.json
+python3 bench/hadal/scripts/verify_teacher.py --prompts-file corpus.jsonl --teacher-cache teacher.json \
+    --student-logprobs student.json --tier A --out scores.json
+```
+
+## 12. Verification and license
+
+On macOS arm64 the production programs can inspect both Tier A and Tier B bundles and emit PTX. Linux runs the `ptxas` register, shared-memory and spill gates. Live throughput, NVLink ordering, deterministic repeatability and model quality require the target machine.
 
 ### License
 Licensed under **AGPL-3.0-only** (`SPDX-License-Identifier: AGPL-3.0-only`). The out-of-tree Linux kernel module [`linux/tune/hadal_bar0.c`](linux/tune/hadal_bar0.c) and its [`Makefile`](linux/tune/Makefile) are dual-licensed **`Dual MIT/GPL`**.
