@@ -93,8 +93,8 @@ struct Dflash2WorkspaceLayout {
 	static constexpr auto scratch = model::prefill_workspace.moe_slot_out;
 	Count hidden_rows, block_norm, block_delta, block_q, block_k, block_v;
 	Count attn_split_out, attn_split_lse, block_sub_out, mlp_gate_up;
-	Count screen_approx, screen_upper, cta_top16, local_top16, peer_top16, global_top16;
-	Count selector_g, local_bilinear, draft_bytes, peer_bilinear, peer_flag, cta_epochs, total_bytes;
+	Count screen_approx, screen_upper, cta_top16, peer_top16;
+	Count selector_g, draft_bytes, peer_bilinear, peer_flag, cta_epochs, total_bytes;
 };
 
 [[nodiscard]] consteval auto make_dflash2_workspace_layout() -> Dflash2WorkspaceLayout {
@@ -112,10 +112,7 @@ struct Dflash2WorkspaceLayout {
 	l.screen_approx = b.reserve(model::vocab_per_card * f32);
 	l.screen_upper = b.reserve(model::vocab_per_card * f32);
 	l.cta_top16 = b.reserve(df2_grid_blocks * top16_b);
-	l.local_top16 = b.reserve(top16_b);
-	l.global_top16 = b.reserve(top16_b);
 	l.selector_g = b.reserve(df2_mask_slots * model::df2_sel_rank * f32);
-	l.local_bilinear = b.reserve(df2_sel_topk * f32);
 
 	l.draft_bytes = b.total_bytes();
 	// The peer and CTA generations survive all three schedules.

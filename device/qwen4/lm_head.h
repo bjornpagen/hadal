@@ -307,29 +307,6 @@ screen_and_rescore_cta(LmHeadPlanes const& planes, ActElem const (&h_smem)[model
 	sync.sync();
 }
 
-/** Cooperative CTA-0 NVLink4 top-K candidate exchange and deterministic merge across `num_slots` slots. */
-template<unsigned TopK>
-__attribute__((device, always_inline)) inline void
-nvlink_exchange_and_merge_topk_coop(sampling::Candidate* local_top, sampling::Candidate const* peer_top, sampling::Candidate* global_top, prims::Chunk* remote_peer,
-                                    unsigned* peer_flag, unsigned const* local_flag, unsigned gen, unsigned num_slots, unsigned tid) {
-	constexpr unsigned slot_chunks = static_cast<unsigned>(TopK * sizeof(sampling::Candidate) / sizeof(prims::Chunk));
-	static_assert(TopK * sizeof(sampling::Candidate) % sizeof(prims::Chunk) == 0U);
-	// Only proposed positions have candidates to send.
-	if (tid < num_slots * slot_chunks) {
-		prims::store_peer(remote_peer + tid, prims::load(vector_at<prims::Chunk>(local_top, tid), prims::policy<prims::Eviction::Last>()));
-	}
-	prims::sync_block();
-	if (tid == 0U) {
-		[[maybe_unused]] prims::PeerDrained const sent = prims::nvlink::publish_ready(peer_flag, gen);
-		[[maybe_unused]] prims::PeerArrived const arrived = prims::nvlink::poll_local_sentinel(local_flag, gen);
-		for (unsigned s = 0U; s < num_slots; ++s) {
-			Count const off = static_cast<Count>(s) * TopK;
-			merge_sorted_topk<TopK>(global_top + off, local_top + off, peer_top + off);
-		}
-	}
-	prims::sync_block();
-}
-
 // Only rank zero samples. Warp zero sends one chunk per lane directly from shared memory to that rank's inbox.
 [[nodiscard]] __attribute__((device, always_inline)) inline auto
 merge_top64_on_sampler(model::Card card, unsigned lane, sampling::Candidate const* local_smem, sampling::Candidate* inbox,

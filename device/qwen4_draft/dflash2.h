@@ -51,7 +51,8 @@ struct alignas(128) Dflash2DraftShared {
 	unsigned char act_stage[3][Df2ActSwizzle::bytes];
 	float acc_merge[32 * 8], rms_partials[16];
 	unsigned chosen_token;
-	sampling::Candidate top_buf[df2_sel_topk];
+	alignas(prims::Chunk) sampling::Candidate local[df2_mask_slots][df2_sel_topk], merged[df2_mask_slots][df2_sel_topk];
+	alignas(prims::Chunk) float bilinear[df2_sel_topk];
 	double warp_l1[8], warp_l2[8];
 	Df2GemmRing::Storage gemm_barriers;
 	Df2AttnRing::Storage attn_barriers;
@@ -534,7 +535,7 @@ __attribute__((device, always_inline)) inline void hadal_dflash2_draft_block8_im
 		qwen4::screen_and_rescore_cta<static_cast<unsigned>(df2_sel_topk)>(
 		    w->screened_head, smem.act_vec, cta * rows_per_cta, (cta + 1U) * rows_per_cta,
 		    ws.template operator()<float>(df2_workspace.screen_approx), ws.template operator()<float>(df2_workspace.screen_upper),
-		    smem.top_buf, cta_top16 + (static_cast<Count>(slot) * df2_grid_blocks + cta) * df2_sel_topk,
+		    smem.local[0], cta_top16 + (static_cast<Count>(slot) * df2_grid_blocks + cta) * df2_sel_topk,
 		    smem.warp_l1, smem.warp_l2, tid, warp, ln, sync, params.grammar_mask,
 		    [] __attribute__((always_inline)) (unsigned) -> float { return 0.0F; });
 	}
@@ -564,16 +565,12 @@ __attribute__((device, always_inline)) inline void hadal_dflash2_draft_block8_im
 	handoff();
 
 	if (cta == 0U) {
-		auto* const local_top16 = ws.template operator()<sampling::Candidate>(df2_workspace.local_top16);
-		auto* const global_top16 = ws.template operator()<sampling::Candidate>(df2_workspace.global_top16);
-		auto* const local_bilinear = ws.template operator()<float>(df2_workspace.local_bilinear);
-		auto* const peer_bilinear = ws.template operator()<float>(df2_workspace.peer_bilinear);
-		if (tid == 0U) {
-			for (unsigned slot = 0U; slot < draft_k; ++slot) {
-				qwen4::reduce_cta_topk<static_cast<unsigned>(df2_sel_topk)>(
-				    local_top16 + static_cast<Count>(slot) * df2_sel_topk, smem.top_buf,
-				    cta_top16 + static_cast<Count>(slot) * df2_grid_blocks * df2_sel_topk, df2_grid_blocks);
-			}
+		constexpr unsigned top_k = static_cast<unsigned>(df2_sel_topk);
+		static_assert(df2_mask_slots <= prims::warps(df2_draft_budget));
+		// Each proposal folds the same ordered CTA lists. Its final merge destination is scratch until the peer arrives.
+		if (ln == 0U && warp < draft_k) {
+			qwen4::reduce_cta_topk<top_k>(smem.local[warp], smem.merged[warp],
+			                               cta_top16 + static_cast<Count>(warp) * df2_grid_blocks * top_k, df2_grid_blocks);
 		}
 		prims::sync_block();
 		auto* const remote_top16 = ws_ptr<prims::Chunk>(params.peer_workspace, df2_workspace.peer_top16);
@@ -581,16 +578,27 @@ __attribute__((device, always_inline)) inline void hadal_dflash2_draft_block8_im
 		auto const* const local_flag = ws.template operator()<unsigned>(df2_workspace.peer_flag);
 		// The top-16 merge and each dependent selector slot publish to the same monotonic sentinel.
 		unsigned const first = params.nvlink_generation * static_cast<unsigned>(1U + df2_mask_slots);
-		constexpr unsigned top_bytes = static_cast<unsigned>(df2_mask_slots * df2_sel_topk * sizeof(sampling::Candidate));
-		static_assert(top_bytes <= df2_draft_budget.threads * sizeof(prims::Chunk));
-		qwen4::nvlink_exchange_and_merge_topk_coop<static_cast<unsigned>(df2_sel_topk)>(
-		    local_top16, ws.template operator()<sampling::Candidate>(df2_workspace.peer_top16), global_top16, remote_top16, remote_flag,
-		    local_flag, first, draft_k, tid);
+		constexpr unsigned chunks = top_k * sizeof(sampling::Candidate) / sizeof(prims::Chunk);
+		static_assert(top_k * sizeof(sampling::Candidate) % sizeof(prims::Chunk) == 0 && df2_mask_slots * chunks <= df2_draft_budget.threads);
+		if (tid < draft_k * chunks) {
+			prims::store_peer(remote_top16 + tid, prims::load_shared(prims::shared_address(smem.local).plus(tid * sizeof(prims::Chunk))));
+		}
+		prims::sync_block();
+		if (tid == 0U) {
+			[[maybe_unused]] auto const sent = prims::nvlink::publish_ready(remote_flag, first);
+			[[maybe_unused]] auto const arrived = prims::nvlink::poll_local_sentinel(local_flag, first);
+			auto const* const peer = ws.template operator()<sampling::Candidate>(df2_workspace.peer_top16);
+			for (unsigned slot = 0U; slot < draft_k; ++slot) {
+				qwen4::merge_sorted_topk<top_k>(smem.merged[slot], smem.local[slot], peer + static_cast<Count>(slot) * top_k);
+			}
+		}
+		prims::sync_block();
 
+		auto const* const peer_bilinear = ws.template operator()<float>(df2_workspace.peer_bilinear);
 		unsigned const succ_begin = w->screened_head.row_offset, succ_end = succ_begin + static_cast<unsigned>(model::vocab_per_card);
 		unsigned prev_tok = params.anchor_token;
 		for (unsigned slot = 0U; slot < draft_k; ++slot) {
-			sampling::Candidate const* const cands = global_top16 + static_cast<Count>(slot) * df2_sel_topk;
+			auto const& cands = smem.merged[slot];
 			float const* const g_vec = selector_g + static_cast<Count>(slot) * model::df2_sel_rank;
 			prims::Bf16 const* const pred_row = w->selector_pred_embed + static_cast<Count>(prev_tok) * model::df2_sel_rank;
 #pragma unroll
@@ -609,7 +617,7 @@ __attribute__((device, always_inline)) inline void hadal_dflash2_draft_block8_im
 					bilinear = prims::warp_sum(partial);
 				}
 				if (ln == 0U) {
-					local_bilinear[c_idx] = bilinear;
+					smem.bilinear[c_idx] = bilinear;
 				}
 			}
 			prims::sync_block();
@@ -622,7 +630,7 @@ __attribute__((device, always_inline)) inline void hadal_dflash2_draft_block8_im
 				auto* const peer = ws_ptr<prims::Chunk>(params.peer_workspace, df2_workspace.peer_bilinear + off * sizeof(float));
 #pragma unroll
 				for (unsigned i = 0; i < bytes / sizeof(prims::Chunk); ++i) {
-					prims::store_peer(peer + i, prims::load(qwen4::vector_at<prims::Chunk>(local_bilinear, i), prims::policy<prims::Eviction::Last>()));
+					prims::store_peer(peer + i, prims::load_shared(prims::shared_address(smem.bilinear).plus(i * sizeof(prims::Chunk))));
 				}
 				unsigned const phase = first + 1U + slot;
 				[[maybe_unused]] auto const drained = prims::nvlink::publish_ready(remote_flag, phase);
@@ -631,7 +639,7 @@ __attribute__((device, always_inline)) inline void hadal_dflash2_draft_block8_im
 					auto const cand = cands[c];
 					// Padding has no embedding or energy, even with a sparse grammar.
 					if (static_cast<unsigned>(cand.id) >= model::sampled_vocabulary) { return qwen4::padding; }
-					return {.logit = qwen4::rankable_logit(cand.logit + local_bilinear[c] + peer_bilinear[off + c]), .id = cand.id};
+					return {.logit = qwen4::rankable_logit(cand.logit + smem.bilinear[c] + peer_bilinear[off + c]), .id = cand.id};
 				};
 				auto best = energy(0U);
 				for (unsigned c = 1U; c < df2_sel_topk; ++c) {
