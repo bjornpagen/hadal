@@ -122,7 +122,7 @@ expert_unique_tile_gemm(MegaExec& exec, unsigned expert_id, unsigned rtile, MoeR
 	auto& sh = arena_as<GemmShared>(*exec.smem);
 	qwen4::ExpertWeightSlice const exp =
 	    qwen4::select_expert_weights<OutRows, InCols>(all_experts_w, all_experts_scales, all_experts_scale2, expert_id);
-	unsigned const out_row_base = rtile * 64U;
+	auto const reused = prims::policy<prims::Eviction::Last>();
 	unsigned const n_tiles = (pair_count + static_cast<unsigned>(mma_tile_n) - 1U) / static_cast<unsigned>(mma_tile_n);
 	for (unsigned nt_group = 0U; nt_group < n_tiles; nt_group += 2U) {
 		unsigned const nt_active = (nt_group + 2U <= n_tiles) ? 2U : 1U;
@@ -132,16 +132,18 @@ expert_unique_tile_gemm(MegaExec& exec, unsigned expert_id, unsigned rtile, MoeR
 			    return InMode == MoeInputMode::TokenRow ? static_cast<unsigned>(pairs[pair_begin + clamped].row) : (pair_begin + clamped);
 		    },
 		    [&] __attribute__((always_inline)) (unsigned cw, prims::Accumulator acc0, prims::Accumulator acc1) {
-			    auto dst_off = [&] __attribute__((always_inline)) (unsigned local_pair) -> model::Count {
+			    auto store = [&] __attribute__((always_inline)) (unsigned local_pair, unsigned half_c, prims::Chunk out) {
+				    model::Count row = static_cast<model::Count>(pair_begin) + local_pair;
 				    if constexpr (OutMode == MoeOutputMode::ScatterSlot) {
-					    MoeRoutePair const pr = pairs[pair_begin + local_pair];
-					    return (static_cast<model::Count>(pr.row) * model::top_k_experts + pr.top_k_slot) * OutRows + out_row_base + model::Count{16} * cw;
+					    MoeRoutePair const pr = pairs[row];
+					    row = static_cast<model::Count>(pr.row) * model::top_k_experts + pr.top_k_slot;
 				    }
-				    return static_cast<model::Count>(pair_begin + local_pair) * OutRows + out_row_base + model::Count{16} * cw;
+				    auto const index = gemm_chunk_index<OutRows>(row, rtile, cw, half_c);
+				    prims::store(aligned_ptr<prims::Chunk>(out_buf) + index, out, reused);
 			    };
-			    scatter_gemm_tile<GemmOutput::Linear>(sh.scratch, cw, acc0, exec.lane, nt_group * 8U, pair_count, out_buf, dst_off);
+			    scatter_gemm_tile_chunks(sh.scratch, cw, acc0, exec.lane, nt_group * 8U, pair_count, store);
 			    if (nt_active == 2U) {
-				    scatter_gemm_tile<GemmOutput::Linear>(sh.scratch, cw, acc1, exec.lane, (nt_group + 1U) * 8U, pair_count, out_buf, dst_off);
+				    scatter_gemm_tile_chunks(sh.scratch, cw, acc1, exec.lane, (nt_group + 1U) * 8U, pair_count, store);
 			    }
 		    });
 	}

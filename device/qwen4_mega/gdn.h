@@ -312,8 +312,7 @@ __attribute__((device, always_inline)) inline void run_gdn_replay_commit(GdnComm
 			unsigned const slot = params.row_slots[row], tail_idx = params.row_positions[row] % static_cast<unsigned>(model::idx_compress_ratio);
 			auto* const dst = params.idx_k_tail + TrunkPool::idx_k_tail_offset(slot, cta, tail_idx);
 			auto const* const src = idx_raw_ring + (static_cast<model::Count>(cta) * model::max_verify_rows + row) * model::idx_head_dim;
-			store_bf16x2_at(dst, model::Count{2} * lane, load_bf16x2_at(src, model::Count{2} * lane, once), reused);
-			store_bf16x2_at(dst, model::Count{2} * lane + 1, load_bf16x2_at(src, model::Count{2} * lane + 1, once), reused);
+			TrunkPool::copy_indexer_warp(dst, src, lane, once, reused);
 		}
 	}
 }

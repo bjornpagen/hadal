@@ -550,22 +550,15 @@ __attribute__((device, always_inline)) inline void hadal_dflash2_draft_block8_im
 	// Screening and selector projection read the same normalized block. Only their consumer needs a handoff.
 	auto* const selector_g = ws.template operator()<float>(df2_workspace.selector_g);
 	if (cta < 16U && warp == 0U) {
-		auto const once = prims::policy<prims::Eviction::First>();
-		prims::Accumulator acc = {.reg = {0.0F, 0.0F, 0.0F, 0.0F}};
 		unsigned const g = ln >> 2U, t = ln & 3U;
-		for (unsigned ct = 0U; ct < H / 16U; ++ct) {
-			prims::AFragment const af =
-			    prims::Bf16Tile::decode(prims::load_constant(w->selector_hidden_proj + (static_cast<Count>(cta) * 128U + ct) * 32U + ln, once))
-			        .step[0];
-			prims::BFragment bf = {.reg = {0U, 0U}};
-			if (g < draft_k) {
-				prims::Bf16 const* const hn = block_norm + static_cast<Count>(g + 1U) * model::hidden + static_cast<Count>(ct) * 16U;
-				Count const t2 = Count{2} * t;
-				bf.reg[0] = prims::pack_bf16x2(prims::widen(hn[t2]), prims::widen(hn[t2 + 1])).bits;
-				bf.reg[1] = prims::pack_bf16x2(prims::widen(hn[8 + t2]), prims::widen(hn[9 + t2])).bits;
-			}
-			prims::mma(acc, af, bf);
-		}
+		auto const acc = qwen4::bf16_m16_partial<1U, H>(
+		    w->selector_hidden_proj, cta, 0U, ln, [=] __attribute__((always_inline)) (unsigned kc) -> prims::BFragment {
+			    // Row zero is the anchor. Every lane must join the MMA, even past the final proposal.
+			    if (g >= draft_k) { return {.reg = {0U, 0U}}; }
+			    auto const* const hn = block_norm + static_cast<Count>(g + 1U) * H + static_cast<Count>(kc) * 16U + Count{2} * t;
+			    return {.reg = {prims::pack_bf16x2(prims::widen(hn[0]), prims::widen(hn[1])).bits,
+			                    prims::pack_bf16x2(prims::widen(hn[8]), prims::widen(hn[9])).bits}};
+		    });
 		unsigned const rt = cta * 16U + g, rb = rt + 8U;
 #pragma unroll
 		for (unsigned sub = 0U; sub < 2U; ++sub) {

@@ -47,19 +47,30 @@ template<unsigned OutRows, unsigned InCols>
 
 #if defined(__CUDA_ARCH__)
 
+// All lanes execute each MMA. The activation source alone knows how to pad the final token tile.
+template<unsigned SplitWarps, unsigned KDim, class LoadB>
+[[nodiscard]] __attribute__((device, always_inline)) inline auto
+bf16_m16_partial(prims::Chunk const* w_base, unsigned rt, unsigned kw, unsigned ln, LoadB load_b) -> prims::Accumulator {
+	static_assert(KDim % (16U * SplitWarps) == 0U && prims::Bf16Tile::k_steps_per_chunk == 1);
+	constexpr unsigned steps = KDim / (16U * SplitWarps);
+	auto const once = prims::policy<prims::Eviction::First>();
+	prims::Accumulator total{};
+	for (unsigned s = 0U; s < steps; ++s) {
+		unsigned const kc = kw * steps + s;
+		auto const idx = prims::tile::chunk_index<prims::Bf16Tile>(rt, kc, ln, KDim);
+		auto const a = prims::Bf16Tile::decode(prims::load_constant(w_base + idx, once)).step[0];
+		prims::mma(total, a, load_b(kc));
+	}
+	return total;
+}
+
 template<unsigned KDim>
 [[nodiscard]] __attribute__((device, always_inline)) inline auto
 matvec_m16_tile(prims::Chunk const* w_base, prims::Bf16 const* x_smem, unsigned rt, unsigned ln) -> prims::Accumulator {
-	static_assert(KDim % 128U == 0U && prims::Bf16Tile::k_steps_per_chunk == 1);
-	constexpr unsigned chunks_per_row_tile = static_cast<unsigned>(prims::tile::k_chunks_of<prims::Bf16Tile>(KDim));
-	auto const once = prims::policy<prims::Eviction::First>();
-	prims::Accumulator total = {.reg = {0.0F, 0.0F, 0.0F, 0.0F}};
-	for (unsigned c = 0U; c < chunks_per_row_tile; ++c) {
-		auto const idx = prims::tile::chunk_index<prims::Bf16Tile>(rt, c, ln, KDim);
-		auto const a = prims::Bf16Tile::decode(prims::load_constant(w_base + idx, once)).step[0];
-		prims::mma(total, a, prims::load_vec_b_fragment(x_smem, c * 16U, ln));
-	}
-	return total;
+	static_assert(KDim % 128U == 0U);
+	return bf16_m16_partial<1U, KDim>(w_base, rt, 0U, ln, [=] __attribute__((always_inline)) (unsigned kc) {
+		return prims::load_vec_b_fragment(x_smem, kc * 16U, ln);
+	});
 }
 
 /** Emits column-0 outputs `(row_in_tile, value)` of an `M = 1` `mma.sync.m16n8k16` accumulator on lanes `t == 0`. */
@@ -73,19 +84,13 @@ template<unsigned SplitWarps, unsigned KDim>
 __attribute__((device, always_inline)) inline void
 bf16_mma_m16_splitk_partial(prims::Chunk const* w_mat, prims::Bf16 const* input_bf16, unsigned tok_base, unsigned max_tokens,
                             unsigned kw, unsigned ln, float (&warp_acc)[16][8]) {
-	constexpr unsigned k_steps_total = KDim / 16U, k_steps_per_warp = k_steps_total / SplitWarps;
-	static_assert(k_steps_total % SplitWarps == 0U);
 	unsigned const g = ln >> 2U, t = ln & 3U;
 	auto const* const x_words = aligned_ptr<unsigned>(input_bf16 + static_cast<Count>((tok_base + g) < max_tokens ? (tok_base + g) : 0U) * KDim);
-	auto const [once, reused] = policies();
-	prims::Accumulator acc = {.reg = {0.0F, 0.0F, 0.0F, 0.0F}};
-	for (unsigned s = 0U; s < k_steps_per_warp; ++s) {
-		unsigned const kc = kw * k_steps_per_warp + s;
-		prims::AFragment const a_frag =
-		    prims::Bf16Tile::decode(prims::load_constant(w_mat + prims::tile::chunk_index<prims::Bf16Tile>(0U, kc, ln, KDim), once)).step[0];
+	auto const reused = prims::policy<prims::Eviction::Last>();
+	auto const acc = bf16_m16_partial<SplitWarps, KDim>(w_mat, 0U, kw, ln, [=] __attribute__((always_inline)) (unsigned kc) -> prims::BFragment {
 		Count const pb = static_cast<Count>(kc) * 8;
-		prims::mma(acc, a_frag, {.reg = {prims::load_word(x_words + pb + t, reused), prims::load_word(x_words + pb + t + 4, reused)}});
-	}
+		return {.reg = {prims::load_word(x_words + pb + t, reused), prims::load_word(x_words + pb + t + 4, reused)}};
+	});
 	Count const col2 = Count{2} * t;
 	warp_acc[g][col2] = acc.reg[0];      warp_acc[g][col2 + 1] = acc.reg[1];
 	warp_acc[g + 8U][col2] = acc.reg[2]; warp_acc[g + 8U][col2 + 1] = acc.reg[3];

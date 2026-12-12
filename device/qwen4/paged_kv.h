@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #pragma once
 
-#include "qwen4/common.h"
+#include "qwen4/norm_rope.h"
 
 namespace engine::device::qwen4 {
 
@@ -24,9 +24,22 @@ struct TrunkPool {
 		return (static_cast<Count>(phys_block) * num_layers + layer) * lbb + (static_cast<Count>(is_v) * block_tokens + in_block) * vec_bytes;
 	}
 
-	[[nodiscard]] __attribute__((device, always_inline)) static auto idx_k_elem_offset(unsigned phys_block, unsigned layer,
-	                                                                                   unsigned sub_blk) -> Count {
-		return ((static_cast<Count>(phys_block) * num_layers + layer) * sub_blocks_per_page + sub_blk) * idx_head_dim;
+	static constexpr Count idx_qk_dim = (model::idx_q_heads + model::idx_kv_heads) * idx_head_dim;
+	[[nodiscard]] static constexpr auto raw_key_offset(Count row) -> Count { return row * idx_qk_dim + model::idx_q_heads * idx_head_dim; }
+
+	template<prims::Eviction Ev>
+	__attribute__((device, always_inline)) static void copy_indexer_warp(prims::Bf16* dst, prims::Bf16 const* src, unsigned lane,
+	                                                                   prims::Policy<Ev> read, prims::Policy<prims::Eviction::Last> write) {
+		static_assert(idx_head_dim * sizeof(prims::Bf16) == 32 * sizeof(prims::Word2));
+		prims::store_v2(aligned_ptr<prims::Word2>(dst) + lane, prims::load_v2(aligned_ptr<prims::Word2>(src) + lane, read), write);
+	}
+
+	template<class Params>
+	[[nodiscard]] __attribute__((device, always_inline)) static auto
+	indexer_key(Params const& params, unsigned slot, unsigned layer, unsigned pos) -> prims::Bf16* {
+		auto const [page, token] = resolve_address(params.block_tables, slot, pos);
+		Count const base = (static_cast<Count>(page) * num_layers + layer) * sub_blocks_per_page;
+		return params.idx_k_pool + (base + token / static_cast<unsigned>(idx_compress)) * idx_head_dim;
 	}
 
 	[[nodiscard]] __attribute__((device, always_inline)) static auto idx_k_tail_offset(unsigned slot, unsigned layer,
@@ -34,12 +47,21 @@ struct TrunkPool {
 		return ((static_cast<Count>(slot) * num_layers + layer) * idx_compress + tail_slot) * idx_head_dim;
 	}
 
-	__attribute__((device, always_inline)) static void store_kv_vector_warp(void* kv_pool, unsigned phys_block, unsigned layer,
-	                                                                        unsigned is_v, unsigned in_block, float const (&vals)[8],
-	                                                                        unsigned lane) {
+	template<class Params, prims::Eviction Ev>
+	__attribute__((device, always_inline)) static void
+	store_kv_row_warp(Params const& params, unsigned slot, unsigned layer, unsigned row, unsigned pos, prims::Bf16 const* keys,
+	                  prims::Bf16 const* values, prims::Bf16 const* k_norm, unsigned lane, prims::Policy<Ev> policy) {
+		static_assert(head_dim * sizeof(prims::Bf16) == 32 * sizeof(prims::Chunk));
+		Count const off = static_cast<Count>(row) * head_dim;
+		float k[8], v[8];
+		unpack_chunk_only(prims::load(aligned_ptr<prims::Chunk>(keys + off) + lane, policy), k);
+		unpack_chunk_only(prims::load(aligned_ptr<prims::Chunk>(values + off) + lane, policy), v);
+		head_rmsnorm_rope_warp<256U, 32U, model::NormScale::OnePlusWeight, RopeLayout::ChunkedShuffle>(k, k_norm, pos, lane);
+		auto const [page, token] = resolve_address(params.block_tables, slot, pos);
 		auto const once = prims::policy<prims::Eviction::First>();
-		auto* const dst = static_cast<unsigned char*>(kv_pool) + kv_vec_byte_offset(phys_block, layer, is_v, in_block);
-		prims::store(aligned_ptr<prims::Chunk>(dst) + lane, pack_chunk_bf16(vals), once);
+		auto* const pool = static_cast<unsigned char*>(params.kv_pool);
+		prims::store(aligned_ptr<prims::Chunk>(pool + kv_vec_byte_offset(page, layer, 0U, token)) + lane, pack_chunk_bf16(k), once);
+		prims::store(aligned_ptr<prims::Chunk>(pool + kv_vec_byte_offset(page, layer, 1U, token)) + lane, pack_chunk_bf16(v), once);
 	}
 
 	template<class Swizzle>

@@ -43,7 +43,7 @@ __attribute__((device, always_inline)) inline void run_qsa_layer(MegaExec& exec,
 
 	constexpr unsigned q_gate_tiles = static_cast<unsigned>(2 * model::qsa_q_heads_per_card * model::qsa_head_dim / 64);
 	constexpr unsigned kv_tiles = static_cast<unsigned>(model::qsa_kv_heads_per_card * model::qsa_head_dim / 64);
-	constexpr unsigned idx_qk_dim = static_cast<unsigned>((model::idx_q_heads + model::idx_kv_heads) * model::idx_head_dim);
+	constexpr unsigned idx_qk_dim = static_cast<unsigned>(TrunkPool::idx_qk_dim);
 	static_assert(q_gate_tiles + 2U * kv_tiles + idx_qk_dim / 64U == persistent_ctas);
 
 	if (exec.cta < q_gate_tiles) {
@@ -66,18 +66,11 @@ __attribute__((device, always_inline)) inline void run_qsa_layer(MegaExec& exec,
 
 	if (unsigned const row = exec.cta; row < params.active_rows) {
 		unsigned const slot = params.row_slots[row], pos = params.row_positions[row];
-		qwen4::KvAddress const kv_addr = TrunkPool::resolve_address(params.block_tables, slot, pos);
 
 		qwen4::head_rmsnorm_rope_in_place<256U, 32U, model::NormScale::OnePlusWeight, qwen4::RopeLayout::ChunkedShuffle>(
 		    q_gate_buf + (static_cast<model::Count>(row) * model::qsa_q_heads_per_card + exec.warp) * (2 * model::qsa_head_dim), w.q_norm, pos, exec.lane);
 		if (exec.warp == 0U) {
-			model::Count const kv_off = static_cast<model::Count>(row) * model::qsa_head_dim;
-			float kv[8], vv[8];
-			qwen4::unpack_chunk_only(prims::load(aligned_ptr<prims::Chunk>(k_buf + kv_off) + exec.lane, reused), kv);
-			qwen4::unpack_chunk_only(prims::load(aligned_ptr<prims::Chunk>(v_buf + kv_off) + exec.lane, reused), vv);
-			qwen4::head_rmsnorm_rope_warp<256U, 32U, model::NormScale::OnePlusWeight, qwen4::RopeLayout::ChunkedShuffle>(kv, w.k_norm, pos, exec.lane);
-			TrunkPool::store_kv_vector_warp(params.kv_pool, kv_addr.phys_block, qsa_layer, 0U, kv_addr.in_block, kv, exec.lane);
-			TrunkPool::store_kv_vector_warp(params.kv_pool, kv_addr.phys_block, qsa_layer, 1U, kv_addr.in_block, vv, exec.lane);
+			TrunkPool::store_kv_row_warp(params, slot, qsa_layer, row, pos, k_buf, v_buf, w.k_norm, exec.lane, reused);
 		}
 		if (exec.warp >= 1U && exec.warp <= static_cast<unsigned>(model::idx_q_heads)) {
 			qwen4::head_rmsnorm_rope_in_place<128U, 32U, model::NormScale::OnePlusWeight, qwen4::RopeLayout::ChunkedShuffle>(
@@ -85,19 +78,13 @@ __attribute__((device, always_inline)) inline void run_qsa_layer(MegaExec& exec,
 			    w.idx_q_norm, pos, exec.lane);
 		}
 		if (exec.warp == 5U) {
-			model::Count const ik_src = static_cast<model::Count>(row) * idx_qk_dim + static_cast<model::Count>(model::idx_q_heads) * model::idx_head_dim;
-			model::Count const ik_dst = static_cast<model::Count>(row) * model::idx_head_dim;
-			store_bf16x2_at(idx_k_raw_ring + ik_dst, model::Count{2} * exec.lane, load_bf16x2_at(idx_qk_buf + ik_src, model::Count{2} * exec.lane, reused), reused);
-			store_bf16x2_at(idx_k_raw_ring + ik_dst, model::Count{2} * exec.lane + 1, load_bf16x2_at(idx_qk_buf + ik_src, model::Count{2} * exec.lane + 1, reused), reused);
+			TrunkPool::copy_indexer_warp(idx_k_raw_ring + static_cast<model::Count>(row) * model::idx_head_dim,
+			                             idx_qk_buf + TrunkPool::raw_key_offset(row), exec.lane, reused, reused);
 		}
 	}
 	exec.sync_grid(params.workspace);
 
 	constexpr unsigned u_ic = static_cast<unsigned>(model::idx_compress_ratio);
-	auto const indexer_key = [&] __attribute__((always_inline)) (unsigned slot, unsigned pos) {
-		auto const addr = TrunkPool::resolve_address(params.block_tables, slot, pos);
-		return params.idx_k_pool + TrunkPool::idx_k_elem_offset(addr.phys_block, qsa_layer, addr.in_block / u_ic);
-	};
 	if (exec.cta == 0U && exec.warp == 0U) {
 		for (unsigned slot = 0U; slot < static_cast<unsigned>(model::slots); ++slot) {
 			if (((params.slot_mask >> slot) & 1U) == 0U) { continue; }
@@ -126,7 +113,7 @@ __attribute__((device, always_inline)) inline void run_qsa_layer(MegaExec& exec,
 				}
 				qwen4::head_rmsnorm_rope_warp<128U, 32U, model::NormScale::OnePlusWeight, qwen4::RopeLayout::ChunkedShuffle>(km, w.idx_k_norm, g_start, exec.lane);
 				// The closing token owns the writable page. A rejected group must close again before any query can select it.
-				qwen4::store_bf16_quad(indexer_key(slot, g_start), exec.lane, km, reused);
+				qwen4::store_bf16_quad(TrunkPool::indexer_key(params, slot, qsa_layer, g_start), exec.lane, km, reused);
 			}
 		}
 	}
@@ -149,7 +136,7 @@ __attribute__((device, always_inline)) inline void run_qsa_layer(MegaExec& exec,
 
 			unsigned* const row_scores = idx_scores + static_cast<model::Count>(row) * qsa_max_compressed_blocks;
 			for (unsigned g = exec.cta * 8U + exec.warp; g < total_blocks; g += static_cast<unsigned>(persistent_ctas) * 8U) {
-				unsigned const score_bits = qwen4::score_indexer_block_warp(sh.q_idx, indexer_key(slot, g * u_ic), exec.lane);
+				unsigned const score_bits = qwen4::score_indexer_block_warp(sh.q_idx, TrunkPool::indexer_key(params, slot, qsa_layer, g * u_ic), exec.lane);
 				if (exec.lane == 0U) { prims::store_word(row_scores + g, score_bits, once); }
 			}
 			exec.sync_cta();

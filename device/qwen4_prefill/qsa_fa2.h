@@ -22,7 +22,7 @@ inline constexpr int idx_dim = static_cast<int>(model::idx_head_dim), idx_compre
 inline constexpr int idx_budget_blocks = static_cast<int>(model::idx_budget_blocks), total_warps = 8, p_stride = kv_tile + 8;
 inline constexpr uint32_t u_qr = static_cast<uint32_t>(q_rows), u_kvt = static_cast<uint32_t>(kv_tile), u_qh = static_cast<uint32_t>(q_heads),
                           u_tw = static_cast<uint32_t>(total_warps), u_ic = static_cast<uint32_t>(idx_compress),
-                          u_ib = static_cast<uint32_t>(idx_budget_blocks), u_hd = static_cast<uint32_t>(head_dim), u_id = static_cast<uint32_t>(idx_dim);
+                          u_ib = static_cast<uint32_t>(idx_budget_blocks);
 inline constexpr float qsa_scale_log2 = 0.0625F * prims::sfu::log2_e, neg_inf_score = -1.0e30F;
 
 static_assert(q_rows == 64 && kv_tile == 32 && head_dim == 256 && q_heads == 8 && idx_q_heads == 4 && idx_dim == 128 &&
@@ -216,43 +216,33 @@ __attribute__((device, always_inline)) inline void write_compressed_indexer_grou
 		for (uint32_t t = 0U; t < 4U; ++t) {
 			uint32_t const p = group_pos + t;
 			acc += prims::widen(p < params.pos0 ? params.idx_k_tail[TrunkPool::idx_k_tail_offset(params.slot, params.qsa_layer, t) + d]
-			                                    : params.idx_qk_in[(static_cast<uint64_t>(p - params.pos0) * 5U + 4U) * u_id + d]);
+			                                    : params.idx_qk_in[TrunkPool::raw_key_offset(p - params.pos0) + d]);
 		}
 		k_mean[e] = acc * 0.25F;
 	}
 	qwen4::head_rmsnorm_rope_warp<128U, 32U, model::NormScale::OnePlusWeight, qwen4::RopeLayout::StridedInReg>(k_mean, params.idx_k_norm_weight, group_pos, lane_id);
-	qwen4::KvAddress const addr = TrunkPool::resolve_address(params.block_tables, params.slot, group_pos);
-	model::Count const dst_base = TrunkPool::idx_k_elem_offset(addr.phys_block, params.qsa_layer, addr.in_block / u_ic);
+	auto* const dst = TrunkPool::indexer_key(params, params.slot, params.qsa_layer, group_pos);
 #pragma unroll
-	for (int e = 0; e < 4; ++e) { params.idx_k_pool[dst_base + lane_id + static_cast<model::Count>(e) * 32U] = prims::round_to_bf16(k_mean[e]); }
+	for (int e = 0; e < 4; ++e) { dst[lane_id + static_cast<model::Count>(e) * 32U] = prims::round_to_bf16(k_mean[e]); }
 }
 
 /** Phase 1: Fused paged KV cache writer (direct chunked warp store, zero SMEM bounce), and compressed Indexer K. */
 __attribute__((device, always_inline)) inline void run_phase1_kv_idx(QsaFa2Params const& params) {
 	uint32_t const cta = prims::block(), n_ctas = prims::grid_blocks(), warp = prims::warp_in_block(), lane_id = prims::lane(), tid = prims::thread_in_block();
-	auto const once = prims::policy<prims::Eviction::First>();
+	auto const [once, reused] = qwen4::policies();
 	uint32_t const num_tiles = (params.chunk_tokens + u_qr - 1U) / u_qr;
 
 	for (uint32_t tile = cta; tile < num_tiles; tile += n_ctas) {
 		uint32_t const tok_base = tile * u_qr, tile_end = tok_base + u_qr < params.chunk_tokens ? tok_base + u_qr : params.chunk_tokens;
 		for (uint32_t tok = tok_base + warp; tok < tile_end; tok += u_tw) {
-			uint32_t const pos = params.pos0 + tok;
-			uint64_t const kv_in = static_cast<uint64_t>(tok) * u_hd;
-			float kv[8], vv[8];
-			qwen4::unpack_chunk_only(prims::load(qwen4::aligned_ptr<prims::Chunk>(params.k_in + kv_in) + lane_id, once), kv);
-			qwen4::unpack_chunk_only(prims::load(qwen4::aligned_ptr<prims::Chunk>(params.v_in + kv_in) + lane_id, once), vv);
-			qwen4::head_rmsnorm_rope_warp<256U, 32U, model::NormScale::OnePlusWeight, qwen4::RopeLayout::ChunkedShuffle>(kv, params.k_norm_weight, pos, lane_id);
-			qwen4::KvAddress const addr = TrunkPool::resolve_address(params.block_tables, params.slot, pos);
-			TrunkPool::store_kv_vector_warp(params.kv_pool, addr.phys_block, params.qsa_layer, 0U, addr.in_block, kv, lane_id);
-			TrunkPool::store_kv_vector_warp(params.kv_pool, addr.phys_block, params.qsa_layer, 1U, addr.in_block, vv, lane_id);
+			TrunkPool::store_kv_row_warp(params, params.slot, params.qsa_layer, tok, params.pos0 + tok,
+			                             params.k_in, params.v_in, params.k_norm_weight, lane_id, once);
 		}
 	}
 
 	auto copy_tail_tok = [&] __attribute__((always_inline)) (uint32_t tok, uint32_t tail_slot) {
-		uint64_t const sb = (static_cast<uint64_t>(tok) * 5U + 4U) * u_id;
-		model::Count const db = TrunkPool::idx_k_tail_offset(params.slot, params.qsa_layer, tail_slot);
-#pragma unroll
-		for (int e = 0; e < 4; ++e) { uint32_t const d = lane_id + static_cast<uint32_t>(e) * 32U; params.idx_k_tail[db + d] = params.idx_qk_in[sb + d]; }
+		TrunkPool::copy_indexer_warp(params.idx_k_tail + TrunkPool::idx_k_tail_offset(params.slot, params.qsa_layer, tail_slot),
+		                             params.idx_qk_in + TrunkPool::raw_key_offset(tok), lane_id, once, reused);
 	};
 	uint32_t const first_grp = params.pos0 / u_ic, total_end = params.pos0 + params.chunk_tokens, complete_end_grp = total_end / u_ic;
 	if (complete_end_grp > first_grp) {
@@ -409,7 +399,7 @@ __attribute__((device, always_inline)) inline void run_sparse_fa2(QsaFa2Params c
 		// Short prefixes of a sparse chunk keep every completed group, so they need no indexer scores.
 		if (num_complete > u_ib) {
 			if (warp < static_cast<uint32_t>(idx_q_heads)) {
-				uint64_t const q_idx_base = (static_cast<uint64_t>(tok) * 5U + warp) * u_id;
+				uint64_t const q_idx_base = static_cast<model::Count>(tok) * TrunkPool::idx_qk_dim + static_cast<model::Count>(warp) * model::idx_head_dim;
 				float qv[4];
 #pragma unroll
 				for (int e = 0; e < 4; ++e) { qv[e] = prims::widen(params.idx_qk_in[q_idx_base + lane_id + static_cast<uint64_t>(e) * 32ULL]); }
@@ -419,9 +409,8 @@ __attribute__((device, always_inline)) inline void run_sparse_fa2(QsaFa2Params c
 			}
 			all_sync.sync();
 			for (uint32_t blk = warp; blk < num_complete; blk += u_tw) {
-				uint32_t const phys_blk = params.block_tables[static_cast<model::Count>(params.slot) * model::kv_table_blocks + (blk >> 4U)];
-				uint32_t const sb = qwen4::score_indexer_block_warp(
-				    smem.sparse.radix.q_idx, params.idx_k_pool + TrunkPool::idx_k_elem_offset(phys_blk, params.qsa_layer, blk & 15U), lane_id);
+				auto const* const key = TrunkPool::indexer_key(params, params.slot, params.qsa_layer, blk * u_ic);
+				uint32_t const sb = qwen4::score_indexer_block_warp(smem.sparse.radix.q_idx, key, lane_id);
 				if (lane_id == 0U) { cta_scores[blk] = sb; }
 			}
 			all_sync.sync();

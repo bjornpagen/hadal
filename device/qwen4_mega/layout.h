@@ -569,77 +569,64 @@ scatter_gemm_tile_chunks(float (&scratch)[4][16][9], unsigned cw, prims::Accumul
 	prims::sync_warp();
 }
 
-enum class GemmOutput : unsigned char { Linear, HcZ };
-
-template<GemmOutput Output, class DstOffFn>
-__attribute__((device, always_inline)) inline void
-scatter_gemm_tile(float (&scratch)[4][16][9], unsigned cw, prims::Accumulator acc, unsigned lane, unsigned local_base, unsigned n_count,
-                  prims::Bf16* out_buf, DstOffFn&& dst_base_for) {
-	auto const reused = prims::policy<prims::Eviction::Last>();
-	scatter_gemm_tile_chunks(scratch, cw, acc, lane, local_base, n_count,
-	                         [&] __attribute__((always_inline)) (unsigned local_n, unsigned half_c, prims::Chunk out_c) {
-		                         // HC rounds the projection to BF16 before applying SiLU.
-		                         if constexpr (Output == GemmOutput::HcZ) {
-		                             for (auto& word : out_c.word) { word = qwen4::hc_z_silu({.bits = word}).bits; }
-		                         }
-		                         prims::store(aligned_ptr<prims::Chunk>(out_buf + dst_base_for(local_n)) + half_c, out_c, reused);
-	                         });
+template<unsigned OutRows>
+[[nodiscard]] __attribute__((device, always_inline)) inline auto
+gemm_chunk_index(model::Count row, unsigned rtile, unsigned cw, unsigned half_c) -> model::Count {
+	constexpr model::Count chunk_cols = sizeof(prims::Chunk) / sizeof(prims::Bf16);
+	model::Count const tile = static_cast<model::Count>(rtile) * ConsumerRole::count + cw;
+	return (row * OutRows + tile * prims::tile::mma_m) / chunk_cols + half_c;
 }
 
-/** Warp-specialized dense GEMM (`[OutRows, InCols] @ [active_rows, InCols]^T`) over `MegaGemmShared<ActTile8x64>`. */
-template<GemmOutput Output, prims::WeightTileDecoder Decoder, unsigned OutRows, unsigned InCols>
+template<prims::WeightTileDecoder Decoder, unsigned OutRows, unsigned InCols, class Store>
 __attribute__((device, always_inline)) inline void
-warp_specialized_dense_gemm(MegaExec& exec, prims::Bf16 const* input_bf16, prims::Chunk const* weights, float const* scales,
-                            prims::Bf16* output_bf16, unsigned active_rows, unsigned rtile) {
+dense_gemm_chunks(MegaExec& exec, prims::Bf16 const* input, prims::Chunk const* weights, float const* scales,
+                  unsigned active_rows, unsigned rtile, Store store) {
 	auto& sh = arena_as<MegaGemmShared<ActTile8x64>>(*exec.smem);
 	unsigned const n_tiles = (active_rows + static_cast<unsigned>(mma_tile_n) - 1U) / static_cast<unsigned>(mma_tile_n);
-	unsigned const out_row_base = rtile * 64U;
 	for (unsigned nt = 0U; nt < n_tiles; ++nt) {
 		mega_tile_gemm_step<Decoder, OutRows, InCols, ActTile8x64, 1U>(
-		    exec, sh, rtile, nt, 1U, active_rows, input_bf16, weights, scales, 1.0F,
+		    exec, sh, rtile, nt, 1U, active_rows, input, weights, scales, 1.0F,
 		    [] __attribute__((always_inline)) (unsigned r) -> unsigned { return r; },
-		    [&] __attribute__((always_inline)) (unsigned cw, prims::Accumulator acc0, prims::Accumulator) {
-			    scatter_gemm_tile<Output>(sh.scratch, cw, acc0, exec.lane, nt * 8U, active_rows, output_bf16,
-			                      [&] __attribute__((always_inline)) (unsigned tok) -> model::Count {
-				                      return static_cast<model::Count>(tok) * OutRows + out_row_base + model::Count{16} * cw;
-			                      });
+		    [&] __attribute__((always_inline)) (unsigned cw, prims::Accumulator acc, prims::Accumulator) {
+			    scatter_gemm_tile_chunks(sh.scratch, cw, acc, exec.lane, nt * 8U, active_rows,
+			        [&] __attribute__((always_inline)) (unsigned tok, unsigned half_c, prims::Chunk out) {
+				        store(gemm_chunk_index<OutRows>(tok, rtile, cw, half_c), out);
+			        });
 		    });
 	}
 }
 
-/**
- * Fused row-parallel dense GEMM + direct NVLink4 peer tile push from the 16-lane `scatter_gemm_tile` epilogue:
- * eliminates both the post-GEMM 82-CTA `sync_grid` and the global reload/self-overwrite pass for all 40 attention layers.
- */
+enum class GemmOutput : unsigned char { Linear, HcZ };
+
+template<GemmOutput Output, prims::WeightTileDecoder Decoder, unsigned OutRows, unsigned InCols>
+__attribute__((device, always_inline)) inline void
+warp_specialized_dense_gemm(MegaExec& exec, prims::Bf16 const* input, prims::Chunk const* weights, float const* scales,
+                            prims::Bf16* output, unsigned active_rows, unsigned rtile) {
+	auto const reused = prims::policy<prims::Eviction::Last>();
+	dense_gemm_chunks<Decoder, OutRows, InCols>(exec, input, weights, scales, active_rows, rtile,
+	    [=] __attribute__((always_inline)) (model::Count index, prims::Chunk out) {
+		    // HC rounds the projection to BF16 before applying SiLU.
+		    if constexpr (Output == GemmOutput::HcZ) {
+			    for (auto& word : out.word) { word = qwen4::hc_z_silu({.bits = word}).bits; }
+		    }
+		    prims::store(aligned_ptr<prims::Chunk>(output) + index, out, reused);
+	    });
+}
+
 template<prims::WeightTileDecoder Decoder, unsigned InCols>
 __attribute__((device, always_inline)) inline void
 warp_specialized_dense_gemm_and_nvlink_push(MegaExec& exec, MegaParams const& params, prims::Bf16 const* input_bf16,
                                             prims::Chunk const* weights, float const* scales) {
 	using Tiles = Reduction<Sublayer::Attention>;
-	if (exec.cta >= Tiles::producers) {
-		return;
-	}
-	auto& sh = arena_as<MegaGemmShared<ActTile8x64>>(*exec.smem);
+	if (exec.cta >= Tiles::producers) { return; }
 	auto const reused = prims::policy<prims::Eviction::Last>();
-	auto* const local_base = ws_ptr<prims::Bf16>(params.workspace, mega_workspace.sublayer_local_partial);
-	auto* const peer_base = ws_ptr<prims::Bf16>(params.peer_workspace, Tiles::inbox);
-	unsigned const active_rows = params.active_rows;
-	unsigned const rtile = exec.cta, out_row_base = rtile * 64U;
-	unsigned const n_tiles = (active_rows + static_cast<unsigned>(mma_tile_n) - 1U) / static_cast<unsigned>(mma_tile_n);
-	for (unsigned nt = 0U; nt < n_tiles; ++nt) {
-		mega_tile_gemm_step<Decoder, static_cast<unsigned>(model::hidden), InCols, ActTile8x64, 1U>(
-		    exec, sh, rtile, nt, 1U, active_rows, input_bf16, weights, scales, 1.0F,
-		    [] __attribute__((always_inline)) (unsigned r) -> unsigned { return r; },
-		    [&] __attribute__((always_inline)) (unsigned cw, prims::Accumulator acc0, prims::Accumulator) {
-			    scatter_gemm_tile_chunks(sh.scratch, cw, acc0, exec.lane, nt * 8U, active_rows,
-			                             [&] __attribute__((always_inline)) (unsigned tok, unsigned half_c, prims::Chunk out_c) {
-				                             model::Count const off =
-				                                 static_cast<model::Count>(tok) * model::hidden + out_row_base + model::Count{16} * cw;
-				                             prims::nvlink::store_both(aligned_ptr<prims::Chunk>(local_base + off) + half_c,
-				                                                       aligned_ptr<prims::Chunk>(peer_base + off) + half_c, out_c, reused);
-			                             });
-		    });
-	}
+	auto* const local = ws_ptr<prims::Chunk>(params.workspace, mega_workspace.sublayer_local_partial);
+	auto* const peer = ws_ptr<prims::Chunk>(params.peer_workspace, Tiles::inbox);
+	dense_gemm_chunks<Decoder, static_cast<unsigned>(model::hidden), InCols>(exec, input_bf16, weights, scales, params.active_rows, exec.cta,
+	    [=] __attribute__((always_inline)) (model::Count index, prims::Chunk out) {
+		    prims::nvlink::store_both(local + index, peer + index, out, reused);
+	    });
+	// The last tile's CTA barrier orders every consumer warp's peer writes before the single release.
 	if (exec.tid == 0U) { Tiles::publish(exec, params); }
 }
 
