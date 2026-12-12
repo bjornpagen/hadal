@@ -1,8 +1,4 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//
-// Shared 3-plane bit-split exact BF16 `lm_head` (`hi4` + `mid4` + `lo8` + `LmHeadRowMeta` + sorted exceptions):
-// O(log E) binary-search exceptions, 0-ULP reconstruction, tiled `hi4` screening, coalesced exact dot,
-// deterministic top-K merge, NVLink4 top-K exchange, and SMEM rule-based sampling.
 #pragma once
 
 #include "prims/nvlink.h"
@@ -15,6 +11,7 @@ namespace engine::device::qwen4 {
 inline constexpr unsigned lo12_escape_nonzero = 0xfffU, lo12_escape_zero_mag = 0x7ffU;
 inline constexpr unsigned lm_head_top_k_bound = static_cast<unsigned>(sampling::top_k_bound);
 inline constexpr unsigned nvlink_top64_bytes = lm_head_top_k_bound * static_cast<unsigned>(sizeof(sampling::Candidate));
+static_assert(2U * sizeof(sampling::Candidate) == sizeof(prims::Chunk));
 static_assert(nvlink_top64_bytes == 512U && model::vocab_per_card == 124'160 && model::vocab_per_card % 32 == 0);
 
 // Masked and seeded rows have no upper bound left to check. Ties can still win by ID.
@@ -53,12 +50,11 @@ load_screen_meta(LmHeadRowMeta const& row, prims::Policy<prims::Eviction::First>
 [[nodiscard]] __attribute__((device, always_inline)) inline auto
 lookup_exception(LmHeadException const* exceptions, unsigned begin, unsigned count, unsigned col,
                  prims::Policy<prims::Eviction::First> once) -> unsigned short {
-	/* SAFETY: LmHeadException is alignas(4) and packs {col, bf16_bits} into one 32-bit word. */
-	auto const* const words = reinterpret_cast<unsigned const*>(exceptions);
 	unsigned lo = 0U, hi = count;
 	while (lo < hi) {
 		unsigned const mid = lo + (hi - lo) / 2U;
-		unsigned const packed = prims::load_constant_u32(words + begin + mid, once);
+		/* SAFETY: LmHeadException is alignas(4) and packs {col, bf16_bits} into one 32-bit word. */
+		unsigned const packed = prims::load_constant_u32(aligned_ptr<unsigned>(exceptions + begin + mid), once);
 		unsigned const c = packed & 0xffffU;
 		if (c == col) { return static_cast<unsigned short>(packed >> 16U); }
 		(c < col ? lo : hi) = (c < col ? mid + 1U : mid);
@@ -247,14 +243,12 @@ __attribute__((device, always_inline)) inline void reduce_cta_topk(sampling::Can
 /** 3-stage screened exact `lm_head` CTA pass for `[row_begin, row_end)` (`8` warps / `256` threads, FP64-sound bounds). */
 template<unsigned TopK, class ActElem, SyncPolicy Sync, class RowAllowedFn, class PenaltyFn>
 __attribute__((device, always_inline)) inline void
-screen_and_rescore_cta(LmHeadPlanes const& planes, ActElem const* h_smem, unsigned row_begin, unsigned row_end, float* approx_buf,
+screen_and_rescore_cta(LmHeadPlanes const& planes, ActElem const (&h_smem)[model::hidden], unsigned row_begin, unsigned row_end, float* approx_buf,
                        float* upper_buf, sampling::Candidate* smem_topk, sampling::Candidate* cta_topk_out, double* warp_l1, double* warp_l2,
                        unsigned tid, unsigned warp, unsigned lane, Sync& sync,
                        RowAllowedFn&& row_allowed, PenaltyFn&& penalty_fn) {
 	double norm_l1 = 0.0, norm_l2 = 0.0;
 	compute_act_norms_f64(h_smem, warp_l1, warp_l2, tid, warp, lane, sync, norm_l1, norm_l2);
-	/* SAFETY: `h_smem` points to a contiguous `model::hidden`-element row in shared memory. */
-	auto const (*h_mat)[model::hidden] = reinterpret_cast<ActElem const (*)[model::hidden]>(h_smem);
 
 	for (unsigned local_row = row_begin + warp; local_row < row_end; local_row += 8U) {
 		unsigned const global_row = planes.row_offset + local_row;
@@ -263,7 +257,7 @@ screen_and_rescore_cta(LmHeadPlanes const& planes, ActElem const* h_smem, unsign
 			continue;
 		}
 		float qsum[1];
-		hi4_tile_dot_warp<1U>(planes.hi4, h_mat, local_row, 1U, lane, qsum);
+		hi4_tile_dot_warp<1U>(planes.hi4, &h_smem, local_row, 1U, lane, qsum);
 		if (lane == 0U) {
 			float approx = padding.logit, upper = padding.logit;
 			compute_sound_screen_bounds(qsum[0], load_screen_meta(planes.row_meta[local_row], prims::policy<prims::Eviction::First>()),
@@ -321,10 +315,9 @@ nvlink_exchange_and_merge_topk_coop(sampling::Candidate* local_top, sampling::Ca
                                     unsigned* peer_flag, unsigned const* local_flag, unsigned gen, unsigned num_slots, unsigned tid) {
 	constexpr unsigned slot_chunks = static_cast<unsigned>(TopK * sizeof(sampling::Candidate) / sizeof(prims::Chunk));
 	static_assert(TopK * sizeof(sampling::Candidate) % sizeof(prims::Chunk) == 0U);
-	auto* const loc_chunks = aligned_ptr<prims::Chunk>(local_top);
 	// Only proposed positions have candidates to send.
 	if (tid < num_slots * slot_chunks) {
-		prims::store_peer(remote_peer + tid, prims::load(loc_chunks + tid, prims::policy<prims::Eviction::Last>()));
+		prims::store_peer(remote_peer + tid, prims::load(aligned_ptr<prims::Chunk>(local_top + Count{2} * tid), prims::policy<prims::Eviction::Last>()));
 	}
 	prims::sync_block();
 	if (tid == 0U) {
@@ -344,7 +337,7 @@ merge_top64_on_sampler(model::Card card, unsigned lane, sampling::Candidate cons
                        unsigned* flag, unsigned generation, sampling::Candidate* merged) {
 	static_assert(nvlink_top64_bytes == 32U * sizeof(prims::Chunk));
 	if (card == model::Card::One) {
-		prims::store_peer(aligned_ptr<prims::Chunk>(inbox) + lane, aligned_ptr<prims::Chunk>(local_smem)[lane]);
+		prims::store_peer(aligned_ptr<prims::Chunk>(inbox + Count{2} * lane), prims::load_shared(prims::shared_address(local_smem + Count{2} * lane)));
 		prims::sync_warp();
 		if (lane == 0U) { [[maybe_unused]] auto const sent = prims::nvlink::publish_ready(flag, generation); }
 	} else if (lane == 0U) {

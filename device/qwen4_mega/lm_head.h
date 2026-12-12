@@ -30,15 +30,18 @@ token_presence_penalty(MegaParams const& params, unsigned row, unsigned slot, un
 /** 4-row-tiled 3-plane screened exact TP2 `lm_head`, 512 B NVLink4 top-64 push, and SMEM verification & sampling. */
 __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaExec& exec, MegaParams const& params) {
 	constexpr unsigned row_tile = lm_head_row_tile, top_k = static_cast<unsigned>(lm_head_top_k);
+	constexpr unsigned warps = static_cast<unsigned>(prims::warps(mega_budget));
+	static_assert(warps == 8U && row_tile >= 2U && persistent_ctas >= warps);
 	struct LmHeadShared {
 		alignas(128) float h[row_tile][model::hidden];
-		double norm_l1_warp[8], norm_l2_warp[8];
-		sampling::Candidate warp_top64[row_tile][8][lm_head_top_k], cta_top64[lm_head_top_k], tmp_top64[lm_head_top_k];
+		double norm_l1_warp[warps], norm_l2_warp[warps];
+		sampling::Candidate warp_top64[row_tile][warps * top_k], cta_top64[lm_head_top_k], tmp_top64[lm_head_top_k];
 		sampling::Survivors target_surv, draft_surv, residual_surv;
 		sampling::Rule rule_smem;
 		double norm_l1[row_tile], norm_l2[row_tile];
 	};
 	auto& sh = arena_as<LmHeadShared>(*exec.smem);
+	model::Count const warp_base = static_cast<model::Count>(exec.warp) * top_k;
 	auto const [once, reused] = qwen4::policies();
 
 	LmHeadWeights const& w = params.weights->lm_head;
@@ -56,30 +59,30 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 	auto publish_tile_to_grid = [&] __attribute__((always_inline)) (unsigned base, unsigned nb) {
 		if (exec.tid == 0U) {
 			for (unsigned b = 0U; b < nb; ++b) {
-				qwen4::reduce_cta_topk<top_k>(sh.cta_top64, sh.tmp_top64, &sh.warp_top64[b][0][0], 8U);
+				qwen4::reduce_cta_topk<top_k>(sh.cta_top64, sh.tmp_top64, sh.warp_top64[b], warps);
 				sampling::Candidate* const dst = cta_top64_buf + (static_cast<model::Count>(exec.cta) * model::max_verify_rows + base + b) * lm_head_top_k;
 				for (unsigned i = 0U; i < top_k; ++i) { dst[i] = sh.cta_top64[i]; }
 			}
 		}
 		exec.sync_grid(params.workspace);
 	};
-	// Parallel 8-warp CTA-0 tree merge over all 82 CTAs; `ranks_before` is a strict total order on unique token IDs.
+	// Each warp needs two disjoint rows for its strided merge before thread zero consumes the first.
 	auto reduce_all_ctas_row = [&] __attribute__((always_inline)) (unsigned row) {
 		if (exec.lane == 0U) {
 			constexpr model::Count stride = model::max_verify_rows * lm_head_top_k;
-			qwen4::reduce_cta_topk_strided<top_k>(sh.warp_top64[0][exec.warp], sh.warp_top64[1][exec.warp],
+			qwen4::reduce_cta_topk_strided<top_k>(sh.warp_top64[0] + warp_base, sh.warp_top64[1] + warp_base,
 			                                      cta_top64_buf + (static_cast<model::Count>(exec.warp) * model::max_verify_rows + row) * lm_head_top_k,
-			                                      (static_cast<unsigned>(persistent_ctas) - exec.warp + 7U) / 8U, 8 * stride);
+			                                      (static_cast<unsigned>(persistent_ctas) - exec.warp + warps - 1U) / warps, warps * stride);
 		}
 		exec.sync_cta();
-		if (exec.tid == 0U) { qwen4::reduce_cta_topk<top_k>(sh.cta_top64, sh.tmp_top64, &sh.warp_top64[0][0][0], 8U); }
+		if (exec.tid == 0U) { qwen4::reduce_cta_topk<top_k>(sh.cta_top64, sh.tmp_top64, sh.warp_top64[0], warps); }
 		exec.sync_cta();
 	};
 	auto score_exact = [&] __attribute__((always_inline)) (unsigned b, unsigned row, unsigned slot, unsigned local_r, unsigned global_tok) -> float {
 		return qwen4::exact_row_dot_warp(planes, sh.h[b], local_r, exec.lane) - token_presence_penalty(params, row, slot, local_r, global_tok);
 	};
 
-	unsigned const total_warps = static_cast<unsigned>(persistent_ctas) * 8U, global_warp = exec.cta * 8U + exec.warp;
+	unsigned const total_warps = static_cast<unsigned>(persistent_ctas) * warps, global_warp = exec.cta * warps + exec.warp;
 	bool const use_screened_fast = params.grammar_mask == nullptr;
 
 	// Other CTAs can publish the next tile while CTA 0 is still reducing this one. Keep full row offsets.
@@ -92,7 +95,7 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 			qwen4::unpack_chunk_only(prims::load(aligned_ptr<prims::Chunk>(h_final + static_cast<model::Count>(row) * model::hidden) + exec.tid, reused), hv);
 #pragma unroll
 			for (unsigned i = 0U; i < 8U; ++i) { sh.h[b][exec.tid * 8U + i] = hv[i]; }
-			for (unsigned i = exec.lane; i < top_k; i += 32U) { sh.warp_top64[b][exec.warp][i] = qwen4::padding; }
+			for (unsigned i = exec.lane; i < top_k; i += 32U) { sh.warp_top64[b][warp_base + i] = qwen4::padding; }
 			exec.sync_cta();
 			if (use_screened_fast) {
 				double l1 = 0.0, l2 = 0.0;
@@ -123,7 +126,7 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 						qwen4::compute_sound_screen_bounds(qsum[b], meta, sh.norm_l1[b], sh.norm_l2[b],
 						                                   token_presence_penalty(params, row, params.row_slots[row], local_r, global_tok), approx, upper);
 						row_upper[b * model::vocab_per_card + local_r] = upper;
-						qwen4::insert_topk_sorted<top_k>(sh.warp_top64[b][exec.warp], {.logit = approx, .id = static_cast<int>(local_r)});
+						qwen4::insert_topk_sorted<top_k>(sh.warp_top64[b] + warp_base, {.logit = approx, .id = static_cast<int>(local_r)});
 					}
 				}
 			}
@@ -135,7 +138,7 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 					unsigned const row = base + b, slot = params.row_slots[row];
 					reduce_all_ctas_row(row);
 					float min_seed = __builtin_inff();
-					for (unsigned s_idx = exec.warp; s_idx < top_k; s_idx += 8U) {
+					for (unsigned s_idx = exec.warp; s_idx < top_k; s_idx += warps) {
 						if (int const sr = sh.cta_top64[s_idx].id; sr >= 0 && static_cast<unsigned>(sr) < static_cast<unsigned>(model::vocab_per_card)) {
 							float const exact_l = score_exact(b, row, slot, static_cast<unsigned>(sr), card_vocab_base + static_cast<unsigned>(sr));
 							if (exec.lane == 0U) { min_seed = __builtin_fminf(min_seed, exact_l); }
@@ -146,7 +149,7 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 					if (exec.tid == 0U) {
 						float tau = __builtin_inff();
 #pragma unroll
-						for (unsigned wi = 0U; wi < 8U; ++wi) { tau = __builtin_fminf(tau, static_cast<float>(sh.norm_l1_warp[wi])); }
+						for (unsigned wi = 0U; wi < warps; ++wi) { tau = __builtin_fminf(tau, static_cast<float>(sh.norm_l1_warp[wi])); }
 						threshold_buf[b] = tau;
 					}
 					exec.sync_cta();
@@ -158,13 +161,13 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 				unsigned const row = base + b, slot = params.row_slots[row];
 				float const* const upper_row = row_upper + b * model::vocab_per_card;
 				float const tau = threshold_buf[b];
-				for (unsigned i = exec.lane; i < top_k; i += 32U) { sh.warp_top64[b][exec.warp][i] = qwen4::padding; }
+				for (unsigned i = exec.lane; i < top_k; i += 32U) { sh.warp_top64[b][warp_base + i] = qwen4::padding; }
 				exec.sync_cta();
 				for (unsigned local_r = global_warp; local_r < static_cast<unsigned>(model::vocab_per_card); local_r += total_warps) {
 					unsigned const global_tok = card_vocab_base + local_r;
 					if (upper_row[local_r] < tau || global_tok >= static_cast<unsigned>(model::sampled_vocabulary)) { continue; }
 					float const exact_logit = score_exact(b, row, slot, local_r, global_tok);
-					if (exec.lane == 0U) { qwen4::insert_topk_sorted<top_k>(sh.warp_top64[b][exec.warp], {.logit = exact_logit, .id = static_cast<int>(global_tok)}); }
+					if (exec.lane == 0U) { qwen4::insert_topk_sorted<top_k>(sh.warp_top64[b] + warp_base, {.logit = exact_logit, .id = static_cast<int>(global_tok)}); }
 				}
 				exec.sync_cta();
 			}
@@ -177,7 +180,7 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 						unsigned const local_r = g * 32U + static_cast<unsigned>(__builtin_ctz(m)), global_tok = card_vocab_base + local_r;
 						if (global_tok >= static_cast<unsigned>(model::sampled_vocabulary)) { continue; }
 						float const exact_logit = score_exact(b, row, slot, local_r, global_tok);
-						if (exec.lane == 0U) { qwen4::insert_topk_sorted<top_k>(sh.warp_top64[b][exec.warp], {.logit = exact_logit, .id = static_cast<int>(global_tok)}); }
+						if (exec.lane == 0U) { qwen4::insert_topk_sorted<top_k>(sh.warp_top64[b] + warp_base, {.logit = exact_logit, .id = static_cast<int>(global_tok)}); }
 					}
 				}
 				exec.sync_cta();

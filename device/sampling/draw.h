@@ -30,14 +30,14 @@ inline constexpr int warp_lanes = 32;
 // @limitKind derived: 2 * warp_lanes = 64 candidates (512 B per row NVLink4 merge).
 inline constexpr int top_k_bound = 2 * warp_lanes;
 
-static_assert(top_k_bound == 64 && top_k_bound * static_cast<int>(sizeof(float) + sizeof(int)) == 512,
-              "top_k_bound is 64 candidates = 512 B per row across NVLink4");
-
-/** One vocabulary entry: its fp32 logit and token id. */
-struct Candidate {
+// Each move in the top-k merge carries a logit and its token ID together.
+struct alignas(8) Candidate {
 	float logit;
 	int id;
 };
+
+static_assert(top_k_bound == 64 && top_k_bound * sizeof(Candidate) == 512,
+              "top_k_bound is 64 candidates = 512 B per row across NVLink4");
 
 /** The one total order on candidates: higher logit first, and on equal logits the lower token id first. */
 [[nodiscard]] constexpr auto ranks_before(Candidate a, Candidate b) -> bool {
