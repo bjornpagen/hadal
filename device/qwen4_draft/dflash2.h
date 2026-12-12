@@ -170,40 +170,44 @@ df2_splitk_block_attention(Dflash2DraftShared& smem, prims::Bf16 const* q_global
                            Df2AttnRing::Producer& ap_cur, Df2AttnRing::Consumer& ac_cur) {
 	unsigned const kv_h = cta >> 5U, split = cta & 31U;
 	unsigned const tid = prims::thread_in_block(), warp = prims::warp_in_block(), ln = prims::lane();
+	static_assert(prims::warps(df2_draft_budget) == model::df2_block_size && df2_gqa_group <= prims::sm86.warp_threads);
+	constexpr float attn_scale_log2 = 0.0883883476F * prims::sfu::log2_e;
+	constexpr float masked = -prims::math::infinity, no_mass = 0.0F;
+	unsigned const num_tiles = split == 0U ? 9U : 8U, split_key_start = split * static_cast<unsigned>(df2_keys_per_split);
+	auto const first_head = [=](unsigned tok) { return (split * model::df2_block_size + tok) * model::df2_q_heads + kv_h * df2_gqa_group; };
+	// The fixed-order merge still reads every split. Split zero also holds the causal block.
+	if (split != 0U && split_key_start >= valid_ring) {
+		if (ln < df2_gqa_group) { split_lse[2U * (first_head(warp) + ln)] = masked; split_lse[2U * (first_head(warp) + ln) + 1U] = no_mass; }
+		for (unsigned d = ln; d < df2_gqa_group * model::df2_head_dim; d += 32U) { split_out[first_head(warp) * model::df2_head_dim + d] = no_mass; }
+		return;
+	}
 	auto const [once, reused] = qwen4::policies();
-
 	prims::SharedAddress const q_base_addr = prims::shared_address(smem.q_tile);
 	for (unsigned idx = tid; idx < 64U * 16U; idx += 256U) {
 		unsigned const qr = idx >> 4U, qc = idx & 15U;
-		Count const src_elem =
-		    (static_cast<Count>(qr & 7U) * model::df2_q_heads + static_cast<Count>(kv_h) * df2_gqa_group + (qr >> 3U)) *
-		        model::df2_head_dim +
-		    static_cast<Count>(qc) * 8U;
+		Count const head = (qr & 7U) * model::df2_q_heads + kv_h * df2_gqa_group + (qr >> 3U);
 		prims::copy_async<prims::Prefetch::None>(
 		    q_base_addr.plus(static_cast<unsigned>(Df2QSwizzle::offset(static_cast<int>(qr), static_cast<int>(qc)))),
-		    aligned_ptr<prims::Chunk>(q_global + src_elem), reused);
+		    qwen4::vector_at<prims::Chunk>(q_global + head * model::df2_head_dim, qc), reused);
 	}
 	prims::commit_copies();
 	prims::wait_copies<0>();
 	prims::sync_block();
 
-	unsigned const num_tiles = split == 0U ? 9U : 8U, split_key_start = split * static_cast<unsigned>(df2_keys_per_split);
-	constexpr float attn_scale_log2 = 0.0883883476F * prims::sfu::log2_e;
 	if (Df2Producers::holds(warp)) {
 		unsigned const ptid = Df2Producers::rank(warp) * 32U + ln, row = ptid >> 4U, chunk = ptid & 15U;
+		Count const kv_col = kv_h * model::df2_head_dim + Count{chunk} * 8U;
 		unsigned const dst_off = static_cast<unsigned>(Df2KvSwizzle::offset(static_cast<int>(row), static_cast<int>(chunk)));
 		for (unsigned tile = 0U; tile < num_tiles; ++tile) {
 			auto wt = ring.acquire_write(prims::move(ap_cur), prims::block_backoff);
 			prims::SharedAddress const k_dst = prims::shared_address(smem.k_stage[wt.stage()]);
 			prims::SharedAddress const v_dst = prims::shared_address(smem.v_stage[wt.stage()]);
-			if (split == 0U && tile == 8U) {
-				Count const elem = (static_cast<Count>(row) * model::df2_kv_heads + kv_h) * model::df2_head_dim + static_cast<Count>(chunk) * 8U;
+			if (tile == 8U) {
+				Count const elem = row * df2_kv_dim + kv_col;
 				prims::copy_async<prims::Prefetch::None>(k_dst.plus(dst_off), aligned_ptr<prims::Chunk>(k_blk_global + elem), reused);
 				prims::copy_async<prims::Prefetch::None>(v_dst.plus(dst_off), aligned_ptr<prims::Chunk>(v_blk_global + elem), reused);
 			} else if (unsigned const lk = split_key_start + tile * 8U + row; lk < valid_ring) {
-				Count const elem = (static_cast<Count>(SlidingWindowRing::slot_of(ring_base + lk)) * model::df2_kv_heads + kv_h) *
-				                       model::df2_head_dim +
-				                   static_cast<Count>(chunk) * 8U;
+				Count const elem = SlidingWindowRing::slot_of(ring_base + lk) * df2_kv_dim + kv_col;
 				prims::copy_async<prims::Prefetch::Chunk256>(k_dst.plus(dst_off), aligned_ptr<prims::Chunk>(kv_ring_k_layer + elem), once);
 				prims::copy_async<prims::Prefetch::Chunk256>(v_dst.plus(dst_off), aligned_ptr<prims::Chunk>(kv_ring_v_layer + elem), once);
 			} else {
@@ -215,15 +219,13 @@ df2_splitk_block_attention(Dflash2DraftShared& smem, prims::Bf16 const* q_global
 		}
 	} else {
 		unsigned const q_row_base = Df2Consumers::rank(warp) * 16U, g = ln >> 2U, t = ln & 3U;
-		prims::Accumulator o_acc[16];
-		qwen4::zero_accs(o_acc);
-		float row_max_top = -prims::math::infinity, row_max_bot = -prims::math::infinity, row_sum_top = 0.0F, row_sum_bot = 0.0F;
+		prims::Accumulator o_acc[16]{};
+		float row_max_top = masked, row_max_bot = masked, row_sum_top = no_mass, row_sum_bot = no_mass;
 		for (unsigned tile = 0U; tile < num_tiles; ++tile) {
 			auto rt = ring.acquire_read(prims::move(ac_cur), prims::block_backoff);
 			prims::SharedAddress const k_base = prims::shared_address(smem.k_stage[rt.stage()]), v_base = prims::shared_address(smem.v_stage[rt.stage()]);
-			bool const is_block_tile = (split == 0U && tile == 8U);
 
-			prims::Accumulator s_acc = {.reg = {0.0F, 0.0F, 0.0F, 0.0F}};
+			prims::Accumulator s_acc{};
 			for (unsigned ds = 0U; ds < 8U; ++ds) {
 				prims::AFragment const qf = prims::ldmatrix_a<Df2QSwizzle, prims::fragment::Transpose::Plain>(
 				    q_base_addr, static_cast<int>(q_row_base), static_cast<int>(ds * 16U), ln);
@@ -234,8 +236,8 @@ df2_splitk_block_attention(Dflash2DraftShared& smem, prims::Bf16 const* q_global
 			// The two MMA rows belong to adjacent heads at the same token in the eight-token causal block.
 			auto score = [&] __attribute__((always_inline)) (unsigned i) {
 				unsigned const key = 2U * t + (i & 1U);
-				bool const live = is_block_tile ? key <= g : split_key_start + tile * 8U + key < valid_ring;
-				return live ? s_acc.reg[i] * attn_scale_log2 : -prims::math::infinity;
+				bool const live = tile == 8U ? key <= g : split_key_start + tile * 8U + key < valid_ring;
+				return live ? s_acc.reg[i] * attn_scale_log2 : masked;
 			};
 			float const s0 = score(0), s1 = score(1), s2 = score(2), s3 = score(3);
 			float const new_max_top = __builtin_fmaxf(row_max_top, qwen4::quad_max(__builtin_fmaxf(s0, s1)));
@@ -262,8 +264,7 @@ df2_splitk_block_attention(Dflash2DraftShared& smem, prims::Bf16 const* q_global
 			ac_cur = ring.release_drained_warp(prims::move(rt), ln);
 		}
 
-		Count const out_top = (static_cast<Count>(split) * model::df2_block_size + g) * model::df2_q_heads +
-		                      static_cast<Count>(kv_h) * df2_gqa_group + (q_row_base >> 3U);
+		Count const out_top = first_head(g) + (q_row_base >> 3U);
 		Count const out_bot = out_top + 1U;
 		if (t == 0U) {
 			split_lse[out_top * 2U] = row_max_top; split_lse[out_top * 2U + 1U] = row_sum_top;
@@ -282,15 +283,13 @@ df2_splitk_block_attention(Dflash2DraftShared& smem, prims::Bf16 const* q_global
 __attribute__((device, always_inline)) inline void df2_splitk_reduce_cta(float const* split_out, float const* split_lse,
                                                                          prims::Bf16* out_bf16, unsigned cta) {
 	unsigned const tid = prims::thread_in_block(), dim = tid & 127U, pair = (cta & 31U) * 2U + (tid >> 7U);
-	unsigned const tok = pair >> 3U, q_head = (cta >> 5U) * static_cast<unsigned>(df2_gqa_group) + (pair & 7U);
-	auto slot_idx = [&] __attribute__((always_inline)) (unsigned s) -> Count {
-		return (static_cast<Count>(s) * model::df2_block_size + tok) * model::df2_q_heads + q_head;
-	};
+	Count const head = (pair >> 3U) * model::df2_q_heads + (cta >> 5U) * df2_gqa_group + (pair & 7U);
+	auto const slot_idx = [=] __attribute__((always_inline)) (unsigned s) { return s * model::df2_block_size * model::df2_q_heads + head; };
 	float const merged = qwen4::split_kv_online_merge<static_cast<unsigned>(df2_split_k_splits)>(
 	    [&] __attribute__((always_inline)) (unsigned s) -> float { return split_lse[slot_idx(s) * 2U]; },
 	    [&] __attribute__((always_inline)) (unsigned s) -> float { return split_lse[slot_idx(s) * 2U + 1U]; },
 	    [&] __attribute__((always_inline)) (unsigned s) -> float { return split_out[slot_idx(s) * model::df2_head_dim + dim]; });
-	out_bf16[(static_cast<Count>(tok) * model::df2_q_heads + q_head) * model::df2_head_dim + dim] = prims::round_to_bf16(merged);
+	out_bf16[head * model::df2_head_dim + dim] = prims::round_to_bf16(merged);
 }
 
 /** Target `mix` tap fusion and W=2,048 sliding-window KV ring injection across all 5 DFlash2 layers. */
