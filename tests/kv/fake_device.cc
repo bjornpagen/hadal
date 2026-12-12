@@ -88,11 +88,12 @@ public:
 			    std::ranges::copy(std::span{*source}.first(copy.positions), cells.begin());
 			    block(copy.target) = std::move(cells);
 		    },
-		    [&](kv::SetTableEntry const& set) {
-			    if (set.entry >= G.table_blocks || set.block >= G.pool_blocks) {
-				    return violation(std::format("table entry {} names block {}", set.entry, set.block));
+		    [&](kv::SetTableRows const& set) {
+			    auto row = set.first;
+			    for (auto const id : set.blocks) {
+				    if (row >= G.table_blocks || id >= G.pool_blocks) { return violation(std::format("table entry {} names block {}", row, id)); }
+				    tables_[set.slot.index()][row++] = id;
 			    }
-			    tables_[set.slot.index()][set.entry] = set.block;
 		    },
 		    [&](kv::SaveSnapshot const& save) {
 			    if (save.state_blocks.size() != G.snapshot_blocks) {

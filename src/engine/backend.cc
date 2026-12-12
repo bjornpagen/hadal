@@ -71,15 +71,11 @@ export inline constexpr std::size_t verified_kernels_per_card =
 export inline constexpr int required_cuda_driver_version = 13030;
 export inline constexpr std::uint32_t nvlink_links_per_card = 4;
 
-export inline constexpr std::size_t max_batched_table_entries = 4096;
-
 // The variable inputs mirror their device offsets. Both ranks read the same table entries and decode packet.
 export struct HostControls {
 	static constexpr auto bytes_per_card = device_state_layout.mega_weights - device_state_layout.token_ids;
-	static constexpr auto table_offset = model::cards * bytes_per_card;
-	static constexpr auto decode_offset = table_offset + max_batched_table_entries * sizeof(kv::BlockIndex);
+	static constexpr auto decode_offset = model::cards * bytes_per_card;
 	std::array<std::array<std::byte, bytes_per_card>, model::cards> staging;
-	std::array<kv::BlockIndex, max_batched_table_entries> table;
 	DecodeControl decode;
 };
 static_assert(sizeof(HostControls) == HostControls::decode_offset + sizeof(DecodeControl));
@@ -990,9 +986,7 @@ export struct CudaBackend {
 
 	/** Executes all 7 `kv::Command` variants on BOTH cards via VMM DMA/memset, then orders compute behind transfer streams. */
 	[[nodiscard]] auto apply_kv(DeviceHardware& hw, std::span<kv::Command const> ops) const -> core::Result<void, EngineError> {
-		if (ops.empty()) {
-			return {};
-		}
+		if (ops.empty()) { return {}; }
 		auto const& lay = hw.kv_layout;
 		constexpr auto vec_bytes = model::qsa_head_dim * sizeof(std::uint16_t);
 		auto const layer_kv_bytes = 2 * model::kv_block_tokens * vec_bytes;
@@ -1002,6 +996,7 @@ export struct CudaBackend {
 
 		auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
 		auto const drain = [&] { return wait_streams(hw, hw.transfer_streams, deadline, "apply_kv"); };
+		static_assert(2 * model::slots * model::kv_table_blocks * sizeof(kv::BlockIndex) <= HostControls::bytes_per_card);
 		auto table_cursor = std::size_t{0};
 		// Each card owns disjoint bytes and issues every read and reuse on the same ordered transfer stream.
 		auto const transfer = [&](auto const& cmd, HostBlockDir direction) -> core::Result<void, EngineError> {
@@ -1080,17 +1075,20 @@ export struct CudaBackend {
 					    return {};
 				    });
 			    },
-			    [&](kv::SetTableEntry const& cmd) -> core::Result<void, EngineError> {
-				    if (table_cursor >= max_batched_table_entries) {
+			    [&](kv::SetTableRows const& cmd) -> core::Result<void, EngineError> {
+				    auto const data = std::as_bytes(std::span{cmd.blocks});
+				    // Permanently retired pages can force another admission pass before a cycle fits.
+				    if (table_cursor + data.size() > HostControls::bytes_per_card) {
 					    if (auto const waited = drain(); !waited) { return waited; }
 					    table_cursor = 0;
 				    }
-				    auto const table_off = (cmd.slot.index() * model::kv_table_blocks + cmd.entry) * sizeof(cmd.block);
-				    auto const stage_off = HostControls::table_offset + table_cursor * sizeof(cmd.block);
-				    hw.host_control_slab.host().front().table[table_cursor++] = cmd.block;
+				    auto const stage_off = std::exchange(table_cursor, table_cursor + data.size());
+				    auto const table_off = (cmd.slot.index() * model::kv_table_blocks + cmd.first) * sizeof(kv::BlockIndex);
+				    auto const host = hw.host_control_slab.host();
+				    std::ranges::copy(data, std::span{host.front().staging.front()}.subspan(stage_off, data.size()).begin());
 				    return both_cards([&](std::size_t c) {
 					    return hw.contexts[c].copy_htod_vmm(hw.transfer_streams[c], hw.state_slabs[c], device_state_layout.block_tables + table_off,
-					                                        hw.host_control_slab, stage_off, sizeof(cmd.block)).transform_error(from_device_error);
+					                                        hw.host_control_slab, stage_off, data.size()).transform_error(from_device_error);
 				    });
 			    },
 			    [&](kv::SaveSnapshot const& cmd) -> core::Result<void, EngineError> {

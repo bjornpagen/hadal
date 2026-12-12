@@ -787,9 +787,8 @@ auto cuda_backend_apply_kv_all_seven_commands(t::Context& ctx) -> void {
 			ctx.expect(itail && (*itail)[0] == std::byte{0}, "CopyPrefix zeroed IdxK suffix");
 		}
 
-		// 3. `SetTableEntry(slot=2, entry=7, block=515)` writes 515 to `block_tables` on BOTH cards!
-		auto const tbl_cmd = std::array<kv::Command, 1>{kv::SetTableEntry{.slot = kv::Slot::at(2), .entry = 7, .block = 515}};
-		ctx.expect(cuda.apply_kv(hw, tbl_cmd).has_value(), "SetTableEntry applied");
+		auto const tbl_cmd = std::array<kv::Command, 1>{kv::SetTableRows{.slot = kv::Slot::at(2), .first = 7, .blocks = {515}}};
+		ctx.expect(cuda.apply_kv(hw, tbl_cmd).has_value(), "SetTableRows applied");
 		for (auto c = std::size_t{0}; c < model::cards; ++c) {
 			auto const off = ((2 * model::kv_table_blocks) + 7) * sizeof(std::uint32_t);
 			auto const raw = fake.read_vmm(hw.state_slabs[c].address() + eng::device_state_layout.block_tables + off, 4);

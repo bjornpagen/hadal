@@ -148,7 +148,7 @@ export [[nodiscard]] auto build_token_logprob(tokenizer::Tokenizer const& tokeni
 /** Minimal `kv::Device` collector capturing geometry-independent `kv::Command` ops directly. */
 struct KvCollector {
 	std::vector<kv::Command> ops;
-	auto apply(kv::Command const& command) -> void { ops.push_back(command); }
+	auto apply(kv::Command command) -> void { ops.push_back(std::move(command)); }
 };
 
 static_assert(kv::Device<KvCollector>);

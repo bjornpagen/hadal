@@ -185,6 +185,7 @@ public:
 		for (auto const& extend : extends) {
 			auto& blocks = tables_[extend.slot.index()];
 			auto const want = model::divide_up(extend.until, G.block_tokens);
+			auto first = blocks.size;
 			for (auto idx = extend.length / G.block_tokens; idx < std::min(blocks.size, want); ++idx) {
 				auto const shared = blocks.entries[idx];
 				auto const holders = kv(shared).references;
@@ -198,14 +199,16 @@ public:
 				    .positions = extend.length - std::min(extend.length, idx * G.block_tokens),
 				}});
 				remove(shared, Holder::Table);
-				place(device, extend.slot, idx, copy);
+				blocks.entries[idx] = copy;
+				first = std::min(first, idx);
 			}
 			for (auto idx = blocks.size; idx < want; ++idx) {
 				auto const fresh = allocate_kv({.tables = 1, .held = 0});
 				device.apply(Command{ZeroBlock{.block = index_of(fresh)}});
-				place(device, extend.slot, idx, fresh);
+				blocks.entries[idx] = fresh;
 			}
 			blocks.size = std::max(blocks.size, want);
+			publish(device, extend.slot, first, want);
 		}
 		return {};
 	}
@@ -222,11 +225,11 @@ public:
 	auto attach(D& device, Slot slot, std::span<BlockHandle const> prefix) -> void {
 		auto& blocks = tables_[slot.index()];
 		core::invariant(blocks.size == 0 && prefix.size() <= G.table_blocks);
-		for (auto const [idx, block] : std::views::enumerate(prefix)) {
+		for (auto const block : prefix) {
 			add(block, Holder::Table);
-			place(device, slot, core::narrow<Count>(idx), block);
+			blocks.entries[blocks.size++] = block;
 		}
-		blocks.size = prefix.size();
+		publish(device, slot, 0, blocks.size);
 	}
 
 	template<Device D>
@@ -279,14 +282,9 @@ public:
 		core::invariant(record.has_value() && kv_blocks.size() == record->state.kv_blocks(G.block_tokens));
 		auto const host_handle = slab.template reserve<G>(record->state);
 		if (!host_handle) { return std::unexpected(host_handle.error()); }
-		auto kv_indices = std::vector<BlockIndex>{};
-		kv_indices.reserve(kv_blocks.size());
-		for (auto const block : kv_blocks) {
-			std::ignore = kv(block);
-			kv_indices.push_back(index_of(block));
-		}
+		auto const kv_index = [&](BlockHandle block) { std::ignore = kv(block); return index_of(block); };
 		device.apply(Command{ParkSnapshot{
-		    .kv_blocks = std::move(kv_indices),
+		    .kv_blocks = kv_blocks | std::views::transform(kv_index) | std::ranges::to<std::vector>(),
 		    .state_blocks = indices_vec(record->parts),
 		    .host_slot = slab.try_get(*host_handle)->slot,
 		    .state = record->state,
@@ -310,11 +308,10 @@ public:
 		for (auto block = Count{0}; block < kv_count; ++block) {
 			kv_handles.push_back(allocate_kv({.tables = 0, .held = 1}));
 		}
-		auto kv_indices = kv_handles | std::views::transform(index_of) | std::ranges::to<std::vector>();
 		auto [snapshot, state_blocks] = allocate_snapshot(info->state);
 		device.apply(Command{RestoreSnapshot{
 		    .host_slot = info->slot,
-		    .kv_blocks = std::move(kv_indices),
+		    .kv_blocks = indices_vec(kv_handles),
 		    .state_blocks = std::move(state_blocks),
 		    .state = info->state,
 		}});
@@ -337,7 +334,7 @@ private:
 		return result;
 	}
 
-	[[nodiscard]] static auto indices_vec(std::array<BlockHandle, G.snapshot_blocks> const& parts) -> std::vector<BlockIndex> {
+	[[nodiscard]] static auto indices_vec(std::span<BlockHandle const> parts) -> std::vector<BlockIndex> {
 		return parts | std::views::transform(index_of) | std::ranges::to<std::vector>();
 	}
 
@@ -385,9 +382,11 @@ private:
 	}
 
 	template<Device D>
-	auto place(D& device, Slot slot, Count entry_idx, BlockHandle block) -> void {
-		tables_[slot.index()].entries[entry_idx] = block;
-		device.apply(Command{SetTableEntry{.slot = slot, .entry = entry_idx, .block = index_of(block)}});
+	auto publish(D& device, Slot slot, Count first, Count end) const -> void {
+		// An unchanged speculative reservation needs no transfer.
+		if (first >= end) { return; }
+		auto const rows = std::span{tables_[slot.index()].entries}.subspan(first, end - first);
+		device.apply(Command{SetTableRows{.slot = slot, .first = first, .blocks = indices_vec(rows)}});
 	}
 
 	auto touch_ref(BlockHandle block, Holder holder, auto mutate) -> void {

@@ -19,11 +19,11 @@ export struct CopyPrefix {
 	Count positions;
 };
 
-/** Points entry `entry` of `slot`'s device block table at `block`. */
-export struct SetTableEntry {
+/** Publishes a contiguous range after its pages are ready on each card's transfer stream. */
+export struct SetTableRows {
 	Slot slot;
-	Count entry;
-	BlockIndex block;
+	Count first;
+	std::vector<BlockIndex> blocks;
 };
 
 /** Atomically saves `slot`'s 4-state session state into `state_blocks`. */
@@ -57,7 +57,7 @@ export struct RestoreSnapshot {
 };
 
 /** Geometry-independent pool command sequence applied in order before any kernel reads touched blocks or tables. */
-export using Command = std::variant<ZeroBlock, CopyPrefix, SetTableEntry, SaveSnapshot, LoadSnapshot, ParkSnapshot, RestoreSnapshot>;
+export using Command = std::variant<ZeroBlock, CopyPrefix, SetTableRows, SaveSnapshot, LoadSnapshot, ParkSnapshot, RestoreSnapshot>;
 
 /** A device the pool can drive: it accepts the pool's commands in order. */
 export template<class D>
