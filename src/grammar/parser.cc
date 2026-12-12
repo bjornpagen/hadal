@@ -284,7 +284,7 @@ template<class T>
 [[nodiscard]] auto slice(std::vector<T> const& s, SpanRange r) -> std::span<T const> { return std::span{s}.subspan(r.begin, r.end - r.begin); }
 
 enum class Scan : std::uint8_t { Greedy, Lazy, Close };
-struct ScanKey { LexerState lexer; Scan scan; std::uint64_t kept; [[nodiscard]] constexpr auto operator==(ScanKey const&) const -> bool = default; };
+struct ScanKey { LexerState lexer; Scan scan; [[nodiscard]] constexpr auto operator==(ScanKey const&) const -> bool = default; };
 enum class Completion : std::uint8_t { Open, Complete };
 enum class Boundary : std::uint8_t { Between, Inside };
 enum class Health : std::uint8_t { Within, RowTooLarge };
@@ -337,7 +337,7 @@ public:
 	[[nodiscard]] auto begin(Grammar const& grammar) -> Position {
 		rows_.clear(); items_.clear(); waits_.clear(); leos_.clear(); scanned_lexemes_.clear();
 		peak_row_items_ = 0;
-		return between(compute(grammar, std::nullopt, {.lexer = dead_lexer, .scan = Scan::Greedy, .kept = ~std::uint64_t{0}}, {}, std::nullopt, 0), 0);
+		return between(compute(grammar, std::nullopt, {.lexer = dead_lexer, .scan = Scan::Greedy}, {}, std::nullopt, 0), 0);
 	}
 
 	[[nodiscard]] auto advance(Grammar const& grammar, Position const& from, std::uint8_t byte) -> std::optional<Position> {
@@ -349,9 +349,9 @@ public:
 		auto source = from.boundary;
 		if (next == dead_lexer) {
 			auto const& info = lexer_.info(from.lexer);
-			auto const [ending, kept] = greedy_ending(grammar, from.lexer, from.units);
+			auto const ending = greedy_ending(grammar, from.lexer, from.units);
 			if (ending.empty()) { return from.rollback.accept ? rollback_and_replay(grammar, from, *from.rollback.accept, byte) : std::nullopt; }
-			top = push(grammar, top, {.lexer = from.lexer, .scan = Scan::Greedy, .kept = kept}, ending, info.guard, from.byte_offset) + 1;
+			top = push(grammar, top, {.lexer = from.lexer, .scan = Scan::Greedy}, ending, info.guard, from.byte_offset) + 1;
 			auto const start = rows_[top - 1].lexer_start;
 			auto const stepped = lexer_.step_tick(grammar, start, byte);
 			if (stepped.state == dead_lexer) { return std::nullopt; }
@@ -368,7 +368,7 @@ public:
 			auto const& info = lexer_.info(next);
 			if ((f & Lexer::flag_all_counted) != 0 && !feasible(grammar, info, units)) { return std::nullopt; }
 			if ((f & Lexer::flag_lazy) != 0) {
-				if (auto const [ending, kept] = lazy_ending(grammar, next, units); !ending.empty()) {
+				if (auto const ending = lazy_ending(grammar, next, units); !ending.empty()) {
 					lazy_inner_.clear();
 					auto close = std::optional<Lexeme>{};
 					auto close_bytes = std::uint32_t{0};
@@ -380,20 +380,18 @@ public:
 					if (close) {
 						std::ranges::sort(lazy_inner_);
 						core::invariant(next_offset >= close_bytes);
-						top = push(grammar, top, {.lexer = next, .scan = Scan::Lazy, .kept = kept}, lazy_inner_, info.guard, next_offset - close_bytes) + 1;
+						top = push(grammar, top, {.lexer = next, .scan = Scan::Lazy}, lazy_inner_, info.guard, next_offset - close_bytes) + 1;
 						if (empty(top - 1)) { return std::nullopt; }
-						top = push(grammar, top, {.lexer = next, .scan = Scan::Close, .kept = kept}, std::array{*close}, std::nullopt, next_offset) + 1;
+						top = push(grammar, top, {.lexer = next, .scan = Scan::Close}, std::array{*close}, std::nullopt, next_offset) + 1;
 					} else {
-						top = push(grammar, top, {.lexer = next, .scan = Scan::Lazy, .kept = kept}, ending, info.guard, next_offset) + 1;
+						top = push(grammar, top, {.lexer = next, .scan = Scan::Lazy}, ending, info.guard, next_offset) + 1;
 					}
 					return empty(top - 1) ? std::nullopt : std::optional{between(top - 1, next_offset)};
 				}
 			}
 		}
-		auto const greedy_ok = (f & Lexer::flag_has_greedy) != 0 &&
-		                       ((f & Lexer::flag_greedy_counted) == 0 || !filter_counted(grammar, lexer_.info(next).greedy, units).first.empty());
 		auto rollback = RollbackTail{};
-		if (greedy_ok) {
+		if (greedy_accepts(grammar, next, units)) {
 			rollback.accept = {.lexer = next, .units = units};
 		} else if (source == Boundary::Inside && from.rollback.accept && from.rollback.length < max_rollback_bytes) {
 			rollback = from.rollback;
@@ -408,43 +406,31 @@ public:
 			return rows_[at.top - 1].completion == Completion::Complete ? std::optional{at.top - 1} : std::nullopt;
 		}
 		auto const& info = lexer_.info(at.lexer);
-		auto const [ending, kept] = greedy_ending(grammar, at.lexer, at.units);
+		auto const ending = greedy_ending(grammar, at.lexer, at.units);
 		if (ending.empty()) {
 			auto const replayed = at.rollback.accept ? rollback_and_replay(grammar, at, *at.rollback.accept, std::nullopt) : std::nullopt;
 			return replayed ? finalize(grammar, *replayed) : std::nullopt;
 		}
-		auto const index = push(grammar, at.top, {.lexer = at.lexer, .scan = Scan::Greedy, .kept = kept}, ending, info.guard, at.byte_offset);
+		auto const index = push(grammar, at.top, {.lexer = at.lexer, .scan = Scan::Greedy}, ending, info.guard, at.byte_offset);
 		return rows_[index].completion == Completion::Complete ? std::optional{index} : std::nullopt;
 	}
 
 	[[nodiscard]] auto accepting(Grammar const& grammar, Position const& at) -> bool { return finalize(grammar, at).has_value(); }
 
-	[[nodiscard]] auto greedy_ending(Grammar const& grammar, LexerState state, std::uint32_t units)
-	    -> std::pair<std::span<Lexeme const>, std::uint64_t> {
+	[[nodiscard]] auto greedy_accepts(Grammar const& grammar, LexerState state, std::uint32_t units) const -> bool {
+		auto const flags = lexer_.flags(state);
+		return (flags & Lexer::flag_has_greedy) != 0 && ((flags & Lexer::flag_greedy_counted) == 0 ||
+		       std::ranges::any_of(lexer_.info(state).greedy, [&](Lexeme lex) { return accepts(grammar, lex, units); }));
+	}
+
+	[[nodiscard]] auto greedy_ending(Grammar const& grammar, LexerState state, std::uint32_t units) -> std::span<Lexeme const> {
 		auto const& list = lexer_.info(state).greedy;
-		if ((lexer_.flags(state) & Lexer::flag_greedy_counted) == 0) { return {list, ~std::uint64_t{0}}; }
-		return filter_counted(grammar, list, units);
+		return (lexer_.flags(state) & Lexer::flag_greedy_counted) == 0 ? std::span{list} : filter_counted(grammar, list, units);
 	}
 
-	[[nodiscard]] auto lazy_ending(Grammar const& grammar, LexerState state, std::uint32_t units)
-	    -> std::pair<std::span<Lexeme const>, std::uint64_t> {
+	[[nodiscard]] auto lazy_ending(Grammar const& grammar, LexerState state, std::uint32_t units) -> std::span<Lexeme const> {
 		auto const& list = lexer_.info(state).lazy;
-		if ((lexer_.flags(state) & Lexer::flag_lazy_counted) == 0) { return {list, ~std::uint64_t{0}}; }
-		return filter_counted(grammar, list, units);
-	}
-
-	[[nodiscard]] auto filter_counted(Grammar const& grammar, std::span<Lexeme const> list, std::uint32_t units)
-	    -> std::pair<std::span<Lexeme const>, std::uint64_t> {
-		core::invariant(list.size() <= 64);
-		ending_.clear();
-		auto kept = std::uint64_t{0};
-		for (auto const [i, lex] : std::views::enumerate(list)) {
-			if (auto const& c = grammar.lexeme(lex).counting; !c || c->accepts(units)) {
-				ending_.push_back(lex);
-				kept |= std::uint64_t{1} << static_cast<std::uint64_t>(i);
-			}
-		}
-		return {ending_, kept};
+		return (lexer_.flags(state) & Lexer::flag_lazy_counted) == 0 ? std::span{list} : filter_counted(grammar, list, units);
 	}
 
 	[[nodiscard]] static auto feasible(Grammar const& grammar, Info const& info, std::uint32_t units) -> bool {
@@ -483,6 +469,17 @@ public:
 	[[nodiscard]] auto row_scanned(std::uint32_t i) const -> std::span<Lexeme const> { return slice(scanned_lexemes_, rows_[i].scanned); }
 
 private:
+	[[nodiscard]] static auto accepts(Grammar const& grammar, Lexeme lex, std::uint32_t units) -> bool {
+		auto const& count = grammar.lexeme(lex).counting;
+		return !count || count->accepts(units);
+	}
+
+	[[nodiscard]] auto filter_counted(Grammar const& grammar, std::span<Lexeme const> list, std::uint32_t units) -> std::span<Lexeme const> {
+		ending_.clear();
+		for (auto const lex : list) { if (accepts(grammar, lex, units)) { ending_.push_back(lex); } }
+		return ending_;
+	}
+
 	[[nodiscard]] auto between(std::uint32_t row_idx, std::uint32_t byte_offset) const -> Position {
 		return {.lexer = rows_[row_idx].lexer_start, .top = row_idx + 1, .boundary = Boundary::Between, .units = 0,
 		        .byte_offset = byte_offset, .lexeme_start = byte_offset, .rollback = RollbackTail{}};
@@ -495,9 +492,9 @@ private:
 		auto const tail_bytes = from.rollback.bytes;
 		auto const accept_end = from.byte_offset - std::uint32_t{tail_length};
 		auto const& accept_info = lexer_.info(accept.lexer);
-		auto const [accept_ending, accept_kept] = greedy_ending(grammar, accept.lexer, accept.units);
+		auto const accept_ending = greedy_ending(grammar, accept.lexer, accept.units);
 		core::invariant(!accept_ending.empty());
-		auto const pushed = push(grammar, from.top, {.lexer = accept.lexer, .scan = Scan::Greedy, .kept = accept_kept},
+		auto const pushed = push(grammar, from.top, {.lexer = accept.lexer, .scan = Scan::Greedy},
 		                         accept_ending, accept_info.guard, accept_end);
 		if (empty(pushed)) { return std::nullopt; }
 		auto pos = between(pushed, accept_end);
@@ -511,7 +508,10 @@ private:
 
 	[[nodiscard]] auto push(Grammar const& grammar, std::uint32_t top, ScanKey key, std::span<Lexeme const> lexemes,
 	                        std::optional<Guard> guard, std::uint32_t end_byte) -> std::uint32_t {
-		if (rows_.size() > top && rows_[top].parent == rows_[top - 1].stamp && rows_[top].key == key) {
+		// Counted endings can select different subsets at the same DFA state. The row already owns the exact scan.
+		auto const counted = (lexer_.flags(key.lexer) & (Lexer::flag_greedy_counted | Lexer::flag_lazy_counted)) != 0;
+		if (rows_.size() > top && rows_[top].parent == rows_[top - 1].stamp && rows_[top].key == key &&
+		    (!counted || std::ranges::equal(row_scanned(top), lexemes))) {
 			rows_[top].byte_offset = end_byte;
 			return top;
 		}

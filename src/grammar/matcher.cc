@@ -297,13 +297,10 @@ private:
 					}
 					for (auto leaf = node.leaves_begin; leaf < node.leaves_end; ++leaf) { set_leaf<Map>(trie.leaves[leaf]); }
 					if (node.subtree == 1) { ++at; continue; }
-					auto const greedy_ok = (fl & Lexer::flag_has_greedy) != 0 &&
-					                       ((fl & Lexer::flag_greedy_counted) == 0 ||
-					                        !parser_.filter_counted(grammar_, lexer.info(next).greedy, units).first.empty());
 					auto const top = f.top;
 					auto const next_offset = f.byte_offset + 1;
 					auto const lex_start = f.boundary == Boundary::Between ? f.byte_offset : f.lexeme_start;
-					if (greedy_ok) {
+					if (parser_.greedy_accepts(grammar_, next, units)) {
 						frames_.push_back({.end = at + node.subtree, .lexer = next, .top = top, .units = units, .byte_offset = next_offset,
 						                   .lexeme_start = lex_start, .accept = AcceptPoint{.lexer = next, .units = units},
 						                   .boundary = Boundary::Inside, .tail_len = 0});
