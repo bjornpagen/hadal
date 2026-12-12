@@ -413,7 +413,7 @@ struct Reduction {
 		auto const offset = flags + exec.cta * stride;
 		auto* const peer = ws_ptr<unsigned>(params.peer_workspace, model::decode_flags.nvlink_tile_flags + offset);
 		auto* const local = ws_ptr<unsigned long long>(params.workspace, model::decode_flags.local_tile_ready_flags + offset);
-		[[maybe_unused]] auto const sent = prims::nvlink::publish_ready(peer, static_cast<unsigned>(exec.gpu_epoch));
+		[[maybe_unused]] auto const sent = prims::PeerDrained::publish(peer, static_cast<unsigned>(exec.gpu_epoch));
 		prims::store_release<prims::Scope::Gpu>(local, exec.gpu_epoch);
 	}
 
@@ -423,7 +423,7 @@ struct Reduction {
 			prims::EpochReader<prims::Scope::Gpu>{.flag = local}.await(exec.gpu_epoch, prims::block_backoff);
 		}
 		auto const* const peer = ws_ptr<unsigned>(workspace, model::decode_flags.nvlink_tile_flags + flags);
-		return prims::nvlink::await_peer_tiles_cta<producers, stride / sizeof(unsigned)>(
+		return prims::PeerArrived::await_tiles<producers, stride / sizeof(unsigned)>(
 		    peer, static_cast<unsigned>(exec.gpu_epoch), exec.tid, exec);
 	}
 };
@@ -602,7 +602,7 @@ warp_specialized_dense_gemm_and_nvlink_push(MegaExec& exec, MegaParams const& pa
 	auto* const peer = ws_ptr<prims::Chunk>(params.peer_workspace, Tiles::inbox);
 	dense_gemm_chunks<Decoder, static_cast<unsigned>(model::hidden), InCols>(exec, input_bf16, weights, scales, params.active_rows, exec.cta,
 	    [=] __attribute__((always_inline)) (model::Count index, prims::Chunk out) {
-		    prims::nvlink::store_both(local + index, peer + index, out, reused);
+		    prims::store_both(local + index, peer + index, out, reused);
 	    });
 	// The last tile's CTA barrier orders every consumer warp's peer writes before the single release.
 	if (exec.tid == 0U) { Tiles::publish(exec, params); }

@@ -254,8 +254,8 @@ __attribute__((device, always_inline)) inline void run_moe_layer(MegaExec& exec,
 			    [&] __attribute__((always_inline)) (unsigned k) -> prims::Chunk {
 				    return prims::load(aligned_ptr<prims::Chunk>(slot_out + (static_cast<model::Count>(row) * model::top_k_experts + k) * model::hidden + col_base), reused);
 			    });
-			prims::nvlink::store_both(qwen4::vector_at<prims::Chunk>(local_part + row_tile_off, exec.lane),
-			                          qwen4::vector_at<prims::Chunk>(peer_base + row_tile_off, exec.lane), combined, reused);
+			prims::store_both(qwen4::vector_at<prims::Chunk>(local_part + row_tile_off, exec.lane),
+			                  qwen4::vector_at<prims::Chunk>(peer_base + row_tile_off, exec.lane), combined, reused);
 		}
 		prims::sync_warp();
 		if (exec.lane == 0U) { Tiles::publish(exec, params); }

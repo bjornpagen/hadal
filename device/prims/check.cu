@@ -12,7 +12,7 @@
 #include "prims/memory.h"
 #include "prims/mma.h"
 #include "prims/numeric.h"
-#include "prims/order.h"
+#include "prims/nvlink.h"
 #include "prims/reduce.h"
 #include "prims/selfcheck.h"
 #include "prims/selfcheck_record.h"
@@ -412,12 +412,12 @@ prims_check_order(check::OrderParams params) {
 		check::record(report, relayed.word[0] == previous + 1000U,
 		              {.input = me, .detail = 3, .got = relayed.word[0], .expected = previous + 1000U});
 
-		PeerOutbox const outbox = {.slots = scratch->inbox, .flag = {.flag = &scratch->system_flags[me]}};
-		outbox.push(me, mine);
-		[[maybe_unused]] PeerDrained const sent = outbox.publish(1);
-		PeerInbox const inbox = {.slots = scratch->inbox, .flag = {.flag = &scratch->system_flags[previous]}};
-		PeerArrived const arrived = inbox.await(1, remote_backoff);
-		Chunk const pushed = inbox.read(previous, once, arrived);
+		auto* const inbox = scratch->inbox;
+		auto* const flag = scratch->system_flags + me;
+		store_peer(inbox + me, mine);
+		[[maybe_unused]] auto const sent = PeerDrained::publish(flag, 1);
+		auto const arrived = PeerArrived::await(scratch->system_flags + previous, 1);
+		Chunk const pushed = arrived.read(inbox + previous, once);
 		check::record(report, pushed.word[2] == previous * 5U,
 		              {.input = me, .detail = 4, .got = pushed.word[2], .expected = previous * 5U});
 

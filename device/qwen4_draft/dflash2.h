@@ -550,8 +550,8 @@ __attribute__((device, always_inline)) inline void hadal_dflash2_draft_block8_im
 		}
 		prims::sync_block();
 		if (tid == 0U) {
-			[[maybe_unused]] auto const sent = prims::nvlink::publish_ready(remote_flag, first);
-			[[maybe_unused]] auto const arrived = prims::nvlink::poll_local_sentinel(local_flag, first);
+			[[maybe_unused]] auto const sent = prims::PeerDrained::publish(remote_flag, first);
+			[[maybe_unused]] auto const arrived = prims::PeerArrived::await(local_flag, first);
 			auto const* const peer = ws.template operator()<sampling::Candidate>(df2_workspace.peer_top16);
 			for (unsigned slot = 0U; slot < draft_k; ++slot) {
 				qwen4::merge_sorted_topk<top_k>(smem.merged[slot], smem.local[slot], peer + static_cast<Count>(slot) * top_k);
@@ -598,8 +598,8 @@ __attribute__((device, always_inline)) inline void hadal_dflash2_draft_block8_im
 					prims::store_peer(peer + i, prims::load_shared(prims::shared_address(smem.bilinear).plus(i * sizeof(prims::Chunk))));
 				}
 				unsigned const phase = first + 1U + slot;
-				[[maybe_unused]] auto const drained = prims::nvlink::publish_ready(remote_flag, phase);
-				[[maybe_unused]] auto const arrived = prims::nvlink::poll_local_sentinel(local_flag, phase);
+				[[maybe_unused]] auto const drained = prims::PeerDrained::publish(remote_flag, phase);
+				[[maybe_unused]] auto const arrived = prims::PeerArrived::await(local_flag, phase);
 				auto energy = [&] __attribute__((always_inline)) (unsigned c) -> sampling::Candidate {
 					auto const cand = cands[c];
 					// Padding has no embedding or energy, even with a sparse grammar.

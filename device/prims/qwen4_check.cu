@@ -136,11 +136,11 @@ prims_check_qwen4_nvlink_rope(Qwen4NvlinkRopeParams params) {
 		auto const reused = prims::policy<prims::Eviction::Last>();
 #pragma unroll
 		for (unsigned i = 0; i < 512U / sizeof(prims::Chunk); ++i) {
-			prims::nvlink::store_both(params.local_tile + i, params.peer_tile + i, params.src_tile[i], reused);
+			prims::store_both(params.local_tile + i, params.peer_tile + i, params.src_tile[i], reused);
 		}
-		[[maybe_unused]] auto const drained = prims::nvlink::publish_ready(params.peer_flag, params.generation);
+		[[maybe_unused]] auto const drained = prims::PeerDrained::publish(params.peer_flag, params.generation);
 		prims::prefetch_to_l2(params.next_hc_weights);
-		[[maybe_unused]] prims::PeerArrived const arrived = prims::nvlink::poll_local_sentinel(params.local_flag, params.generation);
+		[[maybe_unused]] prims::PeerArrived const arrived = prims::PeerArrived::await(params.local_flag, params.generation);
 	}
 }
 

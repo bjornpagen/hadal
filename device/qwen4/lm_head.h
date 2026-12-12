@@ -315,9 +315,9 @@ merge_top64_on_sampler(model::Card card, unsigned lane, sampling::Candidate cons
 	if (card == model::Card::One) {
 		prims::store_peer(vector_at<prims::Chunk>(inbox, lane), prims::load_shared(prims::shared_address(local_smem + Count{2} * lane)));
 		prims::sync_warp();
-		if (lane == 0U) { [[maybe_unused]] auto const sent = prims::nvlink::publish_ready(flag, generation); }
+		if (lane == 0U) { [[maybe_unused]] auto const sent = prims::PeerDrained::publish(flag, generation); }
 	} else if (lane == 0U) {
-		[[maybe_unused]] auto const arrived = prims::nvlink::poll_local_sentinel(flag, generation);
+		[[maybe_unused]] auto const arrived = prims::PeerArrived::await(flag, generation);
 		merge_sorted_topk<lm_head_top_k_bound>(merged, local_smem, inbox);
 		if (merged[0].logit != __builtin_inff()) { return true; }
 		status = LogitStatus::Nonfinite;

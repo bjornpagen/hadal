@@ -5,6 +5,7 @@
 #pragma once
 
 #include "prims/fp8_e4m3.h"
+#include "prims/nvlink.h"
 #include "prims/sfu.h"
 #include "qwen4/common.h"
 

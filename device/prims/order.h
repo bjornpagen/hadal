@@ -11,37 +11,8 @@
 #include "prims/isa.h"
 #include "prims/memory.h"
 #include "prims/sync.h"
-#endif
 
 namespace engine::device::prims {
-
-namespace nvlink {
-struct PeerWitnessGrant;
-}
-
-/** Non-forgeable zero-overhead witness proving a peer's NVLink4 release was observed via `ld.acquire.sys`. */
-class [[nodiscard]] PeerArrived {
-	constexpr PeerArrived() noexcept = default;
-	friend struct PeerInbox;
-	friend struct nvlink::PeerWitnessGrant;
-
-public:
-	constexpr PeerArrived(PeerArrived const&) noexcept = default;
-	constexpr auto operator=(PeerArrived const&) noexcept -> PeerArrived& = default;
-};
-
-/** Non-forgeable zero-overhead witness proving prior peer stores were published via `st.release.sys`. */
-class [[nodiscard]] PeerDrained {
-	constexpr PeerDrained() noexcept = default;
-	friend struct PeerOutbox;
-	friend struct nvlink::PeerWitnessGrant;
-
-public:
-	constexpr PeerDrained(PeerDrained const&) noexcept = default;
-	constexpr auto operator=(PeerDrained const&) noexcept -> PeerDrained& = default;
-};
-
-#if defined(__CUDA_ARCH__)
 
 static_assert(available(isa::scoped_memory_order) && available(isa::scoped_fence));
 
@@ -179,51 +150,5 @@ struct EpochReader {
 	}
 };
 
-// One weak 128-bit write per chunk. The designated publisher releases the tile after the participating lanes converge.
-__attribute__((device, always_inline)) inline void store_peer(Chunk* destination, Chunk value) {
-	static_assert(ptx_isa >= 74 && sm >= 80);
-	asm volatile("st.global.v4.u32 [%0], {%1, %2, %3, %4};"
-	             :
-	             : "l"(destination), "r"(value.word[0]), "r"(value.word[1]), "r"(value.word[2]), "r"(value.word[3])
-	             : "memory");
 }
-
-/**
- * This card's receive slots in the peer's memory and the peer's flag for them. It can only be stored to: the peer
- * never pulls, and this card never reads across the link.
- */
-struct PeerOutbox {
-	Chunk* slots;
-	EpochWriter<Scope::System> flag;
-
-	/** A weak store of one chunk into slot `index`; ordered for the peer by the next `publish`. */
-	__attribute__((device)) void push(unsigned index, Chunk value) const {
-		store_peer(slots + index, value);
-	}
-
-	/** Releases every chunk this thread pushed, as item `epoch`. */
-	[[nodiscard]] __attribute__((device)) auto publish(unsigned long long epoch) const -> PeerDrained {
-		flag.publish(epoch);
-		return PeerDrained{};
-	}
-};
-
-/** The peer's receive slots in this card's memory, read only with a `PeerArrived` witness from `await`. */
-struct PeerInbox {
-	Chunk const* slots;
-	EpochReader<Scope::System> flag;
-
-	[[nodiscard]] __attribute__((device)) auto await(unsigned long long epoch, Backoff backoff) const -> PeerArrived {
-		flag.await(epoch, backoff);
-		return PeerArrived{};
-	}
-
-	/** Slot `index`, read once: evict-first, structurally gated on `PeerArrived`. */
-	[[nodiscard]] __attribute__((device)) auto read(unsigned index, Policy<Eviction::First> policy, PeerArrived) const -> Chunk {
-		return load(slots + index, policy);
-	}
-};
-
 #endif
-
-}

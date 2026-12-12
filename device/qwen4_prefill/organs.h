@@ -33,9 +33,9 @@ __attribute__((device, always_inline)) inline void nvlink_sync_and_hc_inject(Pre
 	// Every CTA publishes, even on a short tail. Its peer reads exactly the same strided rows.
 	prims::sync_block();
 	if (tid == 0U) {
-		[[maybe_unused]] auto const sent = prims::nvlink::publish_ready(params.peer_flags + cta, params.nvlink_generation);
+		[[maybe_unused]] auto const sent = prims::PeerDrained::publish(params.peer_flags + cta, params.nvlink_generation);
 	}
-	auto const arrived = prims::nvlink::await_peer_tiles_cta<1, 1>(params.local_flags + cta, params.nvlink_generation, tid, sync);
+	auto const arrived = prims::PeerArrived::await_tiles<1, 1>(params.local_flags + cta, params.nvlink_generation, tid, sync);
 	for (uint32_t tok = cta; tok < params.chunk_tokens; tok += n_ctas) {
 		model::Count const row_off = static_cast<model::Count>(tok) * model::hidden;
 		float y_val[8];
@@ -275,8 +275,8 @@ __attribute__((device, always_inline)) inline void run_moe_combine(PrefillMoeCom
 		    [&] __attribute__((always_inline)) (unsigned k) -> prims::Bf16 const* {
 			    return params.slot_out + (static_cast<model::Count>(tok) * model::top_k_experts + k) * model::hidden;
 		    });
-		prims::nvlink::store_both(qwen4::vector_at<prims::Chunk>(inject.local_out + row_off, tid),
-		                          qwen4::vector_at<prims::Chunk>(inject.peer_out_dst + row_off, tid), out_c, reused);
+		prims::store_both(qwen4::vector_at<prims::Chunk>(inject.local_out + row_off, tid),
+		                  qwen4::vector_at<prims::Chunk>(inject.peer_out_dst + row_off, tid), out_c, reused);
 	}
 	nvlink_sync_and_hc_inject(inject);
 }
