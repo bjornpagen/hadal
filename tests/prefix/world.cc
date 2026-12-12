@@ -54,12 +54,15 @@ public:
 		expect(match.hit.has_value() == expected.has_value(), "lookup hits VRAM iff a cached sequence prefixes prompt");
 		if (match.hit && expected) {
 			auto const& h = *match.hit;
+			auto const entries = cache_->entries();
+			auto const entry = std::ranges::find(entries, h.snapshot, &prefix::Entry::snapshot);
 			auto const& e = cached_[*expected];
 			reached_.hits += 1;
 			reached_.tail_hits += h.length % G.block_tokens == 0 ? 0 : 1;
 			auto const pre = prompt.first(h.length);
-			expect(h.length == e.tokens.size() && h.mark == e.mark && h.blocks.size() == model::divide_up(h.length, G.block_tokens) &&
-			           device_->reads_chain(*pool_, h.blocks, pre) &&
+			expect(h.length == e.tokens.size() && h.mark == e.mark && entry != entries.end() &&
+			           entry->blocks.size() == model::divide_up(h.length, G.block_tokens) &&
+			           device_->reads_chain(*pool_, entry->blocks, pre) &&
 			           device_->snapshot_matches(*pool_, h.snapshot, kv_fake::chain_of(pre), state_of(pre)),
 			       "VRAM hit matches deepest prefix, blocks, and 4-state snapshot");
 		}

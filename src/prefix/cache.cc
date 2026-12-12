@@ -12,7 +12,6 @@ namespace engine::prefix {
 
 export struct Hit {
 	Count length;
-	std::vector<kv::BlockHandle> blocks;
 	kv::SnapshotHandle snapshot;
 	Mark mark;
 	NodeHandle node;
@@ -88,7 +87,7 @@ public:
 		auto const limit = tokens.size() - 1;
 		auto hit = tree_.deepest(tokens, limit).transform([&](NodeHandle node) {
 			auto const& found = tree_.get(node);
-			return Hit{.length = found.end(), .blocks = tree_.path(node), .snapshot = found.snapshot->handle, .mark = found.snapshot->mark, .node = node};
+			return Hit{.length = found.end(), .snapshot = found.snapshot->handle, .mark = found.snapshot->mark, .node = node};
 		});
 		auto const vram_len = hit ? hit->length : Count{0};
 		auto host_hit = deepest_host(tokens, vram_len, limit);
@@ -101,7 +100,7 @@ public:
 		auto const& node = tree_.get(hit.node);
 		core::invariant(node.end() == hit.length && node.snapshot && node.snapshot->handle == hit.snapshot);
 		touch(hit.node);
-		bind_slot(device, pool, slot, hit.blocks, hit.snapshot);
+		bind_slot(device, pool, slot, *node.snapshot);
 	}
 
 	/** Promotes a parked snapshot into VRAM and loads its state into the slot. */
@@ -117,11 +116,9 @@ public:
 		}
 		auto const entry = extract_host_entry(host_hit.snapshot);
 		core::invariant(model::divide_up(entry.tokens.size(), G.block_tokens) == restored->kv_blocks.size());
-		auto const leaf = mount(
-		    entry.tokens, restored->snapshot, entry.mark,
-		    [&](Count i) { pool.release(restored->kv_blocks[i]); },
-		    [&](Count i) { return restored->kv_blocks[i]; });
-		bind_slot(device, pool, slot, tree_.path(leaf), restored->snapshot);
+		auto snapshot = Snapshot{.handle = restored->snapshot, .mark = entry.mark, .blocks = std::move(restored->kv_blocks)};
+		bind_slot(device, pool, slot, snapshot);
+		mount(entry.tokens, std::move(snapshot));
 		return entry.tokens.size();
 	}
 
@@ -133,7 +130,8 @@ public:
 	template<kv::Device D>
 	[[nodiscard]] auto insert(D& device, kv::BasicPool<G>& pool, kv::Slot slot, std::span<Token const> sequence, Mark mark)
 	    -> core::Result<Insertion, kv::SnapshotRefused> {
-		core::invariant(!sequence.empty() && model::divide_up(sequence.size(), G.block_tokens) <= pool.table_size(slot));
+		auto const pages = model::divide_up(sequence.size(), G.block_tokens);
+		core::invariant(!sequence.empty() && pages <= pool.table_size(slot));
 		prefills_.reached(slot, sequence.size());
 		if (auto const present = tree_.find(sequence); present && tree_.get(*present).snapshot) {
 			touch(*present);
@@ -149,7 +147,10 @@ public:
 		}
 		// Keep a newly VRAM-resident sequence unique across VRAM and HostSlab, built post-eviction.
 		erase_host_sequence(sequence);
-		std::ignore = mount(sequence, *saved, mark, [](Count) {}, [&](Count i) { return pool.retain(slot, i); });
+		auto blocks = std::vector<kv::BlockHandle>{};
+		blocks.reserve(pages);
+		for (auto i = Count{0}; i < pages; ++i) { blocks.push_back(pool.retain(slot, i)); }
+		mount(sequence, {.handle = *saved, .mark = mark, .blocks = std::move(blocks)});
 		return Insertion::Saved;
 	}
 
@@ -186,7 +187,7 @@ public:
 		auto out = std::vector<Entry>{};
 		for (auto const handle : recency_) {
 			auto const& node = tree_.get(handle);
-			out.push_back({.tokens = tree_.sequence(handle), .blocks = tree_.path(handle), .snapshot = node.snapshot->handle, .mark = node.snapshot->mark});
+			out.push_back({.tokens = tree_.sequence(handle), .blocks = node.snapshot->blocks, .snapshot = node.snapshot->handle, .mark = node.snapshot->mark});
 		}
 		return out;
 	}
@@ -220,33 +221,23 @@ private:
 	};
 
 	template<kv::Device D>
-	static auto bind_slot(D& device, kv::BasicPool<G>& pool, kv::Slot slot, std::span<kv::BlockHandle const> blocks,
-	                      kv::SnapshotHandle snap) -> void {
+	static auto bind_slot(D& device, kv::BasicPool<G>& pool, kv::Slot slot, Snapshot const& snapshot) -> void {
 		// The table owns its KV references. Each card's transfer stream loads slot state before any reuse of the
 		// snapshot pages and orders compute after both operations, so the cache can evict this leaf immediately.
-		pool.attach(device, slot, blocks);
-		pool.load_snapshot(device, snap, slot);
+		pool.attach(device, slot, snapshot.blocks);
+		pool.load_snapshot(device, snapshot.handle, slot);
 	}
 
-	template<class OnExisting, class OnMissing>
-	[[nodiscard]] auto mount(std::span<Token const> sequence, kv::SnapshotHandle snap_handle, Mark mark, OnExisting on_existing,
-	                         OnMissing on_missing) -> NodeHandle {
+	auto mount(std::span<Token const> sequence, Snapshot snapshot) -> void {
 		auto node = std::optional<NodeHandle>{};
 		for (auto start = Count{0}; start < sequence.size(); start += G.block_tokens) {
-			auto const block_idx = start / G.block_tokens;
 			auto const piece = sequence.subspan(start, std::min(G.block_tokens, sequence.size() - start));
-			if (auto const existing = tree_.child(node, piece)) {
-				on_existing(block_idx);
-				node = *existing;
-			} else {
-				node = tree_.add(node, piece, on_missing(block_idx));
-			}
+			node = tree_.child(node, piece).or_else([&] { return std::optional{tree_.add(node, piece)}; });
 		}
 		auto& snap = tree_.get(*node).snapshot;
 		core::invariant(!snap.has_value());
-		snap = Snapshot{.handle = snap_handle, .mark = mark};
+		snap = std::move(snapshot);
 		recency_.push_back(*node);
-		return *node;
 	}
 
 	[[nodiscard]] auto extract_host_entry(kv::HostSnapshotHandle handle) -> ParkedRecord {
@@ -294,9 +285,7 @@ private:
 		auto const leaf = *found;
 		recency_.erase(found);
 		auto& snapshot = tree_.get(leaf).snapshot;
-		auto const snap_handle = snapshot->handle;
-		auto const mark = snapshot->mark;
-		auto const kv_blocks = tree_.path(leaf);
+		auto const& [snap_handle, mark, kv_blocks] = *snapshot;
 		auto const state = pool.snapshot_state(snap_handle);
 		core::invariant(state.has_value());
 		auto parked = pool.park_snapshot(device, host_slab_, snap_handle, kv_blocks);
@@ -322,10 +311,11 @@ private:
 		} else {
 			pool.drop_snapshot(snap_handle);
 		}
+		for (auto const block : kv_blocks) { pool.release(block); }
 		snapshot.reset();
 		for (auto bare = std::optional{leaf}; bare && !tree_.get(*bare).snapshot && tree_.get(*bare).children.empty();) {
 			auto const parent = tree_.get(*bare).parent;
-			pool.release(tree_.remove(*bare));
+			tree_.remove(*bare);
 			bare = parent;
 		}
 		return outcome;

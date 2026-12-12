@@ -15,9 +15,11 @@ export struct NodeHandle {
 	[[nodiscard]] constexpr auto operator==(NodeHandle const&) const -> bool = default;
 };
 
+// Equal tokens need not share a rounding history. The state and all its pages come from one execution.
 struct Snapshot {
 	kv::SnapshotHandle handle;
 	Mark mark;
+	std::vector<kv::BlockHandle> blocks;
 };
 
 /** One block of a cached sequence: full nodes (`size == block_tokens`) may branch; partial nodes end at a snapshot. */
@@ -27,7 +29,6 @@ struct Node {
 	Count start;
 	std::array<Token, G.block_tokens> tokens;
 	Count size;
-	kv::BlockHandle block;
 	std::vector<NodeHandle> children;
 	std::optional<Snapshot> snapshot;
 
@@ -39,7 +40,7 @@ struct Node {
 /** Radix tree over token blocks; every live node leads to a cached snapshot point. */
 template<kv::Geometry G>
 class Tree {
-	// Full nodes hold distinct blocks; every partial node owns one of the pool's snapshots.
+	// Each full prefix has a distinct held page in a descendant snapshot. Partial nodes each own a snapshot.
 	static constexpr Count capacity = G.pool_blocks + G.snapshot_capacity;
 	using Nodes = handle::Table<Node<G>, NodeHandle, capacity, handle::generation_bits_for(capacity)>;
 
@@ -102,7 +103,7 @@ public:
 		return best;
 	}
 
-	[[nodiscard]] auto add(std::optional<NodeHandle> parent, std::span<Token const> piece, kv::BlockHandle block) -> NodeHandle {
+	[[nodiscard]] auto add(std::optional<NodeHandle> parent, std::span<Token const> piece) -> NodeHandle {
 		core::invariant(!piece.empty() && piece.size() <= G.block_tokens && !child(parent, piece));
 		core::invariant(!parent || get(*parent).full());
 		auto node = Node<G>{
@@ -110,7 +111,6 @@ public:
 		    .start = parent ? get(*parent).end() : 0,
 		    .tokens = {},
 		    .size = piece.size(),
-		    .block = block,
 		    .children = {},
 		    .snapshot = std::nullopt,
 		};
@@ -121,23 +121,12 @@ public:
 		return *handle;
 	}
 
-	[[nodiscard]] auto remove(NodeHandle handle) -> kv::BlockHandle {
+	auto remove(NodeHandle handle) -> void {
 		auto const& node = get(handle);
 		core::invariant(node.children.empty() && !node.snapshot);
-		auto const block = node.block;
 		auto const erased = std::erase(children_of(node.parent), handle);
 		core::invariant(erased == 1);
 		nodes_.release(handle);
-		return block;
-	}
-
-	[[nodiscard]] auto path(NodeHandle node) const -> std::vector<kv::BlockHandle> {
-		auto blocks = std::vector<kv::BlockHandle>{};
-		for (auto at = std::optional{node}; at; at = get(*at).parent) {
-			blocks.push_back(get(*at).block);
-		}
-		std::ranges::reverse(blocks);
-		return blocks;
 	}
 
 	[[nodiscard]] auto sequence(NodeHandle node) const -> std::vector<Token> {
