@@ -3,7 +3,6 @@ export module engine.ple;
 
 import std;
 import engine.core;
-import engine.exec;
 import engine.model;
 import engine.thread_pool;
 
@@ -107,23 +106,6 @@ export [[nodiscard]] auto hash_batch(PleHistory& history, std::span<std::uint32_
 	return rows;
 }
 
-/** Owning outcome of an asynchronous PLE batch hash, safe to cross sender boundaries. */
-export struct HashedBatch {
-	std::vector<RowIds> rows;
-	PleHistory next_history;
-	[[nodiscard]] auto operator==(HashedBatch const&) const -> bool = default;
-};
-
-/** Composable sender computing `hash_batch` on owning inputs; completes with `HashedBatch` or error `PleError`. */
-export [[nodiscard]] auto hash_batch_sender(PleHistory history, std::vector<std::uint32_t> tokens) {
-	return exec::from_result<HashedBatch, PleError>([history, batch = std::move(tokens)] -> core::Result<HashedBatch, PleError> {
-		auto current = history;
-		auto hashed = hash_batch(current, batch);
-		return hashed ? core::Result<HashedBatch, PleError>{HashedBatch{.rows = std::move(*hashed), .next_history = current}}
-		              : std::unexpected(hashed.error());
-	});
-}
-
 /** Storage element format of the host-RAM Layer-2 PLE embedding table. */
 export enum class PleFormat : std::uint8_t { Bf16, Fp8E4m3 };
 
@@ -166,25 +148,19 @@ auto gather_token_fixed(std::span<std::byte const> table, RowIds const& rows,
 	}
 }
 
-template<std::size_t Stride, class Policy, class Storage>
-[[nodiscard]] auto gather_rows_fixed(Policy&& policy, std::span<std::byte const> table, std::span<RowIds const> rows, Storage& out)
+template<std::size_t Stride, class Policy>
+[[nodiscard]] auto gather_rows_fixed(Policy&& policy, std::span<std::byte const> table, std::span<RowIds const> rows, std::span<std::byte> staging)
     -> core::Result<std::size_t, PleError> {
 	if (table.size() % Stride != 0) { return std::unexpected(PleError{.failure = Failure::TableSizeMismatch}); }
-	constexpr auto resizable = requires { out.max_size(); out.resize(std::size_t{}); };
-	auto const capacity = [&] {
-		if constexpr (resizable) { return out.max_size(); }
-		else { return out.size(); }
-	}();
-	auto const bytes = staging_bytes<Stride>(rows.size(), capacity);
+	auto const bytes = staging_bytes<Stride>(rows.size(), staging.size());
 	if (!bytes) { return bytes; }
-	// Validate the entire batch before allocating or writing any destination bytes.
+	// Validate the entire batch before writing any destination bytes.
 	auto max_row = std::uint32_t{0};
 	for (auto const& ids : rows) {
 		for (auto const r : ids) { max_row = std::max(max_row, r); }
 	}
 	if (!rows.empty() && max_row >= table.size() / Stride) { return std::unexpected(PleError{.failure = Failure::RowOutOfRange}); }
-	if constexpr (resizable) { out.resize(*bytes); }
-	std::forward<Policy>(policy).share(rows.size(), [table, rows, staging = std::span{out}](std::size_t idx) {
+	std::forward<Policy>(policy).share(rows.size(), [table, rows, staging](std::size_t idx) {
 		gather_token_fixed<Stride>(table, rows[idx], staging, idx);
 	});
 	return bytes;
@@ -239,142 +215,6 @@ public:
 
 private:
 	PleFormat format_;
-};
-
-/** Owning sender that gathers `batch_rows` from an owned table slice into a fresh staging vector. */
-export [[nodiscard]] auto gather_owned_sender(PleFormat format, std::vector<std::byte> table, std::vector<RowIds> batch_rows) {
-	return exec::from_result<std::vector<std::byte>, PleError>(
-	    [format, owned_table = std::move(table), rows = std::move(batch_rows)] -> core::Result<std::vector<std::byte>, PleError> {
-		    auto staging = std::vector<std::byte>{};
-		    auto const ok = dispatch_stride(format, [&]<std::size_t S> { return gather_rows_fixed<S>(SerialPolicy{}, owned_table, rows, staging); });
-		    if (!ok) { return std::unexpected(ok.error()); }
-		    return staging;
-	    });
-}
-
-enum class LeaseState : std::uint8_t { Consumed, Live };
-
-/** Lifecycle state of one pinned host-to-GPU PLE DMA staging slot. */
-export enum class SlotState : std::uint8_t { Free, Writing, InFlight };
-
-export template<std::size_t Slots>
-class StagingRing;
-
-/** Move-only linear token for one staging ring slot in `Phase`; dropping a live lease aborts immediately. */
-export template<SlotState Phase>
-class [[nodiscard]] SlotLease {
-	static_assert(Phase == SlotState::Writing || Phase == SlotState::InFlight);
-	using ViewByte = std::conditional_t<Phase == SlotState::Writing, std::byte, std::byte const>;
-
-public:
-	SlotLease(SlotLease const&) = delete;
-	auto operator=(SlotLease const&) -> SlotLease& = delete;
-	constexpr SlotLease(SlotLease&& other) noexcept
-	    : slot_{other.slot_}, byte_offset_{other.byte_offset_}, bytes_{other.bytes_},
-	      state_{std::exchange(other.state_, LeaseState::Consumed)} {}
-	constexpr auto operator=(SlotLease&& other) noexcept -> SlotLease& {
-		if (this != &other) {
-			core::invariant(state_ == LeaseState::Consumed);
-			slot_ = other.slot_; byte_offset_ = other.byte_offset_; bytes_ = other.bytes_;
-			state_ = std::exchange(other.state_, LeaseState::Consumed);
-		}
-		return *this;
-	}
-	constexpr ~SlotLease() { core::invariant(state_ == LeaseState::Consumed); }
-
-	[[nodiscard]] constexpr auto active() const noexcept -> bool { return state_ == LeaseState::Live; }
-	[[nodiscard]] constexpr auto slot() const -> std::size_t { core::invariant(active()); return slot_; }
-	[[nodiscard]] constexpr auto byte_offset() const -> std::size_t { core::invariant(active()); return byte_offset_; }
-	[[nodiscard]] constexpr auto bytes() const -> std::size_t { core::invariant(active()); return bytes_; }
-	[[nodiscard]] constexpr auto view(std::span<ViewByte> backing) const -> std::span<ViewByte> {
-		core::invariant(active() && backing.size() >= byte_offset_ && backing.size() - byte_offset_ >= bytes_);
-		return backing.subspan(byte_offset_, bytes_);
-	}
-
-private:
-	template<std::size_t>
-	friend class StagingRing;
-	constexpr SlotLease(std::size_t slot, std::size_t byte_offset, std::size_t bytes) noexcept
-	    : slot_{slot}, byte_offset_{byte_offset}, bytes_{bytes} {}
-	constexpr auto consume() noexcept -> void { state_ = LeaseState::Consumed; }
-
-	std::size_t slot_;
-	std::size_t byte_offset_;
-	std::size_t bytes_;
-	LeaseState state_{LeaseState::Live};
-};
-
-export using WriteLease = SlotLease<SlotState::Writing>;
-export using InFlightLease = SlotLease<SlotState::InFlight>;
-
-/** Fixed-capacity linear state machine governing host-to-GPU PLE DMA staging slots with zero stored borrows. */
-export template<std::size_t Slots>
-class StagingRing {
-	static_assert(Slots > 0, "staging ring must hold at least one slot");
-
-public:
-	static constexpr std::size_t capacity = Slots;
-
-	explicit constexpr StagingRing(std::size_t slot_bytes) : slot_bytes_{slot_bytes} {
-		core::invariant(slot_bytes_ > 0 && slot_bytes_ <= std::numeric_limits<std::size_t>::max() / Slots);
-	}
-	StagingRing(StagingRing const&) = delete;
-	auto operator=(StagingRing const&) -> StagingRing& = delete;
-	constexpr StagingRing(StagingRing&& other) noexcept
-	    : slot_bytes_{other.slot_bytes_}, next_slot_{other.next_slot_}, states_{other.states_} { other.states_.fill(SlotState::Free); }
-	constexpr auto operator=(StagingRing&& other) noexcept -> StagingRing& {
-		if (this != &other) {
-			core::invariant(count(SlotState::Free) == Slots);
-			slot_bytes_ = other.slot_bytes_; next_slot_ = other.next_slot_; states_ = other.states_;
-			other.states_.fill(SlotState::Free);
-		}
-		return *this;
-	}
-	constexpr ~StagingRing() { core::invariant(count(SlotState::Free) == Slots); }
-
-	[[nodiscard]] constexpr auto slot_bytes() const noexcept -> std::size_t { return slot_bytes_; }
-	[[nodiscard]] constexpr auto total_bytes() const noexcept -> std::size_t { return Slots * slot_bytes_; }
-	[[nodiscard]] constexpr auto state(std::size_t slot) const -> SlotState { core::invariant(slot < Slots); return states_[slot]; }
-	[[nodiscard]] constexpr auto count(SlotState target) const noexcept -> std::size_t {
-		return static_cast<std::size_t>(std::ranges::count(states_, target));
-	}
-
-	[[nodiscard]] constexpr auto acquire_write() -> std::optional<WriteLease> {
-		for (auto step = std::size_t{0}; step < Slots; ++step) {
-			auto const idx = (next_slot_ + step) % Slots;
-			if (states_[idx] == SlotState::Free) {
-				states_[idx] = SlotState::Writing;
-				next_slot_ = (idx + 1) % Slots;
-				return WriteLease{idx, idx * slot_bytes_, slot_bytes_};
-			}
-		}
-		return std::nullopt;
-	}
-
-	[[nodiscard]] constexpr auto commit_for_dma(WriteLease lease, std::size_t bytes) -> InFlightLease {
-		core::invariant(bytes <= slot_bytes_);
-		auto const idx = consume_slot(lease);
-		states_[idx] = SlotState::InFlight;
-		return InFlightLease{idx, idx * slot_bytes_, bytes};
-	}
-
-	constexpr auto abort_write(WriteLease lease) -> void { states_[consume_slot(lease)] = SlotState::Free; }
-	constexpr auto complete_dma(InFlightLease lease) -> void { states_[consume_slot(lease)] = SlotState::Free; }
-
-private:
-	template<SlotState Phase>
-	[[nodiscard]] constexpr auto consume_slot(SlotLease<Phase>& lease) -> std::size_t {
-		auto const bytes_ok = Phase == SlotState::Writing ? (lease.bytes_ == slot_bytes_) : (lease.bytes_ <= slot_bytes_);
-		core::invariant(lease.active() && lease.slot_ < Slots && states_[lease.slot_] == Phase &&
-		                lease.byte_offset_ == lease.slot_ * slot_bytes_ && bytes_ok);
-		auto const idx = lease.slot_;
-		lease.consume();
-		return idx;
-	}
-
-	std::size_t slot_bytes_;
-	std::size_t next_slot_ = 0;
-	std::array<SlotState, Slots> states_{};
 };
 
 }

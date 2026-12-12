@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import std;
 import engine.core;
-import engine.exec;
 import engine.ple;
 import engine.testing;
 import engine.thread_pool;
@@ -9,7 +8,6 @@ import engine.thread_pool;
 namespace {
 
 namespace core = engine::core;
-namespace ex = engine::exec;
 namespace ple = engine::ple;
 namespace t = engine::testing;
 
@@ -155,11 +153,6 @@ auto gather_round_trips_for_format(t::Context& ctx, ple::PleFormat format, std::
 			if (!ctx.expect(std::ranges::equal(src, dst), "gathered head row matches source")) { return; }
 		}
 	}
-	auto waited = ex::wait<ple::PleError>(
-	    ex::when_all(ple::hash_batch_sender(ple::PleHistory{}, tokens), ple::gather_owned_sender(format, table, mapped_rows)));
-	if (!waited || !waited->has_value()) { ctx.expect(false, "stdexec when_all succeeds"); return; }
-	auto const& [hashed, gathered_bytes] = **waited;
-	ctx.expect(hashed.rows == *real_rows && hashed.next_history == history && gathered_bytes == serial_out, "sender matches serial");
 	auto empty_out = std::vector<std::byte>{};
 	auto const empty_res = prefetcher.gather_rows(table, std::span<ple::RowIds const>{}, empty_out);
 	ctx.expect(empty_res.has_value() && *empty_res == 0, "empty batch succeeds with zero bytes");
@@ -170,123 +163,6 @@ auto gather_round_trips_for_format(t::Context& ctx, ple::PleFormat format, std::
 	ctx.expect(max_res.has_value() && *max_res == per_token &&
 	               std::ranges::equal(std::span{table}.subspan((table_rows - 1) * stride, stride), std::span{one_out}.first(stride)),
 	           "max valid row index gathers cleanly");
-}
-
-static_assert(!std::is_copy_constructible_v<ple::WriteLease> && !std::is_copy_assignable_v<ple::WriteLease>);
-static_assert(!std::is_copy_constructible_v<ple::InFlightLease> && !std::is_copy_assignable_v<ple::InFlightLease>);
-static_assert(std::is_nothrow_move_constructible_v<ple::WriteLease> && std::is_nothrow_move_constructible_v<ple::InFlightLease>);
-static_assert(!std::same_as<ple::WriteLease, ple::InFlightLease>);
-static_assert(!std::is_copy_constructible_v<ple::StagingRing<4>> && std::is_nothrow_move_constructible_v<ple::StagingRing<4>>);
-
-static_assert([] consteval {
-	auto ring = ple::StagingRing<2>{4096};
-	if (ring.total_bytes() != 8192 || ring.count(ple::SlotState::Free) != 2) { return false; }
-	auto w0 = ring.acquire_write();
-	auto w1 = ring.acquire_write();
-	if (!w0 || !w1 || ring.acquire_write().has_value()) { return false; }
-	if (w0->slot() != 0 || w0->byte_offset() != 0 || w1->slot() != 1 || w1->byte_offset() != 4096) { return false; }
-	auto moved_w = std::move(*w0);
-	if (w0->active() || !moved_w.active()) { return false; }
-	auto dma0 = ring.commit_for_dma(std::move(moved_w), 2048);
-	ring.abort_write(std::move(*w1));
-	if (ring.state(0) != ple::SlotState::InFlight || ring.state(1) != ple::SlotState::Free || dma0.bytes() != 2048) { return false; }
-	auto moved_ring = std::move(ring);
-	moved_ring.complete_dma(std::move(dma0));
-	return moved_ring.count(ple::SlotState::Free) == 2;
-}());
-
-auto staging_ring_linear_lifecycle_oracle(t::Context& ctx, ple::PleFormat format, std::uint64_t seed) -> void {
-	auto constexpr slots = std::size_t{4};
-	auto constexpr tokens_per_slot = std::size_t{8};
-	auto constexpr table_rows = std::size_t{256};
-	auto const stride = ple::row_bytes(format);
-	auto const per_token = ple::token_bytes(format);
-	auto const slot_bytes = tokens_per_slot * per_token;
-	auto ring = ple::StagingRing<slots>{slot_bytes};
-	auto backing = std::vector<std::byte>(ring.total_bytes(), std::byte{0});
-	auto table = std::vector<std::byte>(table_rows * stride);
-	auto rng = t::generator(seed);
-	for (auto& b : table) { b = static_cast<std::byte>(rng() & 0xffU); }
-	auto const prefetcher = ple::Prefetcher{format};
-
-	auto model = std::array<ple::SlotState, slots>{};
-	model.fill(ple::SlotState::Free);
-	auto expected_payloads = std::array<std::vector<std::byte>, slots>{};
-	auto writes = std::vector<ple::WriteLease>{};
-	auto inflights = std::vector<ple::InFlightLease>{};
-
-	auto const verify_ring = [&] {
-		for (auto s = std::size_t{0}; s < slots; ++s) {
-			if (!ctx.expect_eq(ring.state(s), model.at(s))) { return false; }
-		}
-		return ctx.expect_eq(ring.count(ple::SlotState::Free), static_cast<std::size_t>(std::ranges::count(model, ple::SlotState::Free))) &&
-		       ctx.expect_eq(ring.count(ple::SlotState::Writing), static_cast<std::size_t>(std::ranges::count(model, ple::SlotState::Writing))) &&
-		       ctx.expect_eq(ring.count(ple::SlotState::InFlight), static_cast<std::size_t>(std::ranges::count(model, ple::SlotState::InFlight)));
-	};
-
-	auto op_dist = std::uniform_int_distribution<int>{0, 3};
-	auto batch_dist = std::uniform_int_distribution<std::size_t>{1, tokens_per_slot};
-	for (auto step = 0; step < 300; ++step) {
-		auto const op = op_dist(rng);
-		if (op == 0) {
-			auto acquired = ring.acquire_write();
-			auto const had_free = std::ranges::any_of(model, [](ple::SlotState s) { return s == ple::SlotState::Free; });
-			if (!ctx.expect_eq(acquired.has_value(), had_free)) { break; }
-			if (acquired) {
-				auto const slot = acquired->slot();
-				ctx.expect(model.at(slot) == ple::SlotState::Free && acquired->byte_offset() == slot * slot_bytes &&
-				               acquired->bytes() == slot_bytes,
-				           "acquired slot matches free oracle entry");
-				model.at(slot) = ple::SlotState::Writing;
-				writes.push_back(std::move(*acquired));
-			}
-		} else if (op == 1 && !writes.empty()) {
-			auto const pick = rng() % writes.size();
-			auto lease = std::move(writes.at(pick));
-			writes.erase(writes.begin() + static_cast<std::ptrdiff_t>(pick));
-			auto const slot = lease.slot();
-			auto const n = batch_dist(rng);
-			auto rows = std::vector<ple::RowIds>(n);
-			for (auto& r : rows) {
-				for (auto& h : r) { h = core::narrow<std::uint32_t>(rng() % table_rows); }
-			}
-			auto const written = prefetcher.gather_rows(table, rows, lease.view(backing));
-			if (!ctx.expect(written.has_value() && *written == n * per_token, "gather into WriteLease view succeeds")) {
-				ring.abort_write(std::move(lease));
-				model.at(slot) = ple::SlotState::Free;
-				break;
-			}
-			auto ref = std::vector<std::byte>(*written);
-			auto const ref_ok = prefetcher.gather_rows(table, rows, ref);
-			ctx.expect(ref_ok.has_value() && *ref_ok == *written, "reference gather succeeds");
-			expected_payloads.at(slot) = std::move(ref);
-			auto dma = ring.commit_for_dma(std::move(lease), *written);
-			ctx.expect(dma.slot() == slot && dma.byte_offset() == slot * slot_bytes && dma.bytes() == *written &&
-			               std::ranges::equal(dma.view(backing), expected_payloads.at(slot)),
-			           "committed InFlightLease exposes exact gathered payload");
-			model.at(slot) = ple::SlotState::InFlight;
-			inflights.push_back(std::move(dma));
-		} else if (op == 2 && !writes.empty()) {
-			auto const pick = rng() % writes.size();
-			auto lease = std::move(writes.at(pick));
-			writes.erase(writes.begin() + static_cast<std::ptrdiff_t>(pick));
-			auto const slot = lease.slot();
-			ring.abort_write(std::move(lease));
-			model.at(slot) = ple::SlotState::Free;
-		} else if (op == 3 && !inflights.empty()) {
-			auto const pick = rng() % inflights.size();
-			auto dma = std::move(inflights.at(pick));
-			inflights.erase(inflights.begin() + static_cast<std::ptrdiff_t>(pick));
-			auto const slot = dma.slot();
-			ctx.expect(std::ranges::equal(dma.view(backing), expected_payloads.at(slot)), "in-flight slot uncorrupted until complete_dma");
-			ring.complete_dma(std::move(dma));
-			model.at(slot) = ple::SlotState::Free;
-		}
-		if (!verify_ring()) { break; }
-	}
-	for (auto& w : writes) { ring.abort_write(std::move(w)); }
-	for (auto& dma : inflights) { ring.complete_dma(std::move(dma)); }
-	ctx.expect_eq(ring.count(ple::SlotState::Free), slots);
 }
 
 auto errors_are_refused_cleanly_and_transparently(t::Context& ctx) -> void {
@@ -307,8 +183,6 @@ auto errors_are_refused_cleanly_and_transparently(t::Context& ctx) -> void {
 	ctx.expect_eq(prefetcher.gather(small_table, std::array<std::uint32_t, 1>{1}, history, staging).error().failure, ple::Failure::TableSizeMismatch);
 	ctx.expect_eq(prefetcher.gather_parallel(pool, small_table, std::array<std::uint32_t, 1>{1}, history, staging).error().failure,
 	              ple::Failure::TableSizeMismatch);
-	auto const err = ex::wait<ple::PleError>(ple::hash_batch_sender(ple::PleHistory{}, std::vector<std::uint32_t>{ple::vocab_size}));
-	ctx.expect(err.has_value() && !err->has_value() && err->error().failure == ple::Failure::TokenOutOfRange, "sender propagates error");
 	for (auto const f : {ple::Failure::TokenOutOfRange, ple::Failure::TableSizeMismatch, ple::Failure::RowOutOfRange, ple::Failure::DestinationTooSmall}) {
 		ctx.expect_eq(ple::PleError{.failure = f}.retry(), core::Retry::Permanent);
 	}
@@ -324,8 +198,6 @@ auto main(int argc, char** argv) -> int {
 	    t::test("randomized_batch_seed_202", [](t::Context& ctx) { randomized_batch_matches_sequential_and_oracle(ctx, 202); }),
 	    t::test("gather_round_trip_bf16", [](t::Context& ctx) { gather_round_trips_for_format(ctx, ple::PleFormat::Bf16, 303); }),
 	    t::test("gather_round_trip_fp8", [](t::Context& ctx) { gather_round_trips_for_format(ctx, ple::PleFormat::Fp8E4m3, 404); }),
-	    t::test("staging_ring_lifecycle_bf16", [](t::Context& ctx) { staging_ring_linear_lifecycle_oracle(ctx, ple::PleFormat::Bf16, 505); }),
-	    t::test("staging_ring_lifecycle_fp8", [](t::Context& ctx) { staging_ring_linear_lifecycle_oracle(ctx, ple::PleFormat::Fp8E4m3, 606); }),
 	    t::test("errors_refused_transparently", errors_are_refused_cleanly_and_transparently),
 	});
 }
