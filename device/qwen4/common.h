@@ -28,6 +28,17 @@ inline constexpr Count l2_line_bytes = model::l2_line_bytes;
 
 inline constexpr sampling::Candidate padding = {.logit = -__builtin_inff(), .id = static_cast<int>(model::vocab)};
 
+enum class RouterStatus : unsigned char { Finite, Nonfinite };
+enum class ScoreOutput : unsigned char { Omit, Copy };
+// Both launches return owned host scores before the next can reuse these cells.
+struct StepResults {
+	sampling::Candidate scores[model::max_verify_rows * sampling::top_k_bound];
+	sampling::Settled settled[model::slots];
+	RouterStatus routes[model::cards][model::max_verify_rows];
+};
+static_assert(__is_standard_layout(StepResults) && __is_trivially_copyable(StepResults) && alignof(StepResults) == 8 &&
+              sizeof(sampling::Settled) == 8 && sizeof(StepResults) == sizeof(StepResults::scores) + sizeof(StepResults::settled) + sizeof(StepResults::routes));
+
 enum class HcInjectMode : unsigned char { Disabled = 0, Enabled = 1 };
 
 #if defined(__CUDA_ARCH__)

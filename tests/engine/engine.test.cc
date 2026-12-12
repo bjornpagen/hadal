@@ -630,7 +630,6 @@ auto dual_gpu_non_deadlocking_enqueue_and_settled_slot_abi(t::Context& ctx) -> v
 			ctx.expect(launched.has_value(), "both cards enqueue decode concurrently without blocking");
 			ctx.expect_eq(fake.live(fake_driver::Kind::Event), std::size_t{0});
 
-			// Verify neither card launched `hadal_gdn_replay_commit` prematurely before `settled_out` is read!
 			auto saw_c0_mega = false;
 			auto saw_c1_mega = false;
 			auto saw_premature_commit = false;
@@ -638,30 +637,28 @@ auto dual_gpu_non_deadlocking_enqueue_and_settled_slot_abi(t::Context& ctx) -> v
 				auto const& l = fake.launches()[i];
 				if (l.entry == "hadal_mega_step_tier_a_bf16kv") {
 					auto const p = read_launch_params<qmega::MegaParams>(l);
-					ctx.expect(p && eng::device_address_of(p->top64_out) == driver::CUdeviceptr{0}, "Logprobs::Off mega top64_out is null");
+					ctx.expect(p && p->score_output == qmega::ScoreOutput::Omit, "Logprobs::Off skips score output");
 					if (l.ordinal == 0) { saw_c0_mega = true; } else if (l.ordinal == 1) { saw_c1_mega = true; }
 				}
 				if (l.entry == "hadal_gdn_replay_commit") { saw_premature_commit = true; }
 			}
 			ctx.expect(saw_c0_mega && saw_c1_mega, "both cards queued megakernel before any event wait");
-			ctx.expect(!saw_premature_commit, "GDN replay commit not launched prematurely before settled_out readback");
+			ctx.expect(!saw_premature_commit, "GDN replay commit not launched prematurely before settled readback");
 
-			// Proposal IDs travel in the same slot order as the verifier rows.
+			auto& results = hw.step_results.host().front();
 			auto const settle = [&] {
-				hw.settled_out.host()[0] = eng::SettledSlot{.accepted = 0, .token = 999};
-				hw.settled_out.host()[5] = eng::SettledSlot{.accepted = 2, .token = 777};
+				results.settled[0] = {.accepted = 0, .token = 999};
+				results.settled[5] = {.accepted = 2, .token = 777};
 			};
 			settle();
 			auto const launches_pre_complete = fake.launches().size();
 			auto const done = eng::CudaBackend{}.complete_decode(hw, decode_in);
 			if (ctx.expect(done.has_value(), "CudaBackend::complete_decode succeeded")) {
 				ctx.expect_eq(done->rows.size(), std::size_t{1});
-				// Must read `settled_out[5]`, take the staged draft tokens `[101, 202]`, and append bonus `777` ONCE!
 				auto const& committed = done->rows[0].spec_outcome.committed_tokens;
 				ctx.expect_eq(committed, (std::vector<tok::Id>{101, 202, 777}));
 				ctx.expect_eq(done->rows[0].spec_outcome.accepted_drafts, std::size_t{2});
 			}
-			// Verify `hadal_gdn_replay_commit` launched on BOTH cards AFTER `settled_out` readback!
 			auto commit_c0 = false;
 			auto commit_c1 = false;
 			for (auto i = launches_pre_complete; i < fake.launches().size(); ++i) {
@@ -669,11 +666,10 @@ auto dual_gpu_non_deadlocking_enqueue_and_settled_slot_abi(t::Context& ctx) -> v
 				if (l.entry == "hadal_gdn_replay_commit" && l.ordinal == 0) { commit_c0 = true; }
 				if (l.entry == "hadal_gdn_replay_commit" && l.ordinal == 1) { commit_c1 = true; }
 			}
-			ctx.expect(commit_c0 && commit_c1, "GDN replay commit ran on BOTH cards after reading settled_out");
+			ctx.expect(commit_c0 && commit_c1, "GDN replay commit ran on BOTH cards after reading settled");
 
-			// Verify `CudaBackend::complete_prefill` reads `prefill_settled_out[slot=5]` + `top64_out` Off/On ABI!
-			hw.prefill_settled_out.host()[0] = 111;
-			hw.prefill_settled_out.host()[5] = 888;
+			results.settled[0] = {.accepted = 0, .token = 111};
+			results.settled[5] = {.accepted = 0, .token = 888};
 			auto pre_in = eng::PrefillStepInput{
 			    .chunk = {.slot = slot5, .request = {1}, .from = 0, .tokens = {10, 20}, .read = sched::Read::Last, .rule = greedy_rule},
 			    .presence_penalty = 0.0,
@@ -689,30 +685,32 @@ auto dual_gpu_non_deadlocking_enqueue_and_settled_slot_abi(t::Context& ctx) -> v
 			ctx.expect(eng::CudaBackend{}.launch_prefill(hw, pre_in).has_value() &&
 			           eng::CudaBackend{}.launch_decode(hw, decode_in).has_value(), "Logprobs::On launched");
 			auto const check_top64 = [&](std::size_t from, std::size_t to, json::Logprobs mode) {
+				auto const output = mode == json::Logprobs::On ? qmega::ScoreOutput::Copy : qmega::ScoreOutput::Omit;
 				for (auto i = from; i < to; ++i) {
 					auto const& l = fake.launches()[i];
 					if (l.entry == "hadal_prefill_lm_head_last") {
 						auto const p = read_launch_params<engine::qwen4_prefill::PrefillLmHeadParams>(l);
-						ctx.expect(p && eng::device_address_of(p->top64_out) == (mode == json::Logprobs::On && l.ordinal == 0 ? hw.prefill_top64_out.device_address() : driver::CUdeviceptr{0}), "prefill top64_out");
+						ctx.expect(p && eng::device_address_of(p->results) == hw.step_results.device_address() && p->score_output == output, "prefill score output");
 					} else if (l.entry == "hadal_mega_step_tier_a_bf16kv") {
 						auto const p = read_launch_params<qmega::MegaParams>(l);
-						ctx.expect(p && eng::device_address_of(p->top64_out) == (mode == json::Logprobs::On && l.ordinal == 0 ? hw.mega_top64_out.device_address() : driver::CUdeviceptr{0}), "mega top64_out");
+						ctx.expect(p && eng::device_address_of(p->results) == hw.step_results.device_address() && p->score_output == output, "mega score output");
 					}
 				}
 			};
 			check_top64(pre_off_mark, lp_on_mark, json::Logprobs::Off);
 			check_top64(lp_on_mark, fake.launches().size(), json::Logprobs::On);
-			settle();
+			auto const scores = std::span{results.scores};
 			auto const stale = DoubleBackend::synthetic_top64(777);
-			std::ranges::copy(stale, hw.prefill_top64_out.host().subspan(5 * stale.size()).begin());
+			std::ranges::copy(stale, scores.subspan(5 * stale.size()).begin());
 			ctx.expect(!eng::CudaBackend{}.complete_prefill(hw, pre_in), "reject a score row from a different slot");
-			std::ranges::copy(stale, hw.mega_top64_out.host().begin());
-			ctx.expect(!eng::CudaBackend{}.complete_decode(hw, decode_in), "reject scores missing an accepted draft");
-			std::ranges::copy(DoubleBackend::synthetic_top64(888), hw.prefill_top64_out.host().subspan(5 * stale.size()).begin());
-			for (auto const [k, id] : std::array<std::pair<std::size_t, tok::Id>, 3>{{{0, 101}, {1, 202}, {2, 777}}}) {
-				std::ranges::copy(DoubleBackend::synthetic_top64(id), hw.mega_top64_out.host().subspan(k * stale.size()).begin());
-			}
+			std::ranges::copy(DoubleBackend::synthetic_top64(888), scores.subspan(5 * stale.size()).begin());
 			auto const pre_lp = eng::CudaBackend{}.complete_prefill(hw, pre_in);
+			settle();
+			std::ranges::copy(stale, scores.begin());
+			ctx.expect(!eng::CudaBackend{}.complete_decode(hw, decode_in), "reject scores missing an accepted draft");
+			for (auto const [k, id] : std::array<std::pair<std::size_t, tok::Id>, 3>{{{0, 101}, {1, 202}, {2, 777}}}) {
+				std::ranges::copy(DoubleBackend::synthetic_top64(id), scores.subspan(k * stale.size()).begin());
+			}
 			auto const dec_lp = eng::CudaBackend{}.complete_decode(hw, decode_in);
 			ctx.expect(pre_lp && pre_lp->scores && pre_lp->scores->emitted.id == 888U && dec_lp && dec_lp->rows[0].scores.size() == 3 &&
 			           dec_lp->rows[0].scores[0].emitted.id == 101U && dec_lp->rows[0].scores[2].emitted.id == 777U, "Logprobs::On reads back prefill + verify top64");

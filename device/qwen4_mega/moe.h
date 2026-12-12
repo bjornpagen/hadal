@@ -43,7 +43,7 @@ __attribute__((device, always_inline)) inline void run_router_topk(MegaExec& exe
 		}
 		exec.sync_cta();
 		if (exec.warp == 0U) {
-			qwen4::moe_router_top8_softmax_warp(sh.logits, exec.lane,
+			qwen4::moe_router_top8_softmax_warp(sh.logits, exec.lane, params.results->routes[static_cast<model::Count>(params.card)][row],
 			                                    [&] __attribute__((always_inline)) (unsigned k, unsigned expert_id, float weight) {
 				                                    topk_out[static_cast<model::Count>(row) * model::top_k_experts + k] = {
 				                                        .expert_id = expert_id, .weight = weight};

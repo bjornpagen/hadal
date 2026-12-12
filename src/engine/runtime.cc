@@ -293,16 +293,10 @@ template<kv::Geometry G>
 	auto host_ctrl = contexts[0].allocate_mapped<HostControls, 1>(config.host_slab_policy);
 	if (!host_ctrl) { return std::unexpected(from_device_error(host_ctrl.error())); }
 
-	auto settled = contexts[0].allocate_mapped<SettledSlot, model::slots>(config.host_slab_policy);
-	if (!settled) { return std::unexpected(from_device_error(settled.error())); }
-	auto pref_settled = contexts[0].allocate_mapped<int, model::slots>(config.host_slab_policy);
-	if (!pref_settled) { return std::unexpected(from_device_error(pref_settled.error())); }
+	auto results = contexts[0].allocate_mapped<qwen4_mega::StepResults, 1>(config.host_slab_policy);
+	if (!results) { return std::unexpected(from_device_error(results.error())); }
 	auto draft_rb = contexts[0].allocate_mapped<int, model::max_verify_rows>(config.host_slab_policy);
 	if (!draft_rb) { return std::unexpected(from_device_error(draft_rb.error())); }
-	auto mega_top64 = contexts[0].allocate_mapped<sampling::Candidate, model::max_verify_rows * qwen4_mega::lm_head_top_k>(config.host_slab_policy);
-	if (!mega_top64) { return std::unexpected(from_device_error(mega_top64.error())); }
-	auto pref_top64 = contexts[0].allocate_mapped<sampling::Candidate, model::slots * qwen4_prefill::lm_head_top_k>(config.host_slab_policy);
-	if (!pref_top64) { return std::unexpected(from_device_error(pref_top64.error())); }
 
 	// Startup owns the first window of the empty KV spill slab until both transfers complete.
 	static_assert(kv_layout.host_dma_total_bytes >= weight_upload_chunk_bytes);
@@ -331,11 +325,8 @@ template<kv::Geometry G>
 	    .ple_staging_slab = std::move(*ple_slab),
 	    .host_dma_slab = std::move(*host_dma),
 	    .host_control_slab = std::move(*host_ctrl),
-	    .settled_out = std::move(*settled),
-	    .prefill_settled_out = std::move(*pref_settled),
+	    .step_results = std::move(*results),
 	    .draft_tokens_readback = std::move(*draft_rb),
-	    .mega_top64_out = std::move(*mega_top64),
-	    .prefill_top64_out = std::move(*pref_top64),
 	    .weight_tables = std::move(*weight_tables),
 	    .kv_layout = kv_layout,
 	    .ple_weight_scale = bundle.ple_weight_scale(),

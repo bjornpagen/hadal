@@ -299,8 +299,8 @@ struct MegaParams {
 	float const* presence_penalties;
 	sampling::Rule const* sampling_rules;
 	float ple_weight_scale;
-	sampling::Settled* settled_out;
-	sampling::Candidate* top64_out;
+	qwen4::StepResults* results;
+	qwen4::ScoreOutput score_output;
 	model::Card card;
 };
 

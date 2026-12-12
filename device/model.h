@@ -661,7 +661,7 @@ struct PrefillWorkspaceLayout {
 	Slice hc_streams, df2_prompt_taps, hc_inj, phase_sync_counter, hidden_rows;
 	Slice hc_norm_scratch, hc_z_scratch, hc_sub_in_f32, ple_v, ple_sig_g;
 	Slice proj_scratch, gdn_z, gdn_a_buf, gdn_b_buf, qsa_idx_qk_buf, qsa_k_buf, qsa_v_buf, qsa_idx_scores_ws;
-	Slice local_out, moe_router_logits, moe_top8_ids, moe_top8_weights, moe_csr_offsets, moe_csr_tile_prefix;
+	Slice local_out, moe_router_logits, moe_top8_weights, moe_csr_offsets, moe_csr_tile_prefix;
 	Slice moe_csr_rows, moe_gate_buf, moe_up_buf;
 	Slice moe_shared_gate, moe_shared_up, moe_shared_out, moe_slot_out, moe_peer_rx;
 	Slice lm_head_approx, lm_head_upper, lm_head_cta_top64, lm_head_peer_top64;
@@ -718,7 +718,6 @@ inline constexpr auto prefill_workspace = [] consteval {
 	cursor = l.hc_norm_scratch.offset;
 	l.local_out = reserve(rows);
 	l.moe_router_logits = reserve(m * num_experts * bf16);
-	l.moe_top8_ids = reserve(pairs * u32);
 	l.moe_top8_weights = reserve(pairs * f32);
 	l.moe_csr_offsets = reserve((num_experts + 1) * u32);
 	l.moe_csr_tile_prefix = reserve((num_experts + 1) * u32);

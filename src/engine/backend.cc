@@ -21,15 +21,6 @@ import :weights;
 
 namespace engine::engine {
 
-/** Host-mapped mirror of `device::sampling::Settled` (`{accepted, token}`) written per slot by the persistent megakernel. */
-export struct SettledSlot {
-	int accepted;
-	int token;
-};
-
-static_assert(sizeof(SettledSlot) == 8 && alignof(SettledSlot) == 4 && std::is_standard_layout_v<SettledSlot> &&
-              std::is_trivially_copyable_v<SettledSlot>);
-
 static_assert(qwen4_mega::lm_head_top_k == qwen4_prefill::lm_head_top_k && qwen4_mega::lm_head_top_k == sampling::top_k_bound);
 
 export struct TokenScore {
@@ -139,11 +130,8 @@ export struct DeviceHardware {
 	driver::MappedSlab ple_staging_slab;
 	driver::MappedSlab host_dma_slab;
 	driver::MappedArray<HostControls, 1> host_control_slab;
-	driver::MappedArray<SettledSlot, model::slots> settled_out;
-	driver::MappedArray<int, model::slots> prefill_settled_out;
+	driver::MappedArray<qwen4_mega::StepResults, 1> step_results;
 	driver::MappedArray<int, model::max_verify_rows> draft_tokens_readback;
-	driver::MappedArray<sampling::Candidate, model::max_verify_rows * qwen4_mega::lm_head_top_k> mega_top64_out;
-	driver::MappedArray<sampling::Candidate, model::slots * qwen4_prefill::lm_head_top_k> prefill_top64_out;
 	std::array<CardWeightTables, model::cards> weight_tables;
 	KvPoolLayout kv_layout;
 
@@ -345,6 +333,16 @@ export [[nodiscard]] auto wait_streams(DeviceHardware const& hw, std::array<driv
 	return second;
 }
 
+[[nodiscard]] auto wait_routed(DeviceHardware const& hw, std::chrono::steady_clock::time_point deadline, std::string_view phase)
+    -> core::Result<void, EngineError> {
+	auto const ready = wait_streams(hw, hw.compute_streams, deadline, phase);
+	// The mapping starts finite. A fault ends the worker, so the host never has to clear a live device result.
+	if (ready && std::ranges::contains(hw.step_results.host().front().routes | std::views::join, qwen4_mega::RouterStatus::Nonfinite)) {
+		return refuse(EngineFault::RuntimeFailed, "nonfinite MoE router logit");
+	}
+	return ready;
+}
+
 [[nodiscard]] auto stage_and_upload(DeviceHardware& hw, std::size_t card, std::size_t state_offset,
                                     std::span<std::uint32_t const> words) -> core::Result<void, EngineError> {
 	auto const host = hw.host_control_slab.host();
@@ -403,7 +401,8 @@ using VerifyTaps = TapPlanes<qwen4_mega::mega_workspace.df2_mix_taps, model::max
 struct PrefillCardView {
 	DeviceHardware& hw;
 	PrefillStepInput const& input;
-	std::size_t idx;
+	model::Card card;
+	std::size_t idx = std::to_underlying(card);
 	driver::Context const& ctx = hw.contexts[idx];
 	driver::Stream const& stream = hw.compute_streams[idx];
 	qwen4_prefill::PrefillProgram const& prog = hw.prefill_programs[idx];
@@ -671,8 +670,9 @@ struct PrefillCardView {
 		                                ws_base + pws.moe_router_logits.offset); !ok) { return ok; }
 		auto route = qwen4_prefill::PrefillMoeRouteParams{};
 		route.sub_tokens = chunk_tokens;
+		route.card = card;
+		bind_device(route.results, hw.step_results.device_address());
 		bind_device(route.router_logits, ws_base + pws.moe_router_logits.offset);
-		bind_device(route.top8_ids, ws_base + pws.moe_top8_ids.offset);
 		bind_device(route.top8_weights, ws_base + pws.moe_top8_weights.offset);
 		bind_device(route.csr_offsets, ws_base + pws.moe_csr_offsets.offset);
 		bind_device(route.csr_tile_prefix, ws_base + pws.moe_csr_tile_prefix.offset);
@@ -735,7 +735,6 @@ struct PrefillCardView {
 	}
 
 	[[nodiscard]] auto finish() const -> core::Result<void, EngineError> {
-		auto const card = idx == 0 ? model::Card::Zero : model::Card::One;
 		if (auto ok = PromptTaps::inject(hw, idx, input.chunk.slot, taps); !ok) { return ok; }
 		if (input.chunk.read == sched::Read::Last) {
 			if (auto const ok = launch_hc_pre<qwen4_prefill::HcInjectMode::SkipInject>(mega_w.final_hc, {}); !ok) { return ok; }
@@ -766,11 +765,9 @@ struct PrefillCardView {
 			auto const sampler = card == model::Card::One ? peer_ws : ws_base;
 			bind_device(lm.sampler_inbox, sampler + pws.lm_head_peer_top64.offset);
 			bind_device(lm.sampler_flag, sampler + pws.lm_head_peer_flag.offset);
-			if (card == model::Card::Zero) {
-				lm.rule = input.chunk.rule;
-				bind_device(lm.settled_out, hw.prefill_settled_out.device_address());
-				if (input.logprobs == json::Logprobs::On) { bind_device(lm.top64_out, hw.prefill_top64_out.device_address()); }
-			}
+			lm.rule = input.chunk.rule;
+			bind_device(lm.results, hw.step_results.device_address());
+			if (input.logprobs == json::Logprobs::On) { lm.score_output = qwen4_mega::ScoreOutput::Copy; }
 			if (auto const ok = qwen4_prefill::launch_lm_head_last(ctx, prog, stream, lm); !ok) {
 				return std::unexpected(from_device_error(ok.error()));
 			}
@@ -827,6 +824,7 @@ export [[nodiscard]] auto draft_tokens(DeviceHardware& hw, sched::Row const& row
 		auto const slot = core::narrow<unsigned>(r.row.slot.index());
 		// Repeated slots would rewrite a presence image still being read by DMA.
 		core::invariant((mega.slot_mask & (1U << slot)) == 0U);
+		if (r.logprobs == json::Logprobs::On) { mega.score_output = qwen4_mega::ScoreOutput::Copy; }
 		control.sampling_rules[slot] = r.row.rule;
 		control.presence_penalties[slot] = static_cast<float>(r.presence.penalty());
 		mega.slot_mask |= 1U << slot;
@@ -852,11 +850,9 @@ export [[nodiscard]] auto draft_tokens(DeviceHardware& hw, sched::Row const& row
 	auto const peer_ws = hw.workspace_slabs[1 - idx].address();
 
 	auto any_presence = false;
-	auto any_logprobs = json::Logprobs::Off;
 
 	for (auto const& r : input.rows) {
 		auto const slot = core::narrow<std::size_t>(r.row.slot.index());
-		if (r.logprobs == json::Logprobs::On) { any_logprobs = json::Logprobs::On; }
 		if (auto const words = r.presence.card(idx); !words.empty()) {
 			any_presence = true;
 			auto const off = slot * presence_card_words * sizeof(std::uint32_t);
@@ -891,8 +887,7 @@ export [[nodiscard]] auto draft_tokens(DeviceHardware& hw, sched::Row const& row
 	bind_device(mega.presence_penalties, st_base + device_state_layout.presence_penalties);
 	bind_device(mega.sampling_rules, st_base + device_state_layout.sampling_rules);
 	mega.ple_weight_scale = hw.ple_weight_scale;
-	bind_device(mega.settled_out, hw.settled_out.device_address());
-	bind_device(mega.top64_out, card == model::Card::Zero && any_logprobs == json::Logprobs::On ? hw.mega_top64_out.device_address() : driver::CUdeviceptr{0});
+	bind_device(mega.results, hw.step_results.device_address());
 	mega.card = card;
 	return mega;
 }
@@ -1122,7 +1117,7 @@ export struct CudaBackend {
 
 	[[nodiscard]] auto launch_prefill(DeviceHardware& hw, PrefillStepInput const& input) const -> core::Result<void, EngineError> {
 		core::invariant(!input.chunk.tokens.empty() && input.chunk.tokens.size() <= sched::tuning.chunk_tokens);
-		auto const cards = std::array{PrefillCardView{.hw = hw, .input = input, .idx = 0}, PrefillCardView{.hw = hw, .input = input, .idx = 1}};
+		auto const cards = std::array{PrefillCardView{.hw = hw, .input = input, .card = model::Card::Zero}, PrefillCardView{.hw = hw, .input = input, .card = model::Card::One}};
 		if (auto ok = both_cards([&](std::size_t i) { return cards[i].begin(); }); !ok) { return ok; }
 		// A full host launch queue can block behind a kernel waiting for its peer. Enqueue both ends before the next phase.
 		for (auto layer = std::uint32_t{0}; layer < model::layers; ++layer) {
@@ -1142,21 +1137,22 @@ export struct CudaBackend {
 	[[nodiscard]] auto complete_prefill(DeviceHardware& hw, PrefillStepInput const& input) const
 	    -> core::Result<PrefillStepOutput, EngineError> {
 		auto const start = std::chrono::steady_clock::now();
-		if (auto const waited = wait_streams(hw, hw.compute_streams, input.deadline, "prefill"); !waited) { return std::unexpected(waited.error()); }
-		auto sampled = std::optional<tokenizer::Id>{};
-		auto scores = std::optional<RowScores>{};
+		if (auto const waited = wait_routed(hw, input.deadline, "prefill"); !waited) { return std::unexpected(waited.error()); }
+		auto const& [candidates, settlements, _] = hw.step_results.host().front();
+		auto output = PrefillStepOutput{};
 		if (input.chunk.read == sched::Read::Last) {
 			auto const slot = core::narrow<std::size_t>(input.chunk.slot.index());
-			auto const token = core::try_narrow<tokenizer::Id>(hw.prefill_settled_out.host()[slot]);
+			auto const& [_, id] = std::span{settlements}[slot];
+			auto const token = core::try_narrow<tokenizer::Id>(id);
 			if (!token) { return refuse(EngineFault::RuntimeFailed, "invalid prefill token"); }
-			auto const table = hw.prefill_top64_out.host().subspan(slot * sampling::top_k_bound);
+			auto const table = std::span{candidates}.subspan(slot * sampling::top_k_bound);
 			auto const checked = read_row(input.grammar_masks, input.logprobs, table, 0, *token);
-			sampled = *token;
 			if (!checked) { return std::unexpected(checked.error()); }
-			scores = *checked;
+			output.done.sampled = *token;
+			output.scores = *checked;
 		}
-		auto const elapsed = std::max(std::chrono::nanoseconds{1}, std::chrono::steady_clock::now() - start);
-		return PrefillStepOutput{.done = sched::ChunkDone{.sampled = sampled, .took = elapsed}, .scores = scores};
+		output.done.took = std::max(std::chrono::nanoseconds{1}, std::chrono::steady_clock::now() - start);
+		return output;
 	}
 
 	[[nodiscard]] auto launch_decode(DeviceHardware& hw, DecodeStepInput const& input) const -> core::Result<void, EngineError> {
@@ -1175,16 +1171,17 @@ export struct CudaBackend {
 	[[nodiscard]] auto complete_decode(DeviceHardware& hw, DecodeStepInput const& input) const
 	    -> core::Result<DecodeStepOutput, EngineError> {
 		auto const start = std::chrono::steady_clock::now();
-		if (auto const waited = wait_streams(hw, hw.compute_streams, input.deadline, "decode"); !waited) { return std::unexpected(waited.error()); }
+		if (auto const waited = wait_routed(hw, input.deadline, "decode"); !waited) { return std::unexpected(waited.error()); }
+		auto const& [candidates, settlements, _] = hw.step_results.host().front();
 		auto results = std::vector<DecodeRowResult>{};
 		results.reserve(input.rows.size());
 		auto commit_mask = std::uint64_t{0};
 		auto row_cursor = 0UZ;
 		for (auto const& row_in : input.rows) {
 			auto const slot = core::narrow<std::size_t>(row_in.row.slot.index());
-			auto const& settled = hw.settled_out.host()[slot];
-			auto const accepted = core::try_narrow<std::size_t>(settled.accepted);
-			auto const token = core::try_narrow<tokenizer::Id>(settled.token);
+			auto const& [accepted_count, id] = std::span{settlements}[slot];
+			auto const accepted = core::try_narrow<std::size_t>(accepted_count);
+			auto const token = core::try_narrow<tokenizer::Id>(id);
 			if (!accepted || *accepted > row_in.proposals.size() || !token) {
 				return refuse(EngineFault::RuntimeFailed, std::format("invalid verifier outcome for slot {}", slot));
 			}
@@ -1199,7 +1196,7 @@ export struct CudaBackend {
 			if (row_in.logprobs == json::Logprobs::On) { scores.reserve(committed.size()); }
 			for (auto i = 0UZ; i < committed.size(); ++i) {
 				if (i + 1 < committed.size() && sched::ends_turn(committed[i])) { return refuse(EngineFault::RuntimeFailed, "tokens after stop"); }
-				auto const checked = read_row(input.grammar_masks, row_in.logprobs, hw.mega_top64_out.host(), row_cursor + i, committed[i]);
+				auto const checked = read_row(input.grammar_masks, row_in.logprobs, candidates, row_cursor + i, committed[i]);
 				if (!checked) { return std::unexpected(checked.error()); }
 				if (*checked) { scores.push_back(**checked); }
 				commit_mask |= std::uint64_t{1} << (row_cursor + i);

@@ -181,9 +181,10 @@ struct PrefillGdnAbParams {
 };
 
 struct PrefillMoeRouteParams {
-	uint32_t sub_tokens, reserved0;
+	uint32_t sub_tokens;
+	model::Card card;
 	prims::Bf16 const* router_logits;
-	uint32_t* top8_ids;
+	qwen4::StepResults* results;
 	float* top8_weights;
 	uint32_t *csr_offsets, *csr_tile_prefix, *csr_rows;
 };
@@ -214,8 +215,8 @@ struct PrefillLmHeadParams {
 	sampling::Candidate *cta_top64, *sampler_inbox;
 	uint32_t* sampler_flag;
 	sampling::Rule rule;
-	int* settled_out;
-	sampling::Candidate* top64_out;
+	qwen4::StepResults* results;
+	qwen4::ScoreOutput score_output;
 };
 
 template<class... T>

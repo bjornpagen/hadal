@@ -15,39 +15,41 @@ namespace engine::device::qwen4 {
 
 /** Deterministic warp-cooperative 256-expert softmax + top-8 selection (zero local arrays, zero `.local` spill). */
 template<class LogitElem, class EmitFn>
-__attribute__((device, always_inline)) inline void moe_router_top8_softmax_warp(LogitElem const* logits, unsigned lane, EmitFn&& emit) {
+__attribute__((device, always_inline)) inline void moe_router_top8_softmax_warp(LogitElem const* logits, unsigned lane, RouterStatus& status, EmitFn&& emit) {
 	float vals[8], local_max = -__builtin_inff(), local_sum = 0.0F;
 #pragma unroll
 	for (int e = 0; e < 8; ++e) {
 		vals[e] = act_as_f32(logits[static_cast<unsigned>(e) * 32U + lane]);
-		local_max = __builtin_fmaxf(local_max, vals[e]);
+		local_max = __builtin_fmaxf(local_max, __builtin_isfinite(vals[e]) ? vals[e] : __builtin_inff());
 	}
 	float const max_l = prims::warp_max(local_max);
+	// A failed row must still finish both ranks' exchanges. The existing max vote covers even a single negative infinity.
+	if (lane == 0U && max_l == __builtin_inff()) { status = RouterStatus::Nonfinite; }
 #pragma unroll
 	for (int e = 0; e < 8; ++e) { vals[e] = prims::sfu::fast_exp(vals[e] - max_l); local_sum += vals[e]; }
 	float const inv_sum = prims::sfu::rcp_approx(prims::warp_sum(local_sum));
+	// Nonnegative FP32 magnitudes sort as unsigned words. The sign bit distinguishes every live choice from zeroed winners.
+	unsigned keys[8];
 #pragma unroll
-	for (int e = 0; e < 8; ++e) { vals[e] *= inv_sum; }
+	for (int e = 0; e < 8; ++e) { keys[e] = __builtin_bit_cast(unsigned, vals[e] * inv_sum) | 0x8000'0000U; }
 
 	unsigned chosen_e = 0U;
 	float chosen_w = 0.0F, top_sum = 0.0F;
 	for (unsigned k = 0U; k < static_cast<unsigned>(model::top_k_experts); ++k) {
-		float lane_best = -1.0F;
-		unsigned lane_best_e = static_cast<unsigned>(model::num_experts);
+		unsigned lane_best = 0U, lane_best_e = lane;
 #pragma unroll
-		for (int e = 0; e < 8; ++e) {
-			unsigned const exp_id = static_cast<unsigned>(e) * 32U + lane;
-			if (vals[e] > lane_best || (vals[e] == lane_best && exp_id < lane_best_e)) { lane_best = vals[e]; lane_best_e = exp_id; }
+		for (unsigned e = 0U; e < 8U; ++e) {
+			if (keys[e] > lane_best) { lane_best = keys[e]; lane_best_e = e * 32U + lane; }
 		}
-		float const best_p = prims::warp_max(lane_best);
-		unsigned const best_e = prims::warp_min(lane_best == best_p ? lane_best_e : static_cast<unsigned>(model::num_experts));
+		unsigned const best = prims::warp_max(lane_best);
+		unsigned const best_e = prims::warp_min(lane_best == best ? lane_best_e : static_cast<unsigned>(model::num_experts));
+		float const best_p = __builtin_bit_cast(float, best & 0x7fff'ffffU);
 		if (lane == k) { chosen_e = best_e; chosen_w = best_p; }
 		top_sum += best_p;
 #pragma unroll
-		for (int e = 0; e < 8; ++e) { if (static_cast<unsigned>(e) * 32U + lane == best_e) { vals[e] = -2.0F; } }
+		for (unsigned e = 0U; e < 8U; ++e) { if (e * 32U + lane == best_e) { keys[e] = 0U; } }
 	}
-	float const inv_top = top_sum > 0.0F ? prims::sfu::rcp_approx(top_sum) : 0.0F;
-	if (lane < static_cast<unsigned>(model::top_k_experts)) { emit(lane, chosen_e, chosen_w * inv_top); }
+	if (lane < static_cast<unsigned>(model::top_k_experts)) { emit(lane, chosen_e, chosen_w * prims::sfu::rcp_approx(top_sum)); }
 }
 
 /** Combines one 8-BF16 chunk of `sg_val * shared_chunk + sum_{k=0..7}(route_weight(k) * routed_chunk(k))`. */

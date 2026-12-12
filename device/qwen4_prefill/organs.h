@@ -19,7 +19,11 @@ namespace engine::device::qwen4_prefill {
 inline constexpr prims::Budget organ_light_budget = {.threads = 256, .registers_per_thread = 48, .shared_bytes = 0, .blocks_per_sm = 2};
 inline constexpr prims::Budget organ_norm_budget = {.threads = 256, .registers_per_thread = 64, .shared_bytes = 128, .blocks_per_sm = 2};
 inline constexpr prims::Budget organ_ab_budget = {.threads = 256, .registers_per_thread = 96, .shared_bytes = 4096, .blocks_per_sm = 2};
-inline constexpr prims::Budget organ_moe_route_budget = {.threads = 256, .registers_per_thread = 64, .shared_bytes = 4096, .blocks_per_sm = 1};
+struct MoeRouteShared {
+	alignas(128) uint8_t routes[model::prefill_max_chunk_tokens * model::top_k_experts];
+	uint32_t cursor[model::num_experts / prims::sm86.warp_threads][model::num_experts];
+};
+inline constexpr prims::Budget organ_moe_route_budget = {.threads = model::num_experts, .registers_per_thread = 64, .shared_bytes = sizeof(MoeRouteShared), .blocks_per_sm = 1};
 inline constexpr prims::Budget organ_lm_head_budget = {.threads = 256, .registers_per_thread = 128, .shared_bytes = 16 * 1024, .blocks_per_sm = 1};
 
 static_assert(prims::fits(organ_light_budget) && prims::fits(organ_norm_budget) && prims::fits(organ_ab_budget) &&
@@ -31,18 +35,15 @@ namespace organ_detail {
 
 struct NormShared { alignas(128) float warp_scratch[32]; };
 struct GdnAbShared { alignas(128) float warp_acc[8][16][8]; };
-struct MoeRouteShared { alignas(128) uint32_t counts[model::num_experts], tile_counts[model::num_experts]; };
 struct LmHeadShared {
 	alignas(128) prims::Bf16 x_smem[model::hidden];
 	alignas(128) sampling::Candidate cta_top64[lm_head_top_k], tmp_top64[lm_head_top_k];
 	alignas(128) sampling::Survivors surv;
-	alignas(16) sampling::Rule rule_smem;
 	alignas(16) double warp_l1[8], warp_l2[8];
 };
 
 static_assert(sizeof(NormShared) <= static_cast<model::Count>(organ_norm_budget.shared_bytes) &&
               sizeof(GdnAbShared) <= static_cast<model::Count>(organ_ab_budget.shared_bytes) &&
-              sizeof(MoeRouteShared) <= static_cast<model::Count>(organ_moe_route_budget.shared_bytes) &&
               sizeof(LmHeadShared) <= static_cast<model::Count>(organ_lm_head_budget.shared_bytes));
 
 __attribute__((device, always_inline)) inline void nvlink_sync_and_hc_inject(PrefillHcInjectParams const& params) {
@@ -228,49 +229,47 @@ __attribute__((device, always_inline)) inline void run_gdn_ab(PrefillGdnAbParams
 }
 
 __attribute__((device, always_inline)) inline void run_moe_route_csr(PrefillMoeRouteParams const& params) {
-	if (prims::block() != 0U || params.sub_tokens == 0U) {
-		return;
-	}
-	auto& sh = prims::shared_layout<organ_moe_route_budget, organ_detail::MoeRouteShared>();
+	auto& sh = prims::shared_layout<organ_moe_route_budget, MoeRouteShared>();
+	constexpr uint32_t warps = prims::warps(organ_moe_route_budget), k = model::top_k_experts;
+	static_assert(model::num_experts == 256 && k <= prims::sm86.warp_threads && warps <= model::max_verify_rows);
 	uint32_t const tid = prims::thread_in_block(), warp = prims::warp_in_block(), ln = prims::lane();
-
-	for (uint32_t tok = warp; tok < params.sub_tokens; tok += 8U) {
-		model::Count const dst_base = static_cast<model::Count>(tok) * model::top_k_experts;
-		qwen4::moe_router_top8_softmax_warp(params.router_logits + static_cast<model::Count>(tok) * model::num_experts, ln,
-		                                    [&] __attribute__((always_inline)) (unsigned k, unsigned eid, float w) {
-			                                    params.top8_ids[dst_base + k] = eid;
-			                                    params.top8_weights[dst_base + k] = w;
-		                                    });
-	}
+	for (auto& counts : sh.cursor) { counts[tid] = 0U; }
 	prims::sync_block();
 
-	uint32_t const total_pairs = params.sub_tokens * static_cast<uint32_t>(model::top_k_experts);
-	uint32_t cnt = 0U;
-	for (uint32_t i = 0U; i < total_pairs; ++i) {
-		cnt += params.top8_ids[i] == tid ? 1U : 0U;
+	// Contiguous warp intervals concatenate in token order. Each expert wins at most once per token.
+	uint32_t const first = params.sub_tokens * warp / warps, end = params.sub_tokens * (warp + 1U) / warps;
+	for (uint32_t tok = first; tok < end; ++tok) {
+		qwen4::moe_router_top8_softmax_warp(params.router_logits + static_cast<model::Count>(tok) * model::num_experts, ln, params.results->routes[static_cast<model::Count>(params.card)][warp],
+		    [&] __attribute__((always_inline)) (unsigned slot, unsigned eid, float w) {
+			    uint32_t const i = tok * k + slot;
+			    ++sh.cursor[warp][eid];
+			    sh.routes[i] = static_cast<uint8_t>(eid);
+			    params.top8_weights[i] = w;
+		    });
+		prims::sync_warp();
 	}
-	sh.counts[tid] = cnt;
-	sh.tile_counts[tid] = (cnt + static_cast<uint32_t>(moe_grouped_m_tile) - 1U) / static_cast<uint32_t>(moe_grouped_m_tile);
 	prims::sync_block();
 
 	if (tid == 0U) {
 		uint32_t off = 0U, t_off = 0U;
-		for (uint32_t e = 0U; e < static_cast<uint32_t>(model::num_experts); ++e) {
+		for (uint32_t e = 0U;; ++e) {
 			params.csr_offsets[e] = off;
 			params.csr_tile_prefix[e] = t_off;
-			off += sh.counts[e];
-			t_off += sh.tile_counts[e];
+			if (e == model::num_experts) { break; }
+			uint32_t const start = off;
+			for (auto& counts : sh.cursor) {
+				off += counts[e];
+				counts[e] = off - counts[e];
+			}
+			t_off += (off - start + moe_grouped_m_tile - 1U) / moe_grouped_m_tile;
 		}
-		params.csr_offsets[model::num_experts] = off;
-		params.csr_tile_prefix[model::num_experts] = t_off;
 	}
 	prims::sync_block();
 
-	uint32_t write_pos = params.csr_offsets[tid];
-	for (uint32_t i = 0U; i < total_pairs; ++i) {
-		if (params.top8_ids[i] == tid) {
-			params.csr_rows[write_pos++] = i;
-		}
+	for (uint32_t tok = first; tok < end; ++tok) {
+		uint32_t const i = tok * k + ln;
+		if (ln < k) { params.csr_rows[sh.cursor[warp][sh.routes[i]]++] = i; }
+		prims::sync_warp();
 	}
 }
 
@@ -342,12 +341,11 @@ __attribute__((device, always_inline)) inline void run_lm_head_last(PrefillLmHea
 	qwen4::merge_top64_on_sampler(params.card, ln, sh.cta_top64, params.sampler_inbox, params.sampler_flag,
 	                              params.nvlink_generation, sh.tmp_top64);
 	if (tid != 0U || params.card != model::Card::Zero) { return; }
-	if (params.top64_out != nullptr) {
-		sampling::Candidate* const dst = params.top64_out + static_cast<model::Count>(params.slot) * lm_head_top_k;
+	if (params.score_output == qwen4::ScoreOutput::Copy) {
+		sampling::Candidate* const dst = params.results->scores + static_cast<model::Count>(params.slot) * lm_head_top_k;
 		for (uint32_t i = 0U; i < top_k; ++i) { dst[i] = sh.tmp_top64[i]; }
 	}
-	sh.rule_smem = params.rule;
-	params.settled_out[params.slot] = qwen4::sample_top64_from_rule(sh.rule_smem, sh.tmp_top64, params.position, 0U, sh.surv);
+	params.results->settled[params.slot] = {.accepted = 0, .token = qwen4::sample_top64_from_rule(params.rule, sh.tmp_top64, params.position, 0U, sh.surv)};
 }
 
 #endif

@@ -204,7 +204,7 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 	}
 
 	// Only the sampler owns the merged rows and mapped results.
-	if (exec.cta != 0U || exec.tid != 0U || params.card != model::Card::Zero || params.sampling_rules == nullptr || params.settled_out == nullptr) {
+	if (exec.cta != 0U || exec.tid != 0U || params.card != model::Card::Zero) {
 		return;
 	}
 	auto settle = [&] __attribute__((always_inline)) (unsigned first, unsigned end) -> sampling::Settled {
@@ -212,8 +212,8 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 			unsigned const step = row - first, pos = params.row_positions[row];
 			model::Count const offset = static_cast<model::Count>(row) * lm_head_top_k;
 			auto const* const top64 = merged_top64_buf + offset;
-			if (params.top64_out != nullptr) {
-				for (unsigned i = 0U; i < top_k; ++i) { params.top64_out[offset + i] = top64[i]; }
+			if (params.score_output == qwen4::ScoreOutput::Copy) {
+				for (unsigned i = 0U; i < top_k; ++i) { params.results->scores[offset + i] = top64[i]; }
 			}
 			auto& target = sh.target_surv;
 			if (sh.rule_smem.filter.top_k <= 1) { sampling::write_point_mass(top64[0].id, target); }
@@ -244,7 +244,7 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 		unsigned end = first + 1U;
 		while (end < params.active_rows && params.row_slots[end] == slot) { ++end; }
 		sh.rule_smem = params.sampling_rules[slot];
-		params.settled_out[slot] = settle(first, end);
+		params.results->settled[slot] = settle(first, end);
 		first = end;
 	}
 }
