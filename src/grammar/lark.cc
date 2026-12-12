@@ -518,13 +518,14 @@ private:
 
 	[[nodiscard]] auto pattern(Pattern const& pat, std::size_t line) -> Result<regex::Expr> {
 		if (pat.text.size() > builder_.bounds().regex_bytes) { return refuse(Refusal::LarkTooLarge, at(line, "regex")); }
-		auto flags = std::string{};
-		for (auto const flag : pat.flags) {
-			if (flag == 'i' || flag == 's') { flags.push_back(flag); }
-			else if (flag != 'm' && flag != 'u') { return refuse_regex({.fault = regex::Fault::GroupSyntax, .offset = 0}, at(line, "regex flags")); }
-		}
-		auto parsed = regex::parse(store_, flags.empty() ? pat.text : std::format("(?{}:{})", flags, pat.text), regex::Matching::Whole);
-		return parsed ? Result<regex::Expr>{*parsed} : refuse_regex(parsed.error(), at(line, "regex"));
+		// A wrapper group lets a stray ')' in the pattern end the flag scope.
+		auto const text = pat.flags.empty() ? pat.text : std::format("(?{}){}", pat.flags, pat.text);
+		auto const parsed = regex::parse(store_, text, regex::Matching::Whole);
+		if (parsed) { return *parsed; }
+		auto const prefix = text.size() - pat.text.size();
+		auto const [fault, offset] = parsed.error();
+		return offset < prefix ? refuse_regex({.fault = fault, .offset = 0}, at(line, "regex flags"))
+		                       : refuse_regex({.fault = fault, .offset = offset - prefix}, at(line, "regex"));
 	}
 
 	[[nodiscard]] static auto single_scalar(std::string_view text) -> std::optional<char32_t> {

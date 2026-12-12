@@ -48,6 +48,7 @@ struct Tables {
 	std::array<Id, 256> byte_tokens;
 	/** BPE token ids sorted lexicographically by raw bytes for O(log V) `ignore_merges` whole-word lookup. */
 	std::vector<Id> by_bytes;
+	std::array<std::uint32_t, 257> first_byte_offsets;
 	Merges merges;
 	Unicode unicode;
 
@@ -57,8 +58,21 @@ struct Tables {
 	}
 
 	[[nodiscard]] auto find_whole(std::string_view raw) const -> std::optional<Id> {
-		auto const found = std::ranges::lower_bound(by_bytes, raw, std::less<>{}, [&](Id id) { return token(id); });
-		return found != by_bytes.end() && token(*found) == raw ? std::optional{*found} : std::nullopt;
+		if (raw.empty() || raw.size() > max_token_bytes) {
+			return std::nullopt;
+		}
+		auto const first = std::bit_cast<std::uint8_t>(raw.front());
+		if (raw.size() == 1) {
+			return byte_tokens.at(first);
+		}
+		auto const begin = first_byte_offsets.at(first);
+		auto const end = first_byte_offsets.at(std::size_t{first} + 1);
+		auto const range = std::span{by_bytes}.subspan(begin, end - begin);
+		auto const tail = raw.substr(1);
+		auto const found = std::ranges::lower_bound(range, tail, std::less<>{}, [&](Id id) {
+			return token(id).substr(1);
+		});
+		return found != range.end() && token(*found).substr(1) == tail ? std::optional{*found} : std::nullopt;
 	}
 };
 
@@ -112,8 +126,13 @@ struct Header {
 }
 
 [[nodiscard]] auto read_tokens(std::vector<std::uint32_t> ends, std::string bytes) -> core::Result<Tables, LoadError> {
-	auto tables =
-	    Tables{.bytes = std::move(bytes), .ends = std::move(ends), .byte_tokens = {}, .by_bytes = {}, .merges = {}, .unicode = {}};
+	auto tables = Tables{.bytes = std::move(bytes),
+	                     .ends = std::move(ends),
+	                     .byte_tokens = {},
+	                     .by_bytes = {},
+	                     .first_byte_offsets = {},
+	                     .merges = {},
+	                     .unicode = {}};
 	auto seen = std::array<bool, 256>{};
 	auto begin = std::uint32_t{0};
 	for (auto id = Id{0}; id < bpe_vocabulary; ++id) {
@@ -121,8 +140,9 @@ struct Header {
 		if (end <= begin || end - begin > max_token_bytes || end > tables.bytes.size()) {
 			return fail(Defect::Token);
 		}
+		auto const byte = std::bit_cast<std::uint8_t>(tables.bytes[begin]);
+		++tables.first_byte_offsets.at(std::size_t{byte} + 1);
 		if (end - begin == 1) {
-			auto const byte = std::bit_cast<std::uint8_t>(tables.bytes[begin]);
 			if (std::exchange(seen.at(byte), true)) {
 				return fail(Defect::Token);
 			}
@@ -133,6 +153,8 @@ struct Header {
 	if (begin != tables.bytes.size() || !std::ranges::all_of(seen, std::identity{})) {
 		return fail(Defect::Token);
 	}
+	auto& offsets = tables.first_byte_offsets;
+	std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
 	tables.by_bytes.resize(bpe_vocabulary);
 	std::ranges::iota(tables.by_bytes, Id{0});
 	std::ranges::sort(tables.by_bytes, [&](Id l, Id r) { return std::pair{tables.token(l), l} < std::pair{tables.token(r), r}; });

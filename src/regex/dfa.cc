@@ -21,12 +21,6 @@ export struct [[nodiscard]] AutomatonTooLarge {
 	[[nodiscard]] constexpr auto operator==(AutomatonTooLarge const&) const -> bool = default;
 };
 
-struct IdHash {
-	[[nodiscard]] constexpr auto operator()(std::uint32_t id) const -> std::size_t {
-		return static_cast<std::size_t>(core::splitmix64(id));
-	}
-};
-
 /** Deterministic automaton of one expression: states are distinct derivatives, transitions indexed by byte class. */
 export class Automaton {
 public:
@@ -38,13 +32,12 @@ public:
 		auto out = Automaton{};
 		out.classes_ = store.byte_classes(std::array{root});
 		out.class_count_ = std::uint32_t{*std::ranges::max_element(out.classes_)} + 1;
-		auto representatives = std::vector<std::uint8_t>(out.class_count_);
+		auto representatives = std::array<std::uint8_t, 256>{};
 		for (auto byte = 0U; byte < 256U; ++byte) {
 			representatives[out.classes_.at(byte)] = static_cast<std::uint8_t>(byte);
 		}
-		auto exprs = std::vector<Expr>{nothing};
-		auto index = core::FlatMap<std::uint32_t, State, IdHash>{};
-		index.insert_or_assign(nothing.id, dead);
+		auto exprs = std::vector<Expr>{};
+		auto index = core::FlatMap<std::uint32_t, State, U64Hash>{};
 		auto const intern = [&](Expr expr) -> std::optional<State> {
 			if (auto const found = index.find(expr.id)) {
 				return *found;
@@ -57,13 +50,13 @@ public:
 			index.insert_or_assign(expr.id, state);
 			return state;
 		};
-		auto const start = intern(root);
+		auto const start = intern(nothing).and_then([&](State) { return intern(root); });
 		if (!start) {
 			return std::unexpected(AutomatonTooLarge{});
 		}
 		out.start_ = *start;
 		for (auto state = State{0}; state < exprs.size(); ++state) {
-			for (auto const representative : representatives) {
+			for (auto const representative : std::span{representatives}.first(out.class_count_)) {
 				auto const next = intern(store.derivative(exprs[state], representative));
 				if (!next || store.full()) {
 					return std::unexpected(AutomatonTooLarge{});
@@ -120,14 +113,14 @@ private:
 
 	/** A literal's automaton built directly as a chain: names, keys and enum values are most lexemes. */
 	[[nodiscard]] static auto chain(std::string_view text, std::size_t budget) -> core::Result<Automaton, AutomatonTooLarge> {
-		if (text.size() + 2 > budget) {
+		if (budget < 2 || text.size() > budget - 2) {
 			return std::unexpected(AutomatonTooLarge{});
 		}
 		auto out = Automaton{};
-		// Class 0 is every byte not in the literal; each distinct byte in the literal gets its own class.
+		// Class zero groups absent bytes. When all 256 occur the last byte owns zero alone.
 		for (auto const letter : text) {
 			auto& assigned = out.classes_.at(std::bit_cast<std::uint8_t>(letter));
-			if (assigned == 0) {
+			if (assigned == 0 && out.class_count_ < std::numeric_limits<std::uint8_t>::max()) {
 				assigned = core::narrow<std::uint8_t>(++out.class_count_);
 			}
 		}

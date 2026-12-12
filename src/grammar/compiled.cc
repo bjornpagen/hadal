@@ -243,29 +243,50 @@ private:
 	Nonterminal start_{};
 };
 
-struct Requirement { Nonterminal lhs; std::vector<Nonterminal> needs; };
+struct Derivations {
+	std::vector<std::uint8_t> nullable;
+	std::vector<std::vector<std::size_t>> by_lhs;
+};
 
-[[nodiscard]] auto least_fixed_point(std::size_t nonterminals, std::span<Requirement const> rules) -> std::vector<bool> {
-	auto holds = std::vector<bool>(nonterminals, false);
+[[nodiscard]] auto derivations(std::size_t count, std::span<RuleSpec const> rules, std::span<std::uint8_t const> live) -> Derivations {
+	auto holds = std::vector<std::uint8_t>(count);
 	auto unmet = std::vector<std::size_t>(rules.size());
-	auto users = std::vector<std::vector<std::size_t>>(nonterminals);
+	auto terminals = std::vector<std::size_t>(rules.size());
+	auto users = std::vector<std::vector<std::size_t>>(count);
 	auto ready = std::vector<std::size_t>{};
-	for (auto const [index, r] : std::views::enumerate(rules)) {
-		auto const at = core::narrow<std::size_t>(index);
-		unmet[at] = r.needs.size();
-		for (auto const need : r.needs) { users[need.index].push_back(at); }
-		if (r.needs.empty()) { ready.push_back(at); }
-	}
-	while (!ready.empty()) {
-		auto const lhs = rules[ready.back()].lhs;
-		ready.pop_back();
-		if (holds[lhs.index]) { continue; }
-		holds[lhs.index] = true;
-		for (auto const user : users[lhs.index]) {
-			if (--unmet[user] == 0) { ready.push_back(user); }
+	for (auto at = 0UZ; at < rules.size(); ++at) {
+		auto const& rhs = rules[at].rhs;
+		unmet[at] = rhs.size();
+		for (auto const& sym : rhs) {
+			if (auto const nt = core::alternative<Nonterminal>(sym)) { users[nt->index].push_back(at); }
+			else { terminals[at] += live[std::get<Lexeme>(sym).index]; }
 		}
+		if (rhs.empty()) { ready.push_back(at); }
 	}
-	return holds;
+	auto const close = [&] {
+		while (!ready.empty()) {
+			auto const lhs = rules[ready.back()].lhs;
+			ready.pop_back();
+			if (holds[lhs.index] != 0) { continue; }
+			holds[lhs.index] = 1;
+			for (auto const user : users[lhs.index]) {
+				if (--unmet[user] == 0) { ready.push_back(user); }
+			}
+		}
+	};
+	// Every nullable rule is productive. Release live terminals into the same graph, leaving dead ones unmet.
+	close();
+	auto out = Derivations{.nullable = holds, .by_lhs = {}};
+	for (auto at = 0UZ; at < rules.size(); ++at) {
+		unmet[at] -= terminals[at];
+		if (terminals[at] != 0 && unmet[at] == 0) { ready.push_back(at); }
+	}
+	close();
+	out.by_lhs.resize(count);
+	for (auto at = 0UZ; at < rules.size(); ++at) {
+		if (unmet[at] == 0) { out.by_lhs[rules[at].lhs.index].push_back(at); }
+	}
+	return out;
 }
 
 struct U64Hash { [[nodiscard]] constexpr auto operator()(std::uint64_t k) const -> std::size_t { return static_cast<std::size_t>(core::splitmix64(k)); } };
@@ -287,7 +308,7 @@ auto Grammar::compile(Builder builder, Nonterminal start) -> core::Result<Gramma
 
 	auto automata = std::vector<std::optional<regex::Automaton>>{};
 	auto countings = std::vector<std::optional<Counting>>{};
-	auto lexeme_live = std::vector<bool>{};
+	auto lexeme_live = std::vector<std::uint8_t>{};
 	auto tables = core::FlatMap<std::uint64_t, std::optional<std::uint32_t>, U64Hash>{};
 	for (auto const& spec : builder.lexeme_specs()) {
 		auto automaton = build_dfa(spec.expr);
@@ -324,30 +345,8 @@ auto Grammar::compile(Builder builder, Nonterminal start) -> core::Result<Gramma
 		countings.push_back(counting);
 	}
 
-	auto prod_reqs = std::vector<Requirement>{};
-	for (auto const& r : all_rules) {
-		auto req = Requirement{.lhs = r.lhs, .needs = {}};
-		auto ok = true;
-		for (auto const& sym : r.rhs) {
-			if (auto const l = core::alternative<Lexeme>(sym)) {
-				if (!lexeme_live[l->index]) { ok = false; break; }
-			} else {
-				req.needs.push_back(std::get<Nonterminal>(sym));
-			}
-		}
-		if (ok) { prod_reqs.push_back(std::move(req)); }
-	}
-	auto const derives = least_fixed_point(builder.nonterminal_count(), prod_reqs);
-	if (!derives[start.index]) { return refuse(Refusal::Empty, ""); }
-
-	auto by_lhs = std::vector<std::vector<std::size_t>>(builder.nonterminal_count());
-	for (auto const [index, r] : std::views::enumerate(all_rules)) {
-		if (std::ranges::all_of(r.rhs, [&](Symbol const& s) {
-			    return core::match(s, [&](Lexeme l) { return bool{lexeme_live[l.index]}; }, [&](Nonterminal nt) { return bool{derives[nt.index]}; });
-		    })) {
-			by_lhs[r.lhs.index].push_back(core::narrow<std::size_t>(index));
-		}
-	}
+	auto const [nullable, by_lhs] = derivations(builder.nonterminal_count(), all_rules, lexeme_live);
+	if (by_lhs[start.index].empty()) { return refuse(Refusal::Empty, ""); }
 
 	auto nt_map = std::vector<std::optional<std::uint32_t>>(builder.nonterminal_count());
 	auto lex_map = std::vector<std::optional<std::uint32_t>>(builder.lexeme_specs().size());
@@ -406,6 +405,7 @@ auto Grammar::compile(Builder builder, Nonterminal start) -> core::Result<Gramma
 	out.nonterminal_terminals_.reserve(order.size());
 	auto const builder_nt_terminals = builder.nonterminal_terminals();
 	for (auto const [number, old] : std::views::enumerate(order)) {
+		out.nullable_.push_back(nullable[old.index]);
 		out.nonterminal_terminals_.push_back(builder_nt_terminals[old.index]);
 		for (auto const rule_index : by_lhs[old.index]) {
 			auto const rule_number = core::narrow<std::uint32_t>(out.rules_.size());
@@ -426,18 +426,6 @@ auto Grammar::compile(Builder builder, Nonterminal start) -> core::Result<Gramma
 		out.prediction_begin_.push_back(core::narrow<std::uint32_t>(out.predictions_.size()));
 	}
 
-	auto empties = std::vector<Requirement>{};
-	for (auto const& r : out.rules_) {
-		auto req = Requirement{.lhs = r.lhs, .needs = {}};
-		auto ok = true;
-		for (auto at = r.first; !std::holds_alternative<End>(out.slots_[at]); ++at) {
-			if (auto const nt = core::alternative<Nonterminal>(out.slots_[at])) { req.needs.push_back(*nt); }
-			else { ok = false; }
-		}
-		if (ok) { empties.push_back(std::move(req)); }
-	}
-	auto const nullable = least_fixed_point(order.size(), empties);
-	out.nullable_.assign(nullable.begin(), nullable.end());
 	out.start_ = {.index = 0};
 	return out;
 }

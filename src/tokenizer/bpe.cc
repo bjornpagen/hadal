@@ -31,7 +31,6 @@ struct Symbol {
 struct Candidate {
 	// Packs `(rank << 32) | left` so min-heap ordering lowers to one unsigned 64-bit comparison.
 	std::uint64_t priority;
-	Id left_id;
 	Id right_id;
 	Id result;
 	std::uint32_t right;
@@ -51,39 +50,32 @@ struct Scratch {
 };
 
 /** Applies rank-ordered BPE merges to one word in O(n log n) via a lazy-invalidated min-heap. */
-auto merge_word(Merges const& merges, Scratch& scratch, std::span<Id const> bytes) -> void {
-	auto const count = core::narrow<std::uint32_t>(bytes.size());
-	if (count == 0) {
-		return;
-	}
-	if (count == 1) {
-		scratch.ids.push_back(bytes[0]);
-		return;
-	}
-	if (count == 2) {
-		if (auto const found = merges.find(pair_key(bytes[0], bytes[1]))) {
-			scratch.ids.push_back(found->result);
-		} else {
-			scratch.ids.push_back(bytes[0]);
-			scratch.ids.push_back(bytes[1]);
+auto merge_word(Merges const& merges, Scratch& scratch, std::string_view raw, std::span<Id const, 256> byte_tokens) -> void {
+	auto const count = core::narrow<std::uint32_t>(raw.size());
+	core::invariant(count >= 2);
+	auto const bytes = raw | std::views::transform([&](char c) { return byte_tokens[std::bit_cast<std::uint8_t>(c)]; });
+	auto const add_pair = [&](std::uint32_t left, std::uint32_t right, Id lid, Id rid) {
+		auto const found = merges.find(pair_key(lid, rid));
+		if (!found) {
+			return false;
 		}
+		scratch.heap.push_back(
+		    Candidate{.priority = priority_of(found->rank, left), .right_id = rid, .result = found->result, .right = right});
+		return true;
+	};
+	scratch.heap.clear();
+	// A merge of two bytes would have been a whole-word hit, since every merge spells its operands verbatim.
+	if (count > 2) {
+		for (auto i = std::uint32_t{0}; i + 1 < count; ++i) {
+			std::ignore = add_pair(i, i + 1, bytes[i], bytes[i + 1]);
+		}
+	}
+	if (scratch.heap.empty()) {
+		scratch.ids.append_range(bytes);
 		return;
 	}
 	// Lowest rank merges first, breaking ties to the leftmost symbol as Hugging Face does.
 	auto const later = [](Candidate const& a, Candidate const& b) { return a.priority > b.priority; };
-	scratch.heap.clear();
-	for (auto i = std::uint32_t{0}; i + 1 < count; ++i) {
-		auto const lid = bytes[i];
-		auto const rid = bytes[i + 1];
-		if (auto const found = merges.find(pair_key(lid, rid))) {
-			scratch.heap.push_back(Candidate{
-			    .priority = priority_of(found->rank, i), .left_id = lid, .right_id = rid, .result = found->result, .right = i + 1});
-		}
-	}
-	if (scratch.heap.empty()) {
-		scratch.ids.insert(scratch.ids.end(), bytes.begin(), bytes.end());
-		return;
-	}
 	std::ranges::make_heap(scratch.heap, later);
 	auto& symbols = scratch.symbols;
 	symbols.clear();
@@ -97,14 +89,7 @@ auto merge_word(Merges const& merges, Scratch& scratch, std::span<Id const> byte
 	}
 	auto const enqueue = [&](std::uint32_t left) {
 		auto const right = symbols[left].next;
-		if (!right) {
-			return;
-		}
-		auto const lid = symbols[left].id;
-		auto const rid = symbols[*right].id;
-		if (auto const found = merges.find(pair_key(lid, rid))) {
-			scratch.heap.push_back(Candidate{
-			    .priority = priority_of(found->rank, left), .left_id = lid, .right_id = rid, .result = found->result, .right = *right});
+		if (right && add_pair(left, *right, symbols[left].id, symbols[*right].id)) {
 			std::ranges::push_heap(scratch.heap, later);
 		}
 	};
@@ -115,7 +100,8 @@ auto merge_word(Merges const& merges, Scratch& scratch, std::span<Id const> byte
 		auto const left_idx = top.left();
 		auto& left = symbols[left_idx];
 		auto& right = symbols[top.right];
-		if (left.next != top.right || right.previous != left_idx || left.id != top.left_id || right.id != top.right_id) {
+		// Only this pair can grow the left. Other merges move right.previous leftward or grow the right into a strictly longer token.
+		if (right.previous != left_idx || right.id != top.right_id) {
 			continue;
 		}
 		left.id = top.result;

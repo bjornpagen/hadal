@@ -62,19 +62,18 @@ export struct Bound { std::string literal; bool exclusive; };
 		if (at == begin || at != literal.size()) { return std::nullopt; }
 		out.exponent += sign * magnitude;
 	}
-	auto const first = out.digits.find_first_not_of('0');
-	out.digits = first == std::string::npos ? std::string{} : out.digits.substr(first);
+	out.digits.erase(0, out.digits.find_first_not_of('0'));
 	while (!out.digits.empty() && out.digits.back() == '0') { out.digits.pop_back(); ++out.exponent; }
 	if (out.digits.empty()) { out.negative = false; out.exponent = 0; }
 	return out;
 }
 
 [[nodiscard]] auto split(Decimal const& value) -> std::optional<Split> {
-	if (value.digits.empty()) { return Split{.whole = "0", .fraction = {}}; }
-	auto const whole_len = core::narrow<std::int64_t>(value.digits.size()) + value.exponent;
-	if (whole_len > std::int64_t{max_integer_digits} + 1 || -value.exponent > 4000) { return std::nullopt; }
-	if (value.exponent >= 0) { return Split{.whole = value.digits + std::string(core::narrow<std::size_t>(value.exponent), '0'), .fraction = {}}; }
+	// Beyond the last writable decimal place only a nonzero remainder matters for rounding.
+	auto const whole_len = std::max(-std::int64_t{max_fraction_digits}, core::narrow<std::int64_t>(value.digits.size()) + value.exponent);
+	if (whole_len > std::int64_t{max_integer_digits} + 1) { return std::nullopt; }
 	if (whole_len <= 0) { return Split{.whole = "0", .fraction = std::string(core::narrow<std::size_t>(-whole_len), '0') + value.digits}; }
+	if (value.exponent >= 0) { return Split{.whole = value.digits + std::string(core::narrow<std::size_t>(value.exponent), '0'), .fraction = {}}; }
 	auto const cut = core::narrow<std::size_t>(whole_len);
 	return Split{.whole = value.digits.substr(0, cut), .fraction = value.digits.substr(cut)};
 }
@@ -149,7 +148,7 @@ export struct Bound { std::string literal; bool exclusive; };
 		auto const decimal = read_decimal(bound->literal).value();
 		auto const parts = split(decimal);
 		if (!parts) { return decimal.negative != up ? std::nullopt : std::optional{Integer{.negative = up, .magnitude = widest()}}; }
-		auto const fractional = parts->fraction.find_first_not_of('0') != std::string::npos;
+		auto const fractional = !parts->fraction.empty();
 		auto mag = (fractional && (up != decimal.negative)) ? increment(parts->whole) : parts->whole;
 		auto out = Integer{.negative = mag == "0" ? false : decimal.negative, .magnitude = std::move(mag)};
 		if (bound->exclusive && !fractional) {
@@ -174,7 +173,7 @@ export struct Bound { std::string literal; bool exclusive; };
 }
 
 [[nodiscard]] auto fraction_at_least(regex::Store& store, std::string_view f, std::uint32_t budget) -> regex::Expr {
-	if (f.find_first_not_of('0') == std::string_view::npos) { return digits(store, 0, budget); }
+	if (f.empty()) { return digits(store, 0, budget); }
 	if (budget == 0) { return regex::nothing; }
 	auto choices = std::vector<regex::Expr>{store.concat(byte_of(store, f.front()), fraction_at_least(store, f.substr(1), budget - 1))};
 	if (f.front() < '9') { choices.push_back(store.concat(digit(store, static_cast<char>(f.front() + 1), '9'), digits(store, 0, budget - 1))); }

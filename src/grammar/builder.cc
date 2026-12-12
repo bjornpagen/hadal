@@ -159,37 +159,33 @@ public:
 
 	[[nodiscard]] auto separated(Symbol item, std::optional<Symbol> separator, std::uint32_t min, std::uint32_t max) -> Nonterminal {
 		core::invariant(min <= max && max > 0);
-		auto const step_rhs = [&](std::optional<Symbol> head, std::optional<Symbol> tail) {
-			auto out = std::vector<Symbol>{};
-			if (head) { out.push_back(*head); }
-			if (separator) { out.push_back(*separator); }
-			out.push_back(item);
-			if (tail) { out.push_back(*tail); }
-			return out;
-		};
-		auto const later_min = min == 0 ? std::uint32_t{0} : min - 1;
-		auto rest = nonterminal();
-		rule(rest, {});
-		if (max == regex::unbounded) {
-			rule(rest, step_rhs(rest, std::nullopt));
-		} else {
-			for (auto count = later_min; count + 1 < max; ++count) {
-				auto const before = nonterminal();
-				rule(before, {});
-				rule(before, step_rhs(std::nullopt, rest));
-				rest = before;
-			}
+		auto const open = max == regex::unbounded;
+		auto const plain = open && !separator && min <= 1;
+		// Each position has an item rule and each optional position adds epsilon. An open tail repeats on the left.
+		auto const positions = open ? std::max(std::size_t{min}, 1UZ) : std::size_t{max};
+		auto const nodes = positions + (open && !plain ? 1UZ : 0UZ);
+		auto const rules = plain ? 2UZ : nodes + (nodes - min);
+		auto const links = (nodes - 1) * (separator ? 2UZ : 1UZ);
+		auto const terms = plain ? 2UZ + min : nodes + links + (open ? 1UZ : 0UZ);
+		if (refused() || rules > bounds_.rules - rules_.size() || nonterminals_ > bounds_.rules - nodes ||
+		    rules + terms > bounds_.symbols - symbols_) {
+			overflow(Refusal::GrammarTooLarge);
+			return nonterminal();
 		}
-		for (auto count = std::uint32_t{0}; count < later_min; ++count) {
-			auto const before = nonterminal();
-			rule(before, step_rhs(std::nullopt, rest));
-			rest = before;
+		if (plain) { return min == 0 ? star(item) : plus(item); }
+		auto rest = std::optional<Nonterminal>{};
+		for (auto position = nodes; position > 0; --position) {
+			auto const out = nonterminal();
+			if (position > min) { rule(out, {}); }
+			auto rhs = std::vector<Symbol>{};
+			if (open && !rest) { rhs.emplace_back(out); }
+			if (separator && position > 1) { rhs.push_back(*separator); }
+			rhs.push_back(item);
+			if (rest) { rhs.emplace_back(*rest); }
+			rule(out, std::move(rhs));
+			rest = out;
 		}
-		if (nonterminals_ > bounds_.rules) { overflow(Refusal::GrammarTooLarge); }
-		auto const out = nonterminal();
-		if (min == 0) { rule(out, {}); }
-		rule(out, {item, rest});
-		return out;
+		return rest.value();
 	}
 
 private:
