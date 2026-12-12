@@ -192,12 +192,7 @@ __attribute__((device, always_inline)) inline void run_ple_conv(PrefillPleParams
 	uint32_t const ch_pair = cta * 128U + tid, ch0 = 2U * ch_pair, lane_c = ch0 / static_cast<uint32_t>(model::hidden);
 	uint32_t const v_pair = (ch0 % static_cast<uint32_t>(model::hidden)) / 2U;
 
-	float w0[model::ple_conv_k], w1[model::ple_conv_k];
-#pragma unroll
-	for (model::Count k = 0; k < model::ple_conv_k; ++k) {
-		w0[k] = prims::widen(params.conv_weight[static_cast<model::Count>(ch0) * model::ple_conv_k + k]);
-		w1[k] = prims::widen(params.conv_weight[static_cast<model::Count>(ch0 + 1U) * model::ple_conv_k + k]);
-	}
+	auto const [w0, w1] = qwen4::load_conv_pair(params.conv_weight, ch_pair, once);
 	model::Count const slot_state_base = static_cast<model::Count>(params.slot) * model::ple_conv_state_len * model::hc_hidden;
 	prims::Bf16x2 ring[model::ple_conv_state_len];
 #pragma unroll

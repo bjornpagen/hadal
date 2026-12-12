@@ -136,12 +136,7 @@ __attribute__((device, always_inline)) inline void run_gdn_layer(MegaExec& exec,
 
 	if (exec.cta < conv_ctas && exec.tid < static_cast<unsigned>(mega_threads / 2)) {
 		unsigned const pair = exec.cta * static_cast<unsigned>(mega_threads / 2) + exec.tid;
-		float w0[4], w1[4];
-#pragma unroll
-		for (unsigned k = 0U; k < 4U; ++k) {
-			w0[k] = load_bf16_at(w.conv_weight, static_cast<model::Count>(2U * pair) * model::gdn_conv_k + k, once);
-			w1[k] = load_bf16_at(w.conv_weight, static_cast<model::Count>(2U * pair + 1U) * model::gdn_conv_k + k, once);
-		}
+		auto const [w0, w1] = qwen4::load_conv_pair(w.conv_weight, pair, once);
 		for (unsigned slot = 0U; slot < static_cast<unsigned>(model::slots); ++slot) {
 			if (((params.slot_mask >> slot) & 1U) == 0U) { continue; }
 			model::Count const st_base = (static_cast<model::Count>(slot) * model::gdn_layers + gdn_layer) * (model::gdn_conv_k - 1) * model::gdn_conv_channels_per_card;

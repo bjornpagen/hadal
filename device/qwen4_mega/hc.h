@@ -56,14 +56,8 @@ __attribute__((device, always_inline)) inline void mix_from_normalized(MegaExec&
 
 		for (unsigned nt = 0U; nt < n_tiles; ++nt) {
 			unsigned const tok_base = nt * 8U;
-			if (ConsumerRole::holds(exec.warp)) {
-				unsigned const cw = ConsumerRole::rank(exec.warp);
-				for (unsigned idx = exec.lane; idx < 16U * 8U; idx += 32U) {
-					sh.scratch[cw][idx / 8U][idx % 8U] = 0.0F;
-				}
-			}
-			exec.sync_cta();
-
+			// All four projections assign each output to the same consumer lane until the final scatter.
+			prims::Accumulator mixed{};
 			for (unsigned lane_c = 0U; lane_c < static_cast<unsigned>(model::hc_count); ++lane_c) {
 				mega_tile_gemm_step<DenseDecoder, static_cast<unsigned>(model::hc_hidden), static_cast<unsigned>(model::hc_lowrank),
 				                    ActTile8x64, 1U>(
@@ -77,12 +71,12 @@ __attribute__((device, always_inline)) inline void mix_from_normalized(MegaExec&
 						    if (tok < active_rows) {
 							    model::Count const hn_off =
 							        static_cast<model::Count>(tok) * model::hc_hidden + static_cast<model::Count>(lane_c) * model::hidden;
-							    sh.scratch[cw][g][2U * t + sub] = __builtin_fmaf(
+							    mixed.reg[sub] = __builtin_fmaf(
 							        0.25F * prims::sfu::fast_sigmoid(acc.reg[sub]), load_bf16_at(hn + hn_off, static_cast<model::Count>(d_top), reused),
-							        sh.scratch[cw][g][2U * t + sub]);
-							    sh.scratch[cw][g + 8U][2U * t + sub] = __builtin_fmaf(
+							        mixed.reg[sub]);
+							    mixed.reg[2U + sub] = __builtin_fmaf(
 							        0.25F * prims::sfu::fast_sigmoid(acc.reg[2U + sub]),
-							        load_bf16_at(hn + hn_off, static_cast<model::Count>(d_top) + 8, reused), sh.scratch[cw][g + 8U][2U * t + sub]);
+							        load_bf16_at(hn + hn_off, static_cast<model::Count>(d_top) + 8, reused), mixed.reg[2U + sub]);
 						    }
 					    }
 				    });
@@ -90,21 +84,15 @@ __attribute__((device, always_inline)) inline void mix_from_normalized(MegaExec&
 
 			if (ConsumerRole::holds(exec.warp)) {
 				unsigned const cw = ConsumerRole::rank(exec.warp);
-				prims::sync_warp();
-				for (unsigned col_n = 0U; col_n < 8U; ++col_n) {
-					unsigned const tok = tok_base + col_n;
-					if (tok < active_rows && exec.lane < 8U) {
-						unsigned const rp = exec.lane * 2U;
-						prims::Bf16x2 const packed = prims::pack_bf16x2(sh.scratch[cw][rp][col_n], sh.scratch[cw][rp + 1U][col_n]);
-						model::Count const col_off = col_base + model::Count{16} * cw;
-						store_bf16x2_at(sub_in_out + static_cast<model::Count>(tok) * model::hidden + col_off, static_cast<model::Count>(exec.lane), packed, reused);
-						if constexpr (TapMode == DFlash2Tap::Capture) {
-							// Capture `attn_hyper_connection` mix output (never `mean(h)`) for DFlash2 taps.
-							store_bf16x2_at(df2_taps + (static_cast<model::Count>(tap_slot) * model::max_verify_rows + tok) * model::hidden + col_off,
-							                static_cast<model::Count>(exec.lane), packed, reused);
-						}
-					}
-				}
+				scatter_gemm_tile_chunks(sh.scratch, cw, mixed, exec.lane, tok_base, active_rows,
+				    [&] __attribute__((always_inline)) (unsigned tok, unsigned half_c, prims::Chunk out) {
+					    model::Count const off = static_cast<model::Count>(tok) * model::hidden + col_base + model::Count{16} * cw;
+					    prims::store(aligned_ptr<prims::Chunk>(sub_in_out + off) + half_c, out, reused);
+					    if constexpr (TapMode == DFlash2Tap::Capture) {
+						    model::Count const tap = static_cast<model::Count>(tap_slot) * model::max_verify_rows * model::hidden;
+						    prims::store(aligned_ptr<prims::Chunk>(df2_taps + tap + off) + half_c, out, reused);
+					    }
+				    });
 			}
 			exec.sync_cta();
 		}

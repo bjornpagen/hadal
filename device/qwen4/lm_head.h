@@ -41,22 +41,13 @@ struct LmHeadPlanes {
 	return val;
 }
 
+struct ScreenMeta { float scale, l2_err, max_err, row_l2; };
+struct ExactMeta { unsigned exception_begin, exception_count, max_exp; };
+
 [[nodiscard]] __attribute__((device, always_inline)) inline auto
-load_lm_head_row_meta(LmHeadRowMeta const* row_meta, unsigned local_row, prims::Policy<prims::Eviction::First> once) -> LmHeadRowMeta {
-	/* SAFETY: LmHeadRowMeta is alignas(4) and 24 bytes (6 contiguous 32-bit words). */
-	auto const* const words = reinterpret_cast<unsigned const*>(row_meta + local_row);
-	unsigned const w4 = prims::load_constant_u32(words + 4U, once);
-	unsigned const w5 = prims::load_constant_u32(words + 5U, once);
-	return {
-	    .scale = __builtin_bit_cast(float, prims::load_constant_u32(words + 0U, once)),
-	    .l2_err = __builtin_bit_cast(float, prims::load_constant_u32(words + 1U, once)),
-	    .max_err = __builtin_bit_cast(float, prims::load_constant_u32(words + 2U, once)),
-	    .row_l2 = __builtin_bit_cast(float, prims::load_constant_u32(words + 3U, once)),
-	    .exception_begin = w4,
-	    .exception_count = static_cast<unsigned short>(w5 & 0xffffU),
-	    .max_exp = static_cast<unsigned char>((w5 >> 16U) & 0xffU),
-	    .pad = static_cast<unsigned char>(w5 >> 24U),
-	};
+load_screen_meta(LmHeadRowMeta const& row, prims::Policy<prims::Eviction::First> once) -> ScreenMeta {
+	return {.scale = prims::load_constant_f32(&row.scale, once), .l2_err = prims::load_constant_f32(&row.l2_err, once),
+	        .max_err = prims::load_constant_f32(&row.max_err, once), .row_l2 = prims::load_constant_f32(&row.row_l2, once)};
 }
 
 [[nodiscard]] __attribute__((device, always_inline)) inline auto
@@ -77,7 +68,7 @@ lookup_exception(LmHeadException const* exceptions, unsigned begin, unsigned cou
 
 /** Exact 0-ULP BF16 reconstruction matching `engine::bake::decode_lm_head_row` bit-for-bit. */
 [[nodiscard]] __attribute__((device, always_inline)) inline auto
-reconstruct_bf16(unsigned hi4_nibble, unsigned mid4_nibble, unsigned lo8_byte, LmHeadRowMeta const& meta,
+reconstruct_bf16(unsigned hi4_nibble, unsigned mid4_nibble, unsigned lo8_byte, ExactMeta const& meta,
                  LmHeadException const* exceptions, unsigned col, prims::Policy<prims::Eviction::First> once) -> float {
 	int const q4 = static_cast<int>(hi4_nibble) - 7;
 	unsigned const lo12 = (mid4_nibble << 8U) | lo8_byte;
@@ -85,13 +76,13 @@ reconstruct_bf16(unsigned hi4_nibble, unsigned mid4_nibble, unsigned lo8_byte, L
 	if (q4 != 0) {
 		bits = lo12 == lo12_escape_nonzero
 		           ? lookup_exception(exceptions, meta.exception_begin, meta.exception_count, col, once)
-		           : static_cast<unsigned short>(((q4 < 0 ? 1U : 0U) << 15U) | ((static_cast<unsigned>(meta.max_exp) - (lo12 >> 7U)) << 7U) | (lo12 & 0x7fU));
+		           : static_cast<unsigned short>(((q4 < 0 ? 1U : 0U) << 15U) | ((meta.max_exp - (lo12 >> 7U)) << 7U) | (lo12 & 0x7fU));
 	} else {
 		unsigned const sign = (lo12 >> 11U) & 1U, mag11 = lo12 & 0x7ffU;
 		if (mag11 == 0U) { bits = static_cast<unsigned short>(sign << 15U); }
 		else if (mag11 == lo12_escape_zero_mag) { bits = lookup_exception(exceptions, meta.exception_begin, meta.exception_count, col, once); }
 		else {
-			unsigned const base_exp = meta.max_exp >= 3U ? static_cast<unsigned>(meta.max_exp - 3U) : static_cast<unsigned>(meta.max_exp);
+			unsigned const base_exp = meta.max_exp >= 3U ? meta.max_exp - 3U : meta.max_exp;
 			unsigned const code = mag11 - 1U;
 			bits = static_cast<unsigned short>((sign << 15U) | ((base_exp - (code >> 7U)) << 7U) | (code & 0x7fU));
 		}
@@ -137,7 +128,12 @@ template<class ActElem>
 [[nodiscard]] __attribute__((device, always_inline)) inline auto
 exact_row_dot_warp(LmHeadPlanes const& planes, ActElem const* h_smem, unsigned local_row, unsigned lane) -> float {
 	auto const once = prims::policy<prims::Eviction::First>();
-	LmHeadRowMeta const meta = load_lm_head_row_meta(planes.row_meta, local_row, once);
+	auto const& row = planes.row_meta[local_row];
+	/* SAFETY: The final aligned word holds the exception count, maximum exponent and padding. */
+	static_assert(__builtin_offsetof(LmHeadRowMeta, exception_count) == 20 && __builtin_offsetof(LmHeadRowMeta, max_exp) == 22);
+	unsigned const packed = prims::load_constant_u32(aligned_ptr<unsigned>(&row.exception_count), once);
+	ExactMeta const meta = {.exception_begin = prims::load_constant_u32(&row.exception_begin, once),
+	                        .exception_count = packed & 0xffffU, .max_exp = (packed >> 16U) & 0xffU};
 	prims::Chunk const* const hi4_chunks = planes.hi4 + static_cast<Count>(local_row) * 64;
 	prims::Chunk const* const mid4_chunks = planes.mid4 + static_cast<Count>(local_row) * 64;
 	prims::Chunk const* const lo8_chunks = planes.lo8 + static_cast<Count>(local_row) * 128;
@@ -194,7 +190,7 @@ compute_act_norms_f64(ActElem const* h_smem, double* warp_l1, double* warp_l2, u
 
 /** Sound FP64 Higham + Cauchy-Schwarz/Holder upper bound from Plane-0 `hi4` dot `total_qsum` and row metadata. */
 __attribute__((device, always_inline)) inline void
-compute_sound_screen_bounds(float total_qsum, LmHeadRowMeta const& meta, double norm_l1, double norm_l2, float penalty,
+compute_sound_screen_bounds(float total_qsum, ScreenMeta const& meta, double norm_l1, double norm_l2, float penalty,
                             float& out_approx, float& out_upper) {
 	constexpr double f32_u = 0x1p-24, n_u = static_cast<double>(model::hidden + 4) * f32_u, gamma_n = n_u / (1.0 - n_u);
 	double const raw = static_cast<double>(total_qsum) * static_cast<double>(meta.scale);
@@ -270,7 +266,7 @@ screen_and_rescore_cta(LmHeadPlanes const& planes, ActElem const* h_smem, unsign
 		hi4_tile_dot_warp<1U>(planes.hi4, h_mat, local_row, 1U, lane, qsum);
 		if (lane == 0U) {
 			float approx = padding.logit, upper = padding.logit;
-			compute_sound_screen_bounds(qsum[0], load_lm_head_row_meta(planes.row_meta, local_row, prims::policy<prims::Eviction::First>()),
+			compute_sound_screen_bounds(qsum[0], load_screen_meta(planes.row_meta[local_row], prims::policy<prims::Eviction::First>()),
 			                            norm_l1, norm_l2, penalty_fn(local_row, global_row), approx, upper);
 			approx_buf[local_row] = approx;
 			upper_buf[local_row] = upper;

@@ -60,12 +60,7 @@ __attribute__((device, always_inline)) inline void run_ple_engram(MegaExec& exec
 
 	if (exec.cta < conv_ctas && exec.tid < static_cast<unsigned>(mega_threads / 2)) {
 		unsigned const ch_pair = exec.cta * static_cast<unsigned>(mega_threads / 2) + exec.tid;
-		float w0[model::ple_conv_k], w1[model::ple_conv_k];
-#pragma unroll
-		for (model::Count k = 0; k < model::ple_conv_k; ++k) {
-			w0[k] = load_bf16_at(w.conv_weight, static_cast<model::Count>(2U * ch_pair) * model::ple_conv_k + k, once);
-			w1[k] = load_bf16_at(w.conv_weight, static_cast<model::Count>(2U * ch_pair + 1U) * model::ple_conv_k + k, once);
-		}
+		auto const [w0, w1] = qwen4::load_conv_pair(w.conv_weight, ch_pair, once);
 		for (unsigned slot = 0U; slot < static_cast<unsigned>(model::slots); ++slot) {
 			if (((params.slot_mask >> slot) & 1U) == 0U) { continue; }
 			model::Count const st_base = static_cast<model::Count>(slot) * model::ple_conv_state_len * model::hc_hidden;

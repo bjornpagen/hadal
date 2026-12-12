@@ -167,6 +167,19 @@ __attribute__((device, always_inline)) inline void unpack_chunk_only(prims::Chun
 	}
 }
 
+struct ConvPair {
+	float first[model::gdn_conv_k], second[model::gdn_conv_k];
+};
+
+// Two adjacent channels of raw BF16 taps fill one aligned read-only load.
+[[nodiscard]] __attribute__((device, always_inline)) inline auto load_conv_pair(prims::Bf16 const* weights, unsigned pair,
+                                                                               prims::Policy<prims::Eviction::First> once) -> ConvPair {
+	static_assert(model::gdn_conv_k == model::ple_conv_k && 2 * model::gdn_conv_k * sizeof(prims::Bf16) == sizeof(prims::Chunk));
+	float taps[2 * model::gdn_conv_k];
+	unpack_chunk_only(prims::load_constant(aligned_ptr<prims::Chunk>(weights) + pair, once), taps);
+	return __builtin_bit_cast(ConvPair, taps);
+}
+
 [[nodiscard]] __attribute__((device, always_inline)) inline auto unpack_chunk_f32(prims::Chunk c, float (&out)[8]) -> float {
 	unpack_chunk_only(c, out);
 	float sq = 0.0F;

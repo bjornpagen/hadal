@@ -111,7 +111,7 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 					}
 					continue;
 				}
-				LmHeadRowMeta const meta = qwen4::load_lm_head_row_meta(planes.row_meta, local_r, once);
+				auto const meta = qwen4::load_screen_meta(planes.row_meta[local_r], once);
 				float qsum[row_tile];
 				qwen4::hi4_tile_dot_warp<row_tile>(planes.hi4, sh.h, local_r, nb, exec.lane, qsum);
 				if (exec.lane == 0U) {
