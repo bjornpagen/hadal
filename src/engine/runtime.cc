@@ -311,16 +311,11 @@ template<kv::Geometry G>
 	auto pref_top64 = contexts[0].allocate_mapped<sampling::Candidate, model::slots * qwen4_prefill::lm_head_top_k>(config.host_slab_policy);
 	if (!pref_top64) { return std::unexpected(from_device_error(pref_top64.error())); }
 
-	// The weight upload fences both transfer streams before either card can poll an epoch.
-	constexpr auto flags = model::prefill_workspace.reduction_flags.offset;
-	constexpr auto end = qwen4_draft::Dflash2WorkspaceLayout::scratch.offset + qwen4_draft::df2_workspace.total_bytes;
-	for (auto c = std::size_t{0}; c < model::cards; ++c) {
-		if (auto const ok = contexts[c].memset_vmm((*transfer_streams)[c], (*workspace_slabs)[c], flags, 0, end - flags); !ok) {
-			return std::unexpected(from_device_error(ok.error()));
-		}
-	}
-	auto weight_tables = upload_bundle_weights(bundle, contexts, *transfer_streams, *weights_slabs, *state_slabs, *host_embed,
-	                                           *host_df2_pred, config.host_slab_policy, std::max(config.step_deadline, std::chrono::milliseconds{30000}));
+	// Startup owns the first window of the empty KV spill slab until both transfers complete.
+	static_assert(kv_layout.host_dma_total_bytes >= weight_upload_chunk_bytes);
+	auto weight_tables = upload_bundle_weights(bundle, contexts, *transfer_streams, *completions, *weights_slabs, *state_slabs,
+	                                           *workspace_slabs, *host_embed, *host_df2_pred, *host_dma,
+	                                           std::max(config.step_deadline, std::chrono::milliseconds{30000}));
 	if (!weight_tables) {
 		return std::unexpected(weight_tables.error());
 	}

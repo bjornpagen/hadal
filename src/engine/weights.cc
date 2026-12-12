@@ -5,7 +5,6 @@ import std;
 import engine.bake;
 import engine.core;
 import engine.driver;
-import engine.hugepage;
 import engine.model;
 import engine.qwen4_draft;
 import engine.qwen4_mega;
@@ -254,10 +253,10 @@ export [[nodiscard]] auto resolve_card_weights(BakedBundle const& bundle, model:
 /** Both card mappings and their copy plans must live through the final transfer. */
 export [[nodiscard]] auto upload_bundle_weights(
     BakedBundle& bundle, std::array<driver::Context, model::cards> const& contexts,
-    std::array<driver::Stream, model::cards> const& transfer_streams,
+    std::array<driver::Stream, model::cards> const& transfer_streams, std::array<driver::Event, model::cards> const& completions,
     std::array<driver::VmmBuffer, model::cards> const& weights_slabs,
-    std::array<driver::VmmBuffer, model::cards> const& state_slabs, driver::MappedSlab& host_embed_slab,
-    driver::MappedSlab& pred_slab, hugepage::AllocationPolicy bounce_policy,
+    std::array<driver::VmmBuffer, model::cards> const& state_slabs, std::array<driver::VmmBuffer, model::cards> const& workspace_slabs,
+    driver::MappedSlab& host_embed_slab, driver::MappedSlab& pred_slab, driver::MappedSlab& bounce,
     std::chrono::milliseconds timeout) -> core::Result<std::array<CardWeightTables, model::cards>, EngineError> {
 	auto const embed = bundle.embed_bytes();
 	core::invariant(embed.size() <= host_embed_slab.host().size());
@@ -281,33 +280,27 @@ export [[nodiscard]] auto upload_bundle_weights(
 
 	static_assert(sizeof(qwen4_mega::MegaWeights) <= weight_upload_chunk_bytes &&
 	              sizeof(qwen4_draft::Dflash2Weights) <= weight_upload_chunk_bytes);
-	auto bounce = contexts[0].allocate_mapped_slab(weight_upload_chunk_bytes, bounce_policy);
-	if (!bounce) {
-		return std::unexpected(from_device_error(bounce.error()));
-	}
-
+	core::invariant(bounce.host().size() >= weight_upload_chunk_bytes);
 	auto const deadline = std::chrono::steady_clock::now() + timeout;
 	for (auto const card : cards) {
 		auto const idx = std::to_underlying(card);
 		auto const image = bundle.card_bytes(card);
 		auto const& ctx = contexts[idx];
 		auto const& stream = transfer_streams[idx];
-		auto marker = ctx.create_event();
-		if (!marker) { return std::unexpected(from_device_error(marker.error())); }
-		// Completion releases the single pinned window for the next payload slice or descriptor.
-		auto const upload = [&](driver::VmmBuffer const& dst, std::size_t offset, std::span<std::byte const> bytes)
-		    -> core::Result<void, EngineError> {
-			std::ranges::copy(bytes, bounce->host().begin());
-			if (auto const copied = ctx.copy_htod_vmm(stream, dst, offset, *bounce, 0, bytes.size()); !copied) {
-				return std::unexpected(from_device_error(copied.error()));
+		auto const& marker = completions[idx];
+		// Staging can consume the remaining time. Once submitted, even a clear needs its own completion before the next fallible call.
+		auto const fenced = [&](auto submit) -> core::Result<void, EngineError> {
+			if (std::chrono::steady_clock::now() < deadline) {
+				auto const done = submit().and_then([&] { return marker.record(stream); })
+				                           .and_then([&] { return marker.wait_until(deadline); });
+				if (!done) { return std::unexpected(from_device_error(done.error())); }
+				if (*done == driver::EventState::Complete) { return {}; }
 			}
-			if (auto const rec = marker->record(stream); !rec) { return std::unexpected(from_device_error(rec.error())); }
-			auto const done = marker->wait_until(deadline);
-			if (!done) { return std::unexpected(from_device_error(done.error())); }
-			if (*done != driver::EventState::Complete) {
-				return refuse(EngineFault::RuntimeFailed, std::format("card {} weight upload timed out", idx));
-			}
-			return {};
+			return refuse(EngineFault::RuntimeFailed, std::format("card {} weight upload timed out", idx));
+		};
+		auto const upload = [&](driver::VmmBuffer const& dst, std::size_t offset, std::span<std::byte const> bytes) {
+			std::ranges::copy(bytes, bounce.host().begin());
+			return fenced([&] { return ctx.copy_htod_vmm(stream, dst, offset, bounce, 0, bytes.size()); });
 		};
 		for (auto const& copy : bundle.resident(card).copies) {
 			auto const bytes = image.subspan(copy.source, copy.bytes);
@@ -321,15 +314,16 @@ export [[nodiscard]] auto upload_bundle_weights(
 		auto const descriptor = [&]<driver::Wire T>(std::size_t offset, T const& value) {
 			return upload(state_slabs[idx], offset, std::as_bytes(std::span<T const, 1>{&value, 1}));
 		};
-		if (auto const cleared = ctx.memset_vmm(stream, state_slabs[idx], 0, 0, device_state_layout.mega_weights); !cleared) {
-			return std::unexpected(from_device_error(cleared.error()));
-		}
-		if (auto const ok = descriptor(device_state_layout.mega_weights, tables[idx].mega); !ok) {
-			return std::unexpected(ok.error());
-		}
-		if (auto const ok = descriptor(device_state_layout.dflash2_weights, tables[idx].dflash2); !ok) {
-			return std::unexpected(ok.error());
-		}
+		auto const clear = [&](driver::VmmBuffer const& dst, std::size_t offset, std::size_t bytes) {
+			return fenced([&] { return ctx.memset_vmm(stream, dst, offset, 0, bytes); });
+		};
+		constexpr auto flags = model::prefill_workspace.reduction_flags.offset;
+		constexpr auto end = qwen4_draft::Dflash2WorkspaceLayout::scratch.offset + qwen4_draft::df2_workspace.total_bytes;
+		auto const initialized = clear(workspace_slabs[idx], flags, end - flags)
+		                             .and_then([&] { return clear(state_slabs[idx], 0, device_state_layout.mega_weights); })
+		                             .and_then([&] { return descriptor(device_state_layout.mega_weights, tables[idx].mega); })
+		                             .and_then([&] { return descriptor(device_state_layout.dflash2_weights, tables[idx].dflash2); });
+		if (!initialized) { return std::unexpected(initialized.error()); }
 	}
 
 	bundle.release_card_mappings();
