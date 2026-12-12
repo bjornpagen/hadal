@@ -78,15 +78,14 @@ public:
 	[[nodiscard]] auto on_verified(tokenizer::Tokenizer const& tokenizer, DraftSource source, std::size_t drafted, VerifiedOutcome const& outcome)
 	    -> core::Result<void, ControllerError> {
 		auto const committed = outcome.accepted_drafts + (outcome.bonus == BonusToken::Included ? 1UZ : 0UZ);
-		auto const out_of_range = std::ranges::any_of(outcome.committed_tokens, [](Token tok) { return tok >= model::vocab; });
-		auto const valid = check_all<ControllerError>(std::array<std::pair<bool, ControllerFault>, 3>{{
+		auto const valid = check_all<ControllerError>(std::array<std::pair<bool, ControllerFault>, 2>{{
 		    {outcome.accepted_drafts > drafted, ControllerFault::AcceptedExceedsDrafted},
 		    {committed == 0 || outcome.committed_tokens.size() != committed, ControllerFault::CommittedCountMismatch},
-		    {out_of_range, ControllerFault::TokenOutOfRange},
 		}});
 		if (!valid) { return valid; }
-		auto const ingested = drafter_.ingest(tokenizer, outcome.committed_tokens);
-		if (!ingested) { return std::unexpected(suffix_error(ingested.error())); }
+		if (!drafter_.ingest(tokenizer, outcome.committed_tokens)) {
+			return std::unexpected(ControllerError{.fault = ControllerFault::TokenOutOfRange});
+		}
 		tracker_.observe(source, outcome.accepted_drafts);
 		return {};
 	}
@@ -107,12 +106,11 @@ public:
 			if (!forced) { return grammar_error(forced.error()); }
 			if (!forced->empty()) {
 				if (forced->size() < room) {
-					auto continuation = propose(*forced);
-					if (!continuation) { return std::unexpected(suffix_error(continuation.error())); }
-					if (!continuation->tokens.empty()) {
-						auto const legal = legal_prefix(*grammar, *forced, continuation->tokens);
+					auto const continuation = propose(*forced);
+					if (!continuation.tokens.empty()) {
+						auto const legal = legal_prefix(*grammar, *forced, continuation.tokens);
 						if (!legal) { return grammar_error(legal.error()); }
-						forced->append_range(std::span{continuation->tokens}.first(*legal));
+						forced->append_range(std::span{continuation.tokens}.first(*legal));
 					}
 				}
 				return JumpForwardPlan{.tokens = *std::move(forced)};
@@ -125,9 +123,8 @@ public:
 		constexpr auto wide_confidence_threshold = 0.65;
 		if (room >= model::df2_block_size) {
 			auto suffix = propose({});
-			if (!suffix) { return std::unexpected(suffix_error(suffix.error())); }
-			auto& tokens = suffix->tokens;
-			if (tokens.size() >= model::df2_block_size && suffix->confidence >= wide_confidence_threshold) {
+			auto& tokens = suffix.tokens;
+			if (tokens.size() >= model::df2_block_size && suffix.confidence >= wide_confidence_threshold) {
 				if (grammar) {
 					auto const legal = legal_prefix(*grammar, {}, tokens);
 					if (!legal) { return grammar_error(legal.error()); }

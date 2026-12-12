@@ -23,7 +23,7 @@ export [[nodiscard]] constexpr auto diff_marker_char(DiffMarker marker) -> char 
 
 export enum class SuffixFault : std::uint8_t {
 	InvalidSamConfig, InvalidNumericConfig, ZeroMinMatchLen, ZeroConfidenceHalfSaturation,
-	InvalidDiscount, InvalidNumericConfidence, TokenOutOfRange, TokenizerCodecFailed
+	InvalidDiscount, InvalidNumericConfidence, TokenOutOfRange
 };
 
 export struct [[nodiscard]] SuffixError {
@@ -38,7 +38,6 @@ export struct [[nodiscard]] SuffixError {
 		case SuffixFault::InvalidDiscount:
 		case SuffixFault::InvalidNumericConfidence:
 		case SuffixFault::TokenOutOfRange:
-		case SuffixFault::TokenizerCodecFailed:
 			return core::Retry::Permanent;
 		}
 		std::unreachable();
@@ -153,57 +152,51 @@ struct DiffScanState {
 };
 
 /** Streaming unified-diff line scanner shared by marker stripping, active-marker detection, and diff-shadow ingest. */
-[[nodiscard]] auto scan_diff(std::string_view input, DiffScanState& state, std::optional<std::string&> out) -> bool {
-	auto changed = false;
-	for (auto at = std::size_t{0}; at < input.size();) {
+[[nodiscard]] auto scan_diff(std::string_view input, DiffScanState& state) -> std::optional<std::string> {
+	auto out = std::optional<std::string>{};
+	auto kept = 0UZ;
+	for (auto at = 0UZ; at < input.size();) {
 		auto const nl = input.find('\n', at);
 		auto const has_nl = nl != std::string_view::npos;
 		auto const next_at = has_nl ? nl + 1 : input.size();
 		auto const line = input.substr(at, (has_nl ? nl : input.size()) - at);
-		if (state.line_pos == LineStart::MidLine) {
-			if (out) {
-				out->append(input.substr(at, next_at - at));
-			}
-		} else if (line.starts_with("+++ ") || line.starts_with("--- ") || line.starts_with("@@ ") || line.starts_with("diff --git ")) {
-			changed = true;
-			if (line.starts_with("@@ ")) {
-				state.active = DiffMarker::Context;
-			}
-		} else if (line.empty()) {
-			if (out) {
-				out->push_back('\n');
-			}
-		} else {
-			auto const marker = line[0] == '+'                     ? std::optional{DiffMarker::Added}
-			                    : line[0] == '-'                   ? std::optional{DiffMarker::Removed}
-			                    : (state.active && line[0] == ' ') ? std::optional{DiffMarker::Context}
-			                                                       : std::nullopt;
-			state.active = marker;
-			changed = changed || marker.has_value();
-			if (out) {
-				out->append(marker ? line.substr(1) : line);
-				if (has_nl) {
-					out->push_back('\n');
+		if (state.line_pos == LineStart::Begin && !line.empty()) {
+			auto skip = 0UZ;
+			if (line.starts_with("+++ ") || line.starts_with("--- ") || line.starts_with("@@ ") || line.starts_with("diff --git ")) {
+				skip = next_at - at;
+				if (line.starts_with("@@ ")) {
+					state.active = DiffMarker::Context;
 				}
+			} else {
+				state.active = line.front() == '+'                    ? std::optional{DiffMarker::Added}
+				             : line.front() == '-'                    ? std::optional{DiffMarker::Removed}
+				             : (state.active && line.front() == ' ') ? std::optional{DiffMarker::Context}
+				                                                      : std::nullopt;
+				skip = state.active ? 1UZ : 0UZ;
+			}
+			// Plain prompts need no shadow bytes. Copy only the spans between removed markers.
+			if (skip != 0) {
+				if (!out) { out.emplace().reserve(input.size()); }
+				out->append(input.substr(kept, at - kept));
+				kept = at + skip;
 			}
 		}
 		state.line_pos = has_nl ? LineStart::Begin : LineStart::MidLine;
 		at = next_at;
 	}
-	return changed;
+	if (out) { out->append(input.substr(kept)); }
+	return out;
 }
 
 export [[nodiscard]] auto strip_unified_diff_markers(std::string_view text) -> std::string {
-	auto out = std::string{};
-	out.reserve(text.size());
 	auto state = DiffScanState{};
-	std::ignore = scan_diff(text, state, out);
-	return out;
+	auto out = scan_diff(text, state);
+	return out ? std::move(*out) : std::string{text};
 }
 
 export [[nodiscard]] auto detect_active_diff_marker(std::string_view tail) -> std::optional<DiffMarker> {
 	auto state = DiffScanState{};
-	std::ignore = scan_diff(tail, state, std::nullopt);
+	std::ignore = scan_diff(tail, state);
 	return state.active;
 }
 
@@ -233,30 +226,24 @@ export [[nodiscard]] auto apply_unified_diff_marker(std::string_view text, DiffM
 	       std::tuple{b.confidence, b.tokens.size(), b.match_len, prio[std::to_underlying(b.origin)]};
 }
 
-[[nodiscard]] auto decode_raw_bytes(tokenizer::Tokenizer const& tokenizer, std::span<Token const> tokens)
-    -> core::Result<std::string, SuffixError> {
+[[nodiscard]] auto decode_raw_bytes(tokenizer::Tokenizer const& tokenizer, std::span<Token const> tokens) -> std::string {
 	auto out = std::string{};
 	for (auto const tok : tokens) {
-		if (tok < tokenizer::vocabulary) {
-			auto const piece = tokenizer.token(tok);
-			if (!piece) {
-				return std::unexpected(SuffixError{.fault = SuffixFault::TokenizerCodecFailed});
-			}
+		// Only padding rows lack a spelling.
+		if (auto const piece = tokenizer.token(tok)) {
 			out.append(*piece);
 		}
 	}
 	return out;
 }
 
-/** SuffixDrafter v5: three synchronized bounded SAMs (Raw, JSON-shadow, Diff-shadow) plus numeric progressions. */
 export class SuffixDrafter {
 public:
 	[[nodiscard]] static auto make(SuffixConfig config) -> core::Result<SuffixDrafter, SuffixError> {
 		if (auto const valid = validate_suffix_config(config); !valid) {
 			return std::unexpected(valid.error());
 		}
-		auto const s = [&] { return SuffixAutomaton::make(config.sam).value(); };
-		return SuffixDrafter{config, {s(), s(), s()}};
+		return SuffixDrafter{config, SuffixAutomaton::make(config.sam).value()};
 	}
 
 	[[nodiscard]] auto ingest(tokenizer::Tokenizer const& tokenizer, std::span<Token const> tokens) -> core::Result<void, SuffixError> {
@@ -266,90 +253,66 @@ public:
 		if (tokens.empty()) {
 			return {};
 		}
-		auto const decoded = decode_raw_bytes(tokenizer, tokens);
-		if (!decoded) {
-			return std::unexpected(decoded.error());
-		}
-		auto next_carry = json_carry_;
-		auto next_sync = sync_;
-		auto const reencode = [&](std::string_view text, std::size_t idx) -> core::Result<std::vector<Token>, SuffixError> {
-			auto encoded = encode_utf8_tokens(tokenizer, text);
-			if (!encoded) {
-				return std::unexpected(SuffixError{.fault = SuffixFault::TokenizerCodecFailed});
+		auto decoded = decode_raw_bytes(tokenizer, tokens);
+		// Until its first rewrite a shadow has the same history as the raw index. Fork before advancing that history.
+		auto const append = [&](std::optional<SuffixAutomaton>& shadow, std::optional<std::string> const& rewritten) {
+			if (rewritten) {
+				if (!shadow) { shadow.emplace(raw_); }
+				core::invariant(shadow->extend_span(tokenizer.encode_fragment(*rewritten)).has_value());
+			} else if (shadow) {
+				core::invariant(shadow->extend_span(tokens).has_value());
 			}
-			next_sync[idx] = ShadowSync::Diverged;
-			return std::move(*encoded);
 		};
-		auto json_reencoded = std::optional<std::vector<Token>>{};
-		if (json_carry_ == JsonCarry::TrailingBackslash || has_json_escapes(*decoded) || decoded->ends_with('\\')) {
-			auto work = next_carry == JsonCarry::TrailingBackslash ? ("\\" + *decoded) : *decoded;
-			next_carry = JsonCarry::None;
+		append(diff_, scan_diff(decoded, diff_state_));
+
+		auto json = std::optional<std::string>{};
+		if (json_carry_ == JsonCarry::TrailingBackslash || decoded.ends_with('\\') || has_json_escapes(decoded)) {
+			if (json_carry_ == JsonCarry::TrailingBackslash) {
+				decoded.insert(0, 1, '\\');
+			}
+			json_carry_ = JsonCarry::None;
 			// Odd trailing backslash count leaves one incomplete escape across the chunk boundary.
-			auto const last_other = work.find_last_not_of('\\');
-			auto const trailing = last_other == std::string::npos ? work.size() : (work.size() - 1 - last_other);
+			auto const last_other = decoded.find_last_not_of('\\');
+			auto const trailing = last_other == std::string::npos ? decoded.size() : (decoded.size() - 1 - last_other);
 			if ((trailing % 2) == 1) {
-				work.pop_back();
-				next_carry = JsonCarry::TrailingBackslash;
+				decoded.pop_back();
+				json_carry_ = JsonCarry::TrailingBackslash;
 			}
-			auto encoded = reencode(unescape_json_fragment(work), 0);
-			if (!encoded) {
-				return std::unexpected(encoded.error());
-			}
-			json_reencoded = std::move(*encoded);
+			json = unescape_json_fragment(decoded);
 		}
-
-		auto next_diff = diff_state_;
-		auto diff_reencoded = std::optional<std::vector<Token>>{};
-		auto stripped = std::string{};
-		stripped.reserve(decoded->size());
-		if (scan_diff(*decoded, next_diff, stripped)) {
-			auto encoded = reencode(stripped, 1);
-			if (!encoded) {
-				return std::unexpected(encoded.error());
-			}
-			diff_reencoded = std::move(*encoded);
-		}
-
-		core::invariant(sams_[0].extend_span(tokens).has_value());
-		core::invariant(sams_[1].extend_span(json_reencoded ? std::span<Token const>{*json_reencoded} : tokens).has_value());
-		core::invariant(sams_[2].extend_span(diff_reencoded ? std::span<Token const>{*diff_reencoded} : tokens).has_value());
-		json_carry_ = next_carry;
-		sync_ = next_sync;
-		diff_state_ = next_diff;
+		append(json_, json);
+		core::invariant(raw_.extend_span(tokens).has_value());
 		return {};
 	}
 
 	[[nodiscard]] auto propose(tokenizer::Tokenizer const& tokenizer, std::span<Token const> virtual_prefix, SuffixQuery query)
-	    -> core::Result<SuffixProposal, SuffixError> {
+	    -> SuffixProposal {
 		auto const max_drafts = std::min(query.max_draft_tokens, max_wide_draft_tokens);
 		auto const tail = max_drafts > 0 ? build_query_tail(virtual_prefix, query.max_context_tokens) : std::vector<Token>{};
 		if (tail.empty()) {
 			return SuffixProposal{};
 		}
-		auto best = query_sam_direct(sams_[0], tail, max_drafts, CandidateOrigin::RawSam, 1.0);
+		auto best = query_sam_direct(raw_, tail, max_drafts, CandidateOrigin::RawSam, 1.0);
 		auto const consider = [&](SuffixProposal candidate) {
 			if (better_proposal(candidate, best)) {
 				best = std::move(candidate);
 			}
 		};
 		auto const tail_text = decode_raw_bytes(tokenizer, tail);
-		if (!tail_text) {
-			return std::unexpected(tail_text.error());
-		}
-
-		auto const tail_sv = std::string_view{*tail_text};
+		auto const tail_sv = std::string_view{tail_text};
 		auto json_canon = has_json_escapes(tail_sv)
 		                      ? std::optional{unescape_json_fragment(tail_sv.ends_with('\\') ? tail_sv.substr(0, tail_sv.size() - 1) : tail_sv)}
 		                      : std::nullopt;
-		consider(query_shadow(tokenizer, sams_[1], tail, max_drafts, sync_[0], CandidateOrigin::JsonShadowSam,
+		consider(query_shadow(tokenizer, json_, tail, max_drafts, CandidateOrigin::JsonShadowSam,
 		                      config_.json_shadow_discount, std::move(json_canon),
 		                      [](std::string_view cont) { return escape_json_fragment(cont); }));
 
-		auto const diff_marker = detect_active_diff_marker(tail_sv);
-		consider(query_shadow(tokenizer, sams_[2], tail, max_drafts, sync_[1], CandidateOrigin::DiffShadowSam,
-		                      config_.diff_shadow_discount,
-		                      diff_marker ? std::optional{strip_unified_diff_markers(tail_sv)} : std::nullopt, [&](std::string_view cont) {
-			                      return apply_unified_diff_marker(cont, diff_marker.value(),
+		auto state = DiffScanState{};
+		auto diff = scan_diff(tail_sv, state);
+		if (!state.active) { diff.reset(); }
+		consider(query_shadow(tokenizer, diff_, tail, max_drafts, CandidateOrigin::DiffShadowSam,
+		                      config_.diff_shadow_discount, std::move(diff), [&](std::string_view cont) {
+			                      return apply_unified_diff_marker(cont, state.active.value(),
 			                                                       tail_sv.ends_with('\n') ? LineStart::Begin : LineStart::MidLine);
 		                      }));
 
@@ -365,9 +328,8 @@ public:
 
 private:
 	enum class JsonCarry : std::uint8_t { None, TrailingBackslash };
-	enum class ShadowSync : std::uint8_t { IdenticalToRaw, Diverged };
 
-	SuffixDrafter(SuffixConfig config, std::array<SuffixAutomaton, 3> sams) : config_{config}, sams_{std::move(sams)} {}
+	SuffixDrafter(SuffixConfig config, SuffixAutomaton raw) : config_{config}, raw_{std::move(raw)} {}
 
 	[[nodiscard]] static auto make_proposal(std::vector<Token> tokens, std::size_t match_len, double confidence,
 	                                        CandidateOrigin origin) -> SuffixProposal {
@@ -386,25 +348,22 @@ private:
 	}
 
 	template<class WrapFn>
-	[[nodiscard]] auto query_shadow(tokenizer::Tokenizer const& tokenizer, SuffixAutomaton& sam, std::span<Token const> raw_tail,
-	                                std::size_t max_drafts, ShadowSync sync, CandidateOrigin origin, double discount,
-	                                std::optional<std::string> canonical_tail, WrapFn&& wrap) const -> SuffixProposal {
+	[[nodiscard]] auto query_shadow(tokenizer::Tokenizer const& tokenizer, std::optional<SuffixAutomaton>& shadow, std::span<Token const> raw_tail,
+	                                std::size_t max_drafts, CandidateOrigin origin, double discount,
+	                                std::optional<std::string> canonical_tail, WrapFn&& wrap) -> SuffixProposal {
 		if (!canonical_tail) {
-			return sync == ShadowSync::Diverged ? query_sam_direct(sam, raw_tail, max_drafts, origin, discount) : SuffixProposal{};
+			return shadow ? query_sam_direct(*shadow, raw_tail, max_drafts, origin, discount) : SuffixProposal{};
 		}
 		auto const canon_tokens = encode_utf8_tokens(tokenizer, *canonical_tail);
 		if (!canon_tokens || canon_tokens->empty()) {
 			return SuffixProposal{};
 		}
-		auto const match = sam.query_longest_suffix(*canon_tokens, max_drafts);
+		auto const match = (shadow ? *shadow : raw_).query_longest_suffix(*canon_tokens, max_drafts);
 		if (!match || match->match_len < config_.min_match_len) {
 			return SuffixProposal{};
 		}
 		auto const cont_text = decode_raw_bytes(tokenizer, match->continuation);
-		if (!cont_text) {
-			return SuffixProposal{};
-		}
-		auto draft_tokens = encode_utf8_tokens(tokenizer, std::forward<WrapFn>(wrap)(*cont_text));
+		auto draft_tokens = encode_utf8_tokens(tokenizer, std::forward<WrapFn>(wrap)(cont_text));
 		if (!draft_tokens || draft_tokens->empty()) {
 			return SuffixProposal{};
 		}
@@ -414,22 +373,20 @@ private:
 	}
 
 	[[nodiscard]] auto build_query_tail(std::span<Token const> virtual_prefix, std::size_t max_context) const -> std::vector<Token> {
-		auto const committed = sams_[0].tokens();
-		auto const want = std::min(committed.size() + virtual_prefix.size(), max_context);
-		auto const from_prefix = std::min(virtual_prefix.size(), want);
-		auto const c_slice = committed.last(want - from_prefix);
-		auto const p_slice = virtual_prefix.last(from_prefix);
+		auto const committed = raw_.tokens();
+		auto const prefix = virtual_prefix.last(std::min(virtual_prefix.size(), max_context));
+		auto const history = committed.last(std::min(committed.size(), max_context - prefix.size()));
 		auto tail = std::vector<Token>{};
-		tail.reserve(want);
-		tail.insert(tail.end(), c_slice.begin(), c_slice.end());
-		tail.insert(tail.end(), p_slice.begin(), p_slice.end());
+		tail.reserve(history.size() + prefix.size());
+		tail.append_range(history);
+		tail.append_range(prefix);
 		return tail;
 	}
 
 	SuffixConfig config_;
-	std::array<SuffixAutomaton, 3> sams_;
+	SuffixAutomaton raw_;
+	std::optional<SuffixAutomaton> json_, diff_;
 	JsonCarry json_carry_ = JsonCarry::None;
-	std::array<ShadowSync, 2> sync_{ShadowSync::IdenticalToRaw, ShadowSync::IdenticalToRaw};
 	DiffScanState diff_state_;
 };
 

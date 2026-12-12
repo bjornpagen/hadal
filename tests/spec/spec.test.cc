@@ -262,7 +262,7 @@ auto suffix_drafter_v5_raw_json_and_diff_shadows(t::Context& ctx, tokenizer::Tok
 		if (!sc.second.empty()) {
 			ctx.expect(drafter.ingest(tok, encode_chars(tok, sc.second)).has_value(), "second chunk ingested");
 		}
-		auto const prop = drafter.propose(tok, {}, {.max_draft_tokens = 32, .max_context_tokens = sc.ctx_tokens}).value();
+		auto const prop = drafter.propose(tok, {}, {.max_draft_tokens = 32, .max_context_tokens = sc.ctx_tokens});
 		ctx.expect_eq(prop.origin, sc.origin);
 		ctx.expect(!prop.tokens.empty(), "proposal populated");
 		ctx.expect(tok.decode(prop.tokens).value().find(sc.needle) != std::string::npos, "proposal matches continuation");
@@ -272,7 +272,7 @@ auto suffix_drafter_v5_raw_json_and_diff_shadows(t::Context& ctx, tokenizer::Tok
 	ctx.expect(drafter.ingest(tok, encode_chars(tok, "alpha\\")).has_value(), "trailing backslash ingested");
 	ctx.expect(drafter.ingest(tok, encode_chars(tok, "nbeta")).has_value(), "next chunk resolves escape");
 	auto const prefix = encode_chars(tok, "alpha\n");
-	auto const tail = drafter.propose(tok, prefix, {.max_draft_tokens = 32, .max_context_tokens = prefix.size()}).value();
+	auto const tail = drafter.propose(tok, prefix, {.max_draft_tokens = 32, .max_context_tokens = prefix.size()});
 	ctx.expect_eq(tok.decode(tail.tokens).value(), std::string{"beta"});
 	ctx.expect_eq(spec::escape_json_fragment(spec::unescape_json_fragment(R"(a\nb\t\"c\"\\d)")), R"(a\nb\t\"c\"\\d)");
 	ctx.expect_eq(spec::detect_active_diff_marker("@@ -1,2 +1,2 @@\n-old line\n"), std::optional{spec::DiffMarker::Removed});

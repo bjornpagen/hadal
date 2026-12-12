@@ -107,6 +107,18 @@ public:
 		return std::move(scratch.bpe.ids);
 	}
 
+	/** Token batches can split a scalar. Preserve each unmatched byte between complete UTF-8 runs. */
+	[[nodiscard]] auto encode_fragment(std::string_view bytes) const -> std::vector<Id> {
+		auto scratch = EncodeScratch{};
+		while (auto const bad = append_run(scratch, bytes)) {
+			flush(scratch, bytes.substr(0, *bad));
+			scratch.bpe.ids.push_back(tables_.find_whole(bytes.substr(*bad, 1)).value());
+			bytes.remove_prefix(*bad + 1);
+		}
+		flush(scratch, bytes);
+		return std::move(scratch.bpe.ids);
+	}
+
 	[[nodiscard]] auto token(Id id) const -> std::optional<std::string_view> {
 		if (id < bpe_vocabulary) {
 			return tables_.token(id);
