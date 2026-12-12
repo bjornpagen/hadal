@@ -5,6 +5,7 @@
 #pragma once
 
 #include "model.h"
+#include "prims/budget.h"
 #include "prims/chunk.h"
 #include "prims/numeric.h"
 #include "qwen4/common.h"
@@ -26,6 +27,21 @@ static_assert(prefill_workspace.local_out.bytes == model::prefill_max_chunk_toke
               prefill_workspace.moe_gate_buf.bytes == prefill_workspace.local_out.bytes &&
               prefill_workspace.moe_peer_rx.bytes == prefill_workspace.local_out.bytes &&
               prefill_workspace.hc_z_scratch.offset + prefill_workspace.hc_z_scratch.bytes <= prefill_workspace.moe_peer_rx.offset);
+
+struct NormShared { alignas(128) float warp_scratch[32]; };
+struct GdnAbShared { alignas(128) float warp_acc[8][16][8]; };
+struct LmHeadShared {
+	alignas(128) prims::Bf16 x_smem[model::hidden];
+	alignas(128) sampling::Candidate cta_top64[lm_head_top_k], tmp_top64[lm_head_top_k];
+	alignas(128) sampling::Survivors surv;
+	alignas(16) double warp_l1[8], warp_l2[8];
+};
+
+inline constexpr prims::Budget organ_norm_budget{.threads = 256, .registers_per_thread = 64, .shared_bytes = sizeof(NormShared), .blocks_per_sm = 2},
+    organ_ab_budget{.threads = 256, .registers_per_thread = 96, .shared_bytes = sizeof(GdnAbShared), .blocks_per_sm = 2},
+    organ_lm_head_budget{.threads = 256, .registers_per_thread = 128, .shared_bytes = sizeof(LmHeadShared), .blocks_per_sm = 1};
+static_assert(alignof(NormShared) == 128 && alignof(GdnAbShared) == 128 && alignof(LmHeadShared) == 128);
+static_assert(model::hidden == 2048 && sizeof(LmHeadShared::x_smem) == organ_lm_head_budget.threads * sizeof(prims::Chunk));
 
 inline constexpr int gemm_m_tile = 128, gemm_n_tile = 128, gemm_k_tile = 64, gemm_stages = 3, moe_grouped_m_tile = 64;
 inline constexpr int wy_chunk_size = 32, fa2_q_rows = 64, fa2_kv_tile = 32;

@@ -5,6 +5,7 @@
 #include "prims/budget.h"
 #include "prims/chunk.h"
 #include "prims/numeric.h"
+#include "prims/stage_ring.h"
 #include "qwen4/common.h"
 #include "qwen4/lm_head.h"
 
@@ -132,8 +133,40 @@ static_assert(df2_workspace.hidden_rows + model::df2_window * model::hidden * si
               Dflash2WorkspaceLayout::scratch.offset % model::l2_line_bytes == 0U && df2_workspace.total_bytes % model::l2_line_bytes == 0U &&
               Dflash2WorkspaceLayout::scratch.offset + df2_workspace.total_bytes <= model::workspace_bytes);
 
-inline constexpr prims::Budget df2_inject_budget = {.threads = 256, .registers_per_thread = 128, .shared_bytes = 32 * 1024, .blocks_per_sm = 1};
-inline constexpr prims::Budget df2_draft_budget = {.threads = 256, .registers_per_thread = 168, .shared_bytes = 48 * 1024, .blocks_per_sm = 1};
+using Df2ActSwizzle = prims::fragment::XorSwizzle<128, 8>;
+using Df2QSwizzle = prims::fragment::XorSwizzle<256, 64>;
+using Df2KvSwizzle = prims::fragment::XorSwizzle<256, 8>;
+inline constexpr int df2_gemm_stages = 3, df2_attn_stages = 2;
+using Df2WeightStages = unsigned char[df2_gemm_stages][32UZ * 64 * sizeof(prims::Bf16)];
+using Df2ActivationStages = unsigned char[df2_gemm_stages][Df2ActSwizzle::bytes];
+
+struct alignas(128) Dflash2InjectShared {
+	alignas(prims::Chunk) Df2WeightStages weight_stage;
+	alignas(prims::Chunk) Df2ActivationStages act_stage;
+	alignas(prims::Chunk) prims::Bf16 tap_smem[model::hidden];
+	prims::Bf16 kv_row[df2_kv_dim];
+	float acc_merge[32 * 8], rms_partials[16];
+	prims::StageBarriers<df2_gemm_stages> gemm_barriers;
+};
+
+struct alignas(128) Dflash2DraftShared {
+	unsigned char q_tile[Df2QSwizzle::bytes];
+	alignas(prims::Chunk) Df2WeightStages weight_stage;
+	alignas(prims::Chunk) unsigned char k_stage[df2_attn_stages][Df2KvSwizzle::bytes], v_stage[df2_attn_stages][Df2KvSwizzle::bytes];
+	alignas(prims::Chunk) prims::Bf16 act_vec[model::hidden];
+	alignas(prims::Chunk) Df2ActivationStages act_stage;
+	float acc_merge[32 * 8], rms_partials[16];
+	unsigned chosen_token;
+	alignas(prims::Chunk) sampling::Candidate local[df2_mask_slots][df2_sel_topk], merged[df2_mask_slots][df2_sel_topk];
+	alignas(prims::Chunk) float bilinear[df2_sel_topk];
+	double warp_l1[8], warp_l2[8];
+	prims::StageBarriers<df2_gemm_stages> gemm_barriers;
+	prims::StageBarriers<df2_attn_stages> attn_barriers;
+};
+
+inline constexpr prims::Budget df2_inject_budget = {.threads = 256, .registers_per_thread = 128, .shared_bytes = sizeof(Dflash2InjectShared), .blocks_per_sm = 1};
+inline constexpr prims::Budget df2_draft_budget = {.threads = 256, .registers_per_thread = 168, .shared_bytes = sizeof(Dflash2DraftShared), .blocks_per_sm = 1};
+static_assert(alignof(Dflash2InjectShared) == 128 && alignof(Dflash2DraftShared) == 128 && df2_sel_topk == 16U);
 static_assert(prims::fits(df2_inject_budget) && prims::fits(df2_draft_budget) && df2_grid_blocks <= static_cast<unsigned>(prims::sm86.sms));
 
 }

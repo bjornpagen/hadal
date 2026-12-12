@@ -51,6 +51,11 @@ export using PrefillMoeRouteCsrKernel = Spec<"hadal_prefill_moe_route_csr", 1U, 
 export using PrefillSwigluKernel = Spec<"hadal_prefill_swiglu", prefill_grid_blocks, Ordinary, PrefillSwigluParams>;
 export using PrefillMoeCombineKernel = Spec<"hadal_prefill_moe_combine", prefill_grid_blocks, CoResident, PrefillMoeCombineParams>;
 export using PrefillLmHeadLastKernel = Spec<"hadal_prefill_lm_head_last", prefill_grid_blocks, CoResident, PrefillLmHeadParams>;
+static_assert(driver::same_budget(PrefillHcPreNormKernel::budget, dp::organ_norm_budget) &&
+              driver::same_budget(PrefillPleGateNormKernel::budget, dp::organ_norm_budget) &&
+              driver::same_budget(PrefillMoeCombineKernel::budget, dp::organ_norm_budget) &&
+              driver::same_budget(PrefillGdnAbKernel::budget, dp::organ_ab_budget) &&
+              driver::same_budget(PrefillLmHeadLastKernel::budget, dp::organ_lm_head_budget));
 
 export using PrefillProgram =
     driver::Program<PrefillMoeGroupedNvFp4Kernel, PrefillGemmInt8Kernel, PrefillGemmBf16Kernel,

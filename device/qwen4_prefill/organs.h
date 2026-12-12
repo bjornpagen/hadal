@@ -4,7 +4,6 @@
 // delegates HC, PLE, GDN a/b, MoE routing/SwiGLU/combine, and screened exact lm_head + sampling to `device/qwen4/*`.
 #pragma once
 
-#include "prims/budget.h"
 #include "prims/nvlink.h"
 #include "qwen4/hc_ple.h"
 #include "qwen4/lm_head.h"
@@ -17,34 +16,16 @@
 namespace engine::device::qwen4_prefill {
 
 inline constexpr prims::Budget organ_light_budget = {.threads = 256, .registers_per_thread = 48, .shared_bytes = 0, .blocks_per_sm = 2};
-inline constexpr prims::Budget organ_norm_budget = {.threads = 256, .registers_per_thread = 64, .shared_bytes = 128, .blocks_per_sm = 2};
-inline constexpr prims::Budget organ_ab_budget = {.threads = 256, .registers_per_thread = 96, .shared_bytes = 4096, .blocks_per_sm = 2};
 struct MoeRouteShared {
 	alignas(128) uint8_t routes[model::prefill_max_chunk_tokens * model::top_k_experts];
 	uint32_t cursor[model::num_experts / prims::sm86.warp_threads][model::num_experts];
 };
 inline constexpr prims::Budget organ_moe_route_budget = {.threads = model::num_experts, .registers_per_thread = 64, .shared_bytes = sizeof(MoeRouteShared), .blocks_per_sm = 1};
-inline constexpr prims::Budget organ_lm_head_budget = {.threads = 256, .registers_per_thread = 128, .shared_bytes = 16 * 1024, .blocks_per_sm = 1};
 
 static_assert(prims::fits(organ_light_budget) && prims::fits(organ_norm_budget) && prims::fits(organ_ab_budget) &&
               prims::fits(organ_moe_route_budget) && prims::fits(organ_lm_head_budget));
 
 #if defined(__CUDA_ARCH__)
-
-namespace organ_detail {
-
-struct NormShared { alignas(128) float warp_scratch[32]; };
-struct GdnAbShared { alignas(128) float warp_acc[8][16][8]; };
-struct LmHeadShared {
-	alignas(128) prims::Bf16 x_smem[model::hidden];
-	alignas(128) sampling::Candidate cta_top64[lm_head_top_k], tmp_top64[lm_head_top_k];
-	alignas(128) sampling::Survivors surv;
-	alignas(16) double warp_l1[8], warp_l2[8];
-};
-
-static_assert(sizeof(NormShared) <= static_cast<model::Count>(organ_norm_budget.shared_bytes) &&
-              sizeof(GdnAbShared) <= static_cast<model::Count>(organ_ab_budget.shared_bytes) &&
-              sizeof(LmHeadShared) <= static_cast<model::Count>(organ_lm_head_budget.shared_bytes));
 
 __attribute__((device, always_inline)) inline void nvlink_sync_and_hc_inject(PrefillHcInjectParams const& params) {
 	uint32_t const cta = prims::block(), n_ctas = prims::grid_blocks(), tid = prims::thread_in_block();
@@ -64,8 +45,6 @@ __attribute__((device, always_inline)) inline void nvlink_sync_and_hc_inject(Pre
 	}
 }
 
-}
-
 __attribute__((device, always_inline)) inline void run_embed_hc_init(PrefillEmbedParams const& params) {
 	uint32_t const tid = prims::thread_in_block();
 	for (uint32_t tok = prims::block(); tok < params.chunk_tokens; tok += prims::grid_blocks()) {
@@ -75,7 +54,7 @@ __attribute__((device, always_inline)) inline void run_embed_hc_init(PrefillEmbe
 }
 
 __attribute__((device, always_inline)) inline void run_hc_pre_norm(PrefillHcNormParams const& params) {
-	auto& sh = prims::shared_layout<organ_norm_budget, organ_detail::NormShared>();
+	auto& sh = prims::shared_layout<organ_norm_budget, NormShared>();
 	qwen4::BlockSync sync{};
 	uint32_t const tid = prims::thread_in_block();
 	prims::Bf16 const* const w_inj = params.inject_mode == HcInjectMode::ComputeInject ? params.w_inj : nullptr;
@@ -145,7 +124,7 @@ __attribute__((device, always_inline)) inline void run_hc_post_inject(PrefillHcI
 		prims::store_peer(qwen4::vector_at<prims::Chunk>(params.peer_out_dst + row_off, tid),
 		                  prims::load(qwen4::vector_at<prims::Chunk>(params.local_out + row_off, tid), reused));
 	}
-	organ_detail::nvlink_sync_and_hc_inject(params);
+	nvlink_sync_and_hc_inject(params);
 }
 
 __attribute__((device, always_inline)) inline void run_ple_unpack(PrefillPleParams const& params) {
@@ -157,7 +136,7 @@ __attribute__((device, always_inline)) inline void run_ple_unpack(PrefillPlePara
 }
 
 __attribute__((device, always_inline)) inline void run_ple_gate_norm(PrefillPleParams const& params) {
-	auto& sh = prims::shared_layout<organ_norm_budget, organ_detail::NormShared>();
+	auto& sh = prims::shared_layout<organ_norm_budget, NormShared>();
 	qwen4::BlockSync sync{};
 	uint32_t const tid = prims::thread_in_block(), total_lanes = params.chunk_tokens * static_cast<uint32_t>(model::hc_count);
 	for (uint32_t work = prims::block(); work < total_lanes; work += prims::grid_blocks()) {
@@ -206,7 +185,7 @@ __attribute__((device, always_inline)) inline void run_ple_conv(PrefillPleParams
 }
 
 __attribute__((device, always_inline)) inline void run_gdn_ab(PrefillGdnAbParams const& params) {
-	auto& sh = prims::shared_layout<organ_ab_budget, organ_detail::GdnAbShared>();
+	auto& sh = prims::shared_layout<organ_ab_budget, GdnAbShared>();
 	uint32_t const tid = prims::thread_in_block(), warp = prims::warp_in_block(), n_tiles = (params.chunk_tokens + 7U) / 8U;
 	prims::Chunk const* const w_mat = (warp >> 2U) == 0U ? params.a_proj : params.b_proj;
 
@@ -281,7 +260,7 @@ __attribute__((device, always_inline)) inline void run_swiglu(PrefillSwigluParam
 
 __attribute__((device, always_inline)) inline void run_moe_combine(PrefillMoeCombineParams const& params) {
 	auto const& inject = params.inject;
-	auto& sh = prims::shared_layout<organ_norm_budget, organ_detail::NormShared>();
+	auto& sh = prims::shared_layout<organ_norm_budget, NormShared>();
 	qwen4::BlockSync sync{};
 	uint32_t const cta = prims::block(), tid = prims::thread_in_block();
 	auto const reused = prims::policy<prims::Eviction::Last>();
@@ -299,15 +278,14 @@ __attribute__((device, always_inline)) inline void run_moe_combine(PrefillMoeCom
 		prims::nvlink::store_both(qwen4::vector_at<prims::Chunk>(inject.local_out + row_off, tid),
 		                          qwen4::vector_at<prims::Chunk>(inject.peer_out_dst + row_off, tid), out_c, reused);
 	}
-	organ_detail::nvlink_sync_and_hc_inject(inject);
+	nvlink_sync_and_hc_inject(inject);
 }
 
 __attribute__((device, always_inline)) inline void run_lm_head_last(PrefillLmHeadParams const& params) {
-	auto& sh = prims::shared_layout<organ_lm_head_budget, organ_detail::LmHeadShared>();
+	auto& sh = prims::shared_layout<organ_lm_head_budget, LmHeadShared>();
 	qwen4::BlockSync sync{};
 	uint32_t const cta = prims::block(), n_ctas = prims::grid_blocks(), tid = prims::thread_in_block(), ln = prims::lane();
 
-	static_assert(model::hidden == 2048);
 	prims::store_shared(prims::shared_address(sh.x_smem).plus(tid * 16U),
 	                    prims::load(qwen4::vector_at<prims::Chunk>(params.h_final, tid), prims::policy<prims::Eviction::Last>()));
 	prims::sync_block();

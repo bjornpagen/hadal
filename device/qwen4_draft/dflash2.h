@@ -7,7 +7,6 @@
 
 #include "prims/nvlink.h"
 #include "prims/sfu.h"
-#include "prims/stage_ring.h"
 #include "qwen4/common.h"
 #include "qwen4/lm_head.h"
 #include "qwen4/mma_gemm.h"
@@ -20,50 +19,16 @@ namespace engine::device::qwen4_draft {
 enum class ConvSide : unsigned char { Input = 0, Output = 1 };
 enum class Df2Epilogue : unsigned char { StoreGlobal = 0, StoreSmemGate = 1, FusedSwigluToGlobal = 2 };
 
-using Df2ActSwizzle = prims::fragment::XorSwizzle<128, 8>;
-using Df2QSwizzle = prims::fragment::XorSwizzle<256, 64>;
-using Df2KvSwizzle = prims::fragment::XorSwizzle<256, 8>;
-static_assert(prims::fragment::conflict_free<Df2ActSwizzle>() && prims::fragment::conflict_free<Df2QSwizzle>() &&
-              prims::fragment::conflict_free<Df2KvSwizzle>());
-
 using Df2Producers = prims::Warps<0, 4>;
 using Df2Consumers = prims::Warps<4, 4>;
-static_assert(prims::tiles<Df2Producers, Df2Consumers>(df2_draft_budget) && prims::tiles<Df2Producers, Df2Consumers>(df2_inject_budget));
-
-using Df2GemmRing = prims::StageRing<3, static_cast<unsigned>(Df2Producers::threads), static_cast<unsigned>(Df2Consumers::count)>;
-using Df2AttnRing = prims::StageRing<2, static_cast<unsigned>(Df2Producers::threads), static_cast<unsigned>(Df2Consumers::count)>;
-using Df2ConsumerBarrier = prims::NamedBarrier<1, 4>;
-
-struct alignas(128) Dflash2InjectShared {
-	unsigned char weight_stage[3][4096];
-	unsigned char act_stage[3][Df2ActSwizzle::bytes];
-	prims::Bf16 tap_smem[model::hidden];
-	prims::Bf16 kv_row[df2_kv_dim];
-	float acc_merge[32 * 8], rms_partials[16];
-	Df2GemmRing::Storage gemm_barriers;
-};
-
-struct alignas(128) Dflash2DraftShared {
-	unsigned char q_tile[Df2QSwizzle::bytes];
-	unsigned char weight_stage[3][4096];
-	unsigned char k_stage[2][Df2KvSwizzle::bytes], v_stage[2][Df2KvSwizzle::bytes];
-	prims::Bf16 act_vec[model::hidden];
-	unsigned char act_stage[3][Df2ActSwizzle::bytes];
-	float acc_merge[32 * 8], rms_partials[16];
-	unsigned chosen_token;
-	alignas(prims::Chunk) sampling::Candidate local[df2_mask_slots][df2_sel_topk], merged[df2_mask_slots][df2_sel_topk];
-	alignas(prims::Chunk) float bilinear[df2_sel_topk];
-	double warp_l1[8], warp_l2[8];
-	Df2GemmRing::Storage gemm_barriers;
-	Df2AttnRing::Storage attn_barriers;
-};
+using Df2GemmRing = prims::StageRing<df2_gemm_stages, static_cast<unsigned>(Df2Producers::threads), static_cast<unsigned>(Df2Consumers::count)>;
+using Df2AttnRing = prims::StageRing<df2_attn_stages, static_cast<unsigned>(Df2Producers::threads), static_cast<unsigned>(Df2Consumers::count)>;
+using Df2ConsumerBarrier = prims::NamedBarrier<1, Df2Consumers::count>;
 
 template<prims::Budget Budget, class Shared>
 struct Dflash2GemmSchedule {
 	static constexpr prims::Budget budget = Budget;
-	static constexpr int smem_bytes = static_cast<int>(sizeof(Shared));
-	static constexpr int named_barriers_used = 1;
-	static constexpr int stages = Df2GemmRing::stages;
+	static constexpr int smem_bytes = sizeof(Shared), named_barriers_used = 1, stages = Df2GemmRing::stages;
 	using Producers = Df2Producers;
 	using Consumers = Df2Consumers;
 	using ActSwizzle = Df2ActSwizzle;
@@ -86,8 +51,8 @@ __attribute__((device, always_inline)) inline void df2_norm_heads(prims::Bf16* r
 template<unsigned KDim, unsigned OutStride, Df2Epilogue Epilogue, class Activation>
 __attribute__((device, always_inline)) inline void
 df2_bf16_gemm_block8_32rows(prims::Chunk const* weight_base, Activation activation, unsigned row_base, prims::Bf16* out_bf16,
-                            prims::Bf16* gate_smem, unsigned valid_tokens, unsigned char (&act_stage)[3][Df2ActSwizzle::bytes],
-                            unsigned char (&weight_stage)[3][4096], float* acc_merge, Df2GemmRing ring, Df2GemmRing::Producer& pcur,
+                            prims::Bf16* gate_smem, unsigned valid_tokens, Df2ActivationStages& act_stage,
+                            Df2WeightStages& weight_stage, float* acc_merge, Df2GemmRing ring, Df2GemmRing::Producer& pcur,
                             Df2GemmRing::Consumer& ccur) {
 	static_assert(KDim % 64U == 0U);
 	constexpr unsigned k_stages = KDim / 64U;
