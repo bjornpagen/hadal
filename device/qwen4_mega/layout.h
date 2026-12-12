@@ -52,7 +52,7 @@ using model::nvlink_tiles, model::nvlink_slots;
 inline constexpr model::Count nvlink_tile_cols = model::hidden / nvlink_tiles;
 inline constexpr model::Count nvlink_tile_bytes_m1 = nvlink_tile_cols * sizeof(prims::Bf16);
 // @limitKind provisional
-// @guards Split-KV parallelism vs merge overhead for <= 2,051 selected tokens across 82 persistent CTAs.
+// @guards Split-KV parallelism vs merge overhead for selected blocks and the current group.
 // @measure Sweep 4, 8, and 16 KV splits at 16K..1M context on 2x RTX 3090.
 inline constexpr model::Count qsa_kv_splits = 8;
 

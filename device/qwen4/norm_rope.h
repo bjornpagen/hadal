@@ -68,11 +68,10 @@ __attribute__((device, always_inline)) inline void head_rmsnorm_rope_warp(float 
 	float const inv_rms = prims::sfu::rsqrt_approx(__builtin_fmaf(prims::warp_sum(sq), 1.0F / static_cast<float>(HeadDim), model::rms_eps));
 
 	if constexpr (Layout == RopeLayout::ChunkedShuffle) {
-		static_assert(RopePairs % elems == 0U);
+		static_assert(HeadDim == 256U && RopePairs % elems == 0U);
 		constexpr unsigned dist = RopePairs / elems;
 		float wv[elems];
-		if constexpr (elems == 8U) { unpack_chunk_only(prims::load_constant(vector_at<prims::Chunk>(norm_w, lane), once), wv); }
-		else { load_bf16_quad(norm_w, lane, once, wv); }
+		unpack_chunk_only(prims::load_constant(vector_at<prims::Chunk>(norm_w, lane), once), wv);
 #pragma unroll
 		for (unsigned j = 0U; j < elems; ++j) { vals[j] *= inv_rms * norm_weight<Scale>(wv[j]); }
 		unsigned const is_hi = lane / dist, pair_base = (lane % dist) * elems;
@@ -107,16 +106,10 @@ __attribute__((device, always_inline)) inline void head_rmsnorm_rope_in_place(pr
 	float vals[elems];
 	if constexpr (Layout == RopeLayout::ChunkedShuffle) {
 		auto const reused = prims::policy<prims::Eviction::Last>();
-		if constexpr (elems == 8U) {
-			auto* const chunk = vector_at<prims::Chunk>(vec, lane);
-			unpack_chunk_only(prims::load(chunk, reused), vals);
-			head_rmsnorm_rope_warp<HeadDim, RopePairs, Scale, Layout>(vals, norm_w, pos, lane);
-			prims::store(chunk, pack_chunk_bf16(vals), reused);
-		} else {
-			load_bf16_quad(vec, lane, reused, vals);
-			head_rmsnorm_rope_warp<HeadDim, RopePairs, Scale, Layout>(vals, norm_w, pos, lane);
-			store_bf16_quad(vec, lane, vals, reused);
-		}
+		auto* const chunk = vector_at<prims::Chunk>(vec, lane);
+		unpack_chunk_only(prims::load(chunk, reused), vals);
+		head_rmsnorm_rope_warp<HeadDim, RopePairs, Scale, Layout>(vals, norm_w, pos, lane);
+		prims::store(chunk, pack_chunk_bf16(vals), reused);
 	} else {
 #pragma unroll
 		for (unsigned s = 0U; s < elems; ++s) { vals[s] = prims::widen(vec[s * 32U + lane]); }

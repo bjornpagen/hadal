@@ -7,6 +7,10 @@ namespace engine::device::qwen4 {
 
 struct KvAddress { unsigned phys_block, in_block; };
 
+struct alignas(prims::Chunk) IndexerQuery {
+	float head[model::idx_q_heads][model::idx_head_dim];
+};
+
 struct TrunkPool {
 	static constexpr Count num_layers = model::qsa_layers, head_dim = model::qsa_head_dim, idx_head_dim = model::idx_head_dim;
 	static constexpr Count idx_compress = model::idx_compress_ratio, block_tokens = model::kv_block_tokens, sub_blocks_per_page = block_tokens / idx_compress;
@@ -27,6 +31,19 @@ struct TrunkPool {
 	static constexpr Count idx_qk_dim = (model::idx_q_heads + model::idx_kv_heads) * idx_head_dim;
 	[[nodiscard]] static constexpr auto raw_key_offset(Count row) -> Count { return row * idx_qk_dim + model::idx_q_heads * idx_head_dim; }
 
+	// Ranking must see the same FP32 query on either side of the prefill boundary.
+	__attribute__((device, always_inline)) static void
+	normalize_indexer_query(IndexerQuery& out, prims::Bf16 const* qk, prims::Bf16 const* weight,
+	                        unsigned row, unsigned pos, unsigned head, unsigned lane) {
+		Count const base = static_cast<Count>(row) * idx_qk_dim + static_cast<Count>(head) * idx_head_dim;
+		float q[4];
+#pragma unroll
+		for (Count e = 0; e < 4U; ++e) { q[e] = prims::widen(qk[base + lane + e * 32U]); }
+		head_rmsnorm_rope_warp<128U, 32U, model::NormScale::OnePlusWeight, RopeLayout::StridedInReg>(q, weight, pos, lane);
+#pragma unroll
+		for (Count e = 0; e < 4U; ++e) { out.head[head][lane + e * 32U] = q[e]; }
+	}
+
 	template<prims::Eviction Ev>
 	__attribute__((device, always_inline)) static void copy_indexer_warp(prims::Bf16* dst, prims::Bf16 const* src, unsigned lane,
 	                                                                   prims::Policy<Ev> read, prims::Policy<prims::Eviction::Last> write) {
@@ -45,6 +62,36 @@ struct TrunkPool {
 	[[nodiscard]] __attribute__((device, always_inline)) static auto idx_k_tail_offset(unsigned slot, unsigned layer,
 	                                                                                   unsigned tail_slot) -> Count {
 		return ((static_cast<Count>(slot) * num_layers + layer) * idx_compress + tail_slot) * idx_head_dim;
+	}
+
+	// An unfinished group can straddle a restored prefix. Use only committed tail entries before this slot's first row.
+	template<class Params>
+	__attribute__((device, always_inline)) static void
+	store_indexer_group(Params const& params, unsigned slot, unsigned layer, unsigned closing_row, unsigned group_pos,
+	                    prims::Bf16 const* qk, prims::Bf16 const* weight, unsigned lane) {
+		static_assert(idx_compress == 4 && idx_head_dim == 128);
+		auto const in_batch = [&] __attribute__((always_inline)) (unsigned back) {
+			if (back > closing_row) { return false; }
+			if constexpr (requires { params.row_slots; }) { return params.row_slots[closing_row - back] == slot; }
+			return true;
+		};
+		float mean[4];
+#pragma unroll
+		for (unsigned e = 0U; e < 4U; ++e) {
+			unsigned const d = lane + e * 32U;
+			float acc = 0.0F;
+#pragma unroll
+			for (unsigned t = 0U; t < 4U; ++t) {
+				unsigned const back = 3U - t;
+				acc += prims::widen(in_batch(back) ? qk[raw_key_offset(closing_row - back) + d]
+				                                   : params.idx_k_tail[idx_k_tail_offset(slot, layer, t) + d]);
+			}
+			mean[e] = acc * 0.25F;
+		}
+		head_rmsnorm_rope_warp<128U, 32U, model::NormScale::OnePlusWeight, RopeLayout::StridedInReg>(mean, weight, group_pos, lane);
+		auto* const dst = indexer_key(params, slot, layer, group_pos);
+#pragma unroll
+		for (unsigned e = 0U; e < 4U; ++e) { dst[lane + e * 32U] = prims::round_to_bf16(mean[e]); }
 	}
 
 	template<class Params, prims::Eviction Ev>

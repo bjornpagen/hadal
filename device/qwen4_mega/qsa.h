@@ -20,6 +20,12 @@ static_assert(model::qsa_q_heads_per_card == 8 && model::qsa_kv_heads_per_card =
 
 using QsaTile16x64 = prims::fragment::XorSwizzle<128, 16>;
 using qwen4::TrunkPool;
+using qwen4::IndexerQuery;
+
+// Scoring finishes at a grid barrier before any split partial can claim its workspace.
+static_assert(mega_workspace.qsa_split_kv % alignof(IndexerQuery) == 0 &&
+              mega_workspace.qsa_split_kv + model::max_verify_rows * sizeof(IndexerQuery) <= mega_workspace.qsa_attn_out &&
+              model::idx_head_dim * sizeof(float) == 32 * sizeof(prims::Chunk));
 static_assert(prims::fragment::conflict_free<QsaTile16x64>());
 
 #if defined(__CUDA_ARCH__)
@@ -38,7 +44,7 @@ __attribute__((device, always_inline)) inline void run_qsa_layer(MegaExec& exec,
 	auto* const idx_k_raw_ring = ws.template operator()<prims::Bf16>(mega_workspace.qsa_idx_k_raw_ring) + static_cast<model::Count>(qsa_layer) * model::max_verify_rows * model::idx_head_dim;
 	auto* const idx_scores = ws.template operator()<unsigned>(mega_workspace.qsa_idx_scores);
 	auto* const selected_blocks = ws.template operator()<SelectedBlocks>(mega_workspace.qsa_selected_blocks);
-	auto* const split_partials = ws.template operator()<QsaSplitPartial>(mega_workspace.qsa_split_kv);
+	auto* const idx_queries = ws.template operator()<IndexerQuery>(mega_workspace.qsa_split_kv);
 	auto* const attn_out_buf = ws.template operator()<prims::Bf16>(mega_workspace.qsa_attn_out);
 
 	constexpr unsigned q_gate_tiles = static_cast<unsigned>(2 * model::qsa_q_heads_per_card * model::qsa_head_dim / 64);
@@ -64,6 +70,7 @@ __attribute__((device, always_inline)) inline void run_qsa_layer(MegaExec& exec,
 	}
 	exec.sync_grid(params.workspace);
 
+	constexpr unsigned u_ic = static_cast<unsigned>(model::idx_compress_ratio);
 	if (unsigned const row = exec.cta; row < params.active_rows) {
 		unsigned const slot = params.row_slots[row], pos = params.row_positions[row];
 
@@ -72,71 +79,35 @@ __attribute__((device, always_inline)) inline void run_qsa_layer(MegaExec& exec,
 		if (exec.warp == 0U) {
 			TrunkPool::store_kv_row_warp(params, slot, qsa_layer, row, pos, k_buf, v_buf, w.k_norm, exec.lane, reused);
 		}
-		if (exec.warp >= 1U && exec.warp <= static_cast<unsigned>(model::idx_q_heads)) {
-			qwen4::head_rmsnorm_rope_in_place<128U, 32U, model::NormScale::OnePlusWeight, qwen4::RopeLayout::ChunkedShuffle>(
-			    idx_qk_buf + static_cast<model::Count>(row) * idx_qk_dim + static_cast<model::Count>(exec.warp - 1U) * model::idx_head_dim,
-			    w.idx_q_norm, pos, exec.lane);
+		if (exec.warp >= 1U && exec.warp <= static_cast<unsigned>(model::idx_q_heads) &&
+		    pos / u_ic > SelectedBlocks::capacity) {
+			TrunkPool::normalize_indexer_query(idx_queries[row], idx_qk_buf, w.idx_q_norm, row, pos, exec.warp - 1U, exec.lane);
 		}
 		if (exec.warp == 5U) {
 			TrunkPool::copy_indexer_warp(idx_k_raw_ring + static_cast<model::Count>(row) * model::idx_head_dim,
 			                             idx_qk_buf + TrunkPool::raw_key_offset(row), exec.lane, reused, reused);
 		}
-	}
-	exec.sync_grid(params.workspace);
-
-	constexpr unsigned u_ic = static_cast<unsigned>(model::idx_compress_ratio);
-	if (exec.cta == 0U && exec.warp == 0U) {
-		for (unsigned slot = 0U; slot < static_cast<unsigned>(model::slots); ++slot) {
-			if (((params.slot_mask >> slot) & 1U) == 0U) { continue; }
-			float tail_reg[model::idx_compress_ratio][4];
-#pragma unroll
-			for (unsigned t = 0U; t < u_ic; ++t) {
-				qwen4::load_bf16_quad(params.idx_k_tail + TrunkPool::idx_k_tail_offset(slot, qsa_layer, t), exec.lane, once, tail_reg[t]);
-			}
-			for (unsigned row = 0U; row < params.active_rows; ++row) {
-				if (params.row_slots[row] != slot) { continue; }
-				unsigned const pos = params.row_positions[row], t_slot = pos % u_ic;
-				model::Count const raw_off = static_cast<model::Count>(row) * model::idx_head_dim;
-				float r[4];
-				qwen4::load_bf16_quad(idx_k_raw_ring + raw_off, exec.lane, reused, r);
-#pragma unroll
-				for (unsigned t = 0U; t < u_ic; ++t) {
-					if (t_slot == t) { tail_reg[t][0] = r[0]; tail_reg[t][1] = r[1]; tail_reg[t][2] = r[2]; tail_reg[t][3] = r[3]; }
-				}
-				if (t_slot != u_ic - 1U) { continue; }
-				unsigned const g_start = pos - (u_ic - 1U);
-				float km[4] = {0.0F, 0.0F, 0.0F, 0.0F};
-#pragma unroll
-				for (unsigned t = 0U; t < u_ic; ++t) {
-					km[0] += 0.25F * tail_reg[t][0]; km[1] += 0.25F * tail_reg[t][1];
-					km[2] += 0.25F * tail_reg[t][2]; km[3] += 0.25F * tail_reg[t][3];
-				}
-				qwen4::head_rmsnorm_rope_warp<128U, 32U, model::NormScale::OnePlusWeight, qwen4::RopeLayout::ChunkedShuffle>(km, w.idx_k_norm, g_start, exec.lane);
-				// The closing token owns the writable page. A rejected group must close again before any query can select it.
-				qwen4::store_bf16_quad(TrunkPool::indexer_key(params, slot, qsa_layer, g_start), exec.lane, km, reused);
-			}
+		// Each closing row owns one compressed group. Read the already published projections, never another row's speculative tail.
+		if (exec.warp == 6U && pos % u_ic == u_ic - 1U) {
+			TrunkPool::store_indexer_group(params, slot, qsa_layer, row, pos - (u_ic - 1U), idx_qk_buf, w.idx_k_norm, exec.lane);
 		}
 	}
 	exec.sync_grid(params.workspace);
 
 	{
-		struct IdxScoreShared { float q_idx[model::idx_q_heads][model::idx_head_dim]; };
-		auto& sh = arena_as<IdxScoreShared>(*exec.smem);
+		auto& query = arena_as<IndexerQuery>(*exec.smem);
 		for (unsigned row = 0U; row < params.active_rows; ++row) {
 			unsigned const slot = params.row_slots[row], total_blocks = params.row_positions[row] / u_ic;
 			if (total_blocks <= SelectedBlocks::capacity) { continue; }
-			model::Count const iq_row = static_cast<model::Count>(row) * idx_qk_dim;
-			for (unsigned idx = exec.tid; idx < static_cast<unsigned>(model::idx_q_heads * model::idx_head_dim / 2); idx += static_cast<unsigned>(mega_threads)) {
-				prims::Bf16x2 const qp = load_bf16x2_at(idx_qk_buf + iq_row, idx, reused);
-				unsigned const h = (2U * idx) / static_cast<unsigned>(model::idx_head_dim), d = (2U * idx) % static_cast<unsigned>(model::idx_head_dim);
-				sh.q_idx[h][d] = prims::widen_first(qp);
-				sh.q_idx[h][d + 1U] = prims::widen_second(qp);
+			if (exec.warp < static_cast<unsigned>(model::idx_q_heads)) {
+				auto const* src = qwen4::vector_at<prims::Chunk>(idx_queries[row].head[exec.warp], exec.lane);
+				prims::store_shared(prims::shared_address(qwen4::vector_at<prims::Chunk>(query.head[exec.warp], exec.lane)), prims::load(src, reused));
 			}
 			exec.sync_cta();
 
 			unsigned* const row_scores = idx_scores + static_cast<model::Count>(row) * qsa_max_compressed_blocks;
 			for (unsigned g = exec.cta * 8U + exec.warp; g < total_blocks; g += static_cast<unsigned>(persistent_ctas) * 8U) {
-				unsigned const score_bits = qwen4::score_indexer_block_warp(sh.q_idx, TrunkPool::indexer_key(params, slot, qsa_layer, g * u_ic), exec.lane);
+				unsigned const score_bits = qwen4::score_indexer_block_warp(query.head, TrunkPool::indexer_key(params, slot, qsa_layer, g * u_ic), exec.lane);
 				if (exec.lane == 0U) { prims::store_word(row_scores + g, score_bits, once); }
 			}
 			exec.sync_cta();
@@ -154,6 +125,7 @@ __attribute__((device, always_inline)) inline void run_qsa_layer(MegaExec& exec,
 	}
 	exec.sync_grid(params.workspace);
 
+	auto* const split_partials = ws.template operator()<QsaSplitPartial>(mega_workspace.qsa_split_kv);
 	{
 		struct FlashDecodeShared {
 			alignas(128) unsigned char q_tile[4][QsaTile16x64::bytes], k_tile[4][QsaTile16x64::bytes], v_tile[4][QsaTile16x64::bytes];
