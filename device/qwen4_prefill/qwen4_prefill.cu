@@ -13,8 +13,8 @@ namespace prims = engine::device::prims;
 
 namespace {
 using MoeGroupedNvFp4 = prefill::PrefillMoeGroupedGemm;
-using GemmInt8 = prefill::PrefillGemm<prims::Int8PerChanTile, prefill::gemm_m_tile, prefill::gemm_n_tile, prefill::gemm_k_tile>;
-using GemmBf16 = prefill::PrefillGemm<prims::Bf16Tile, prefill::gemm_m_tile, prefill::gemm_n_tile, prefill::gemm_k_tile>;
+using GemmInt8 = prefill::PrefillGemm<prims::Int8PerChanTile>;
+using GemmBf16 = prefill::PrefillGemm<prims::Bf16Tile>;
 static_assert(prims::fits(MoeGroupedNvFp4::budget) && prims::fits(GemmInt8::budget) &&
               prims::fits(GemmBf16::budget) && prims::fits(prefill::gdn_wy_budget) && prims::fits(prefill::qsa_fa2_budget));
 }

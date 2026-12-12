@@ -449,21 +449,18 @@ struct PrefillCardView {
 		return p;
 	}
 
-	template<qwen4_prefill::GemmOp Op>
-	[[nodiscard]] auto launch_gemm(std::uint32_t m_tokens, driver::CUdeviceptr w_addr, driver::CUdeviceptr s_addr,
-	                               driver::CUdeviceptr act_addr, driver::CUdeviceptr out_addr) const -> core::Result<void, EngineError> {
+	template<qwen4_prefill::GemmOp Op, std::same_as<driver::CUdeviceptr>... Scale>
+	    requires (sizeof...(Scale) == (qwen4_prefill::scaled_gemm<Op> ? 1UZ : 0UZ))
+	[[nodiscard]] auto launch_gemm(std::uint32_t rows, driver::CUdeviceptr activations, driver::CUdeviceptr output,
+	                               driver::CUdeviceptr weights, Scale... scales) const -> core::Result<void, EngineError> {
 		auto p = qwen4_prefill::PrefillParams{};
-		p.chunk_tokens = m_tokens;
+		p.chunk_tokens = rows;
 		p.gemm_op = Op;
-		bind_device(p.weights, w_addr);
-		bind_device(p.activations, act_addr);
-		bind_device(p.output, out_addr);
-		bind_device(p.epilogue_scales, s_addr);
-		using enum qwen4_prefill::GemmOp;
-		// Routing, sparse selection and PLE use the original BF16 matrices.
-		using Gemm = std::conditional_t<Op == Router || Op == QsaIdxQk || Op == PleKey || Op == PleVal,
-		                                qwen4_prefill::PrefillGemmBf16Kernel, qwen4_prefill::PrefillGemmInt8Kernel>;
-		return launch<Gemm>(p);
+		bind_device(p.weights, weights);
+		bind_device(p.activations, activations);
+		bind_device(p.output, output);
+		(bind_device(p.epilogue_scales, scales), ...);
+		return launch<qwen4_prefill::PrefillGemmKernel<Op>>(p);
 	}
 
 	template<qwen4_prefill::HcInjectMode Mode>
@@ -480,9 +477,9 @@ struct PrefillCardView {
 		bind_device(norm.hc_norm_out, ws_base + pws.hc_norm_scratch.offset);
 		bind_device(norm.hc_inj_out, ws_base + pws.hc_inj.offset);
 		if (auto const ok = launch<qwen4_prefill::PrefillHcPreNormKernel>(norm); !ok) { return ok; }
-		if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::HcDown>(rows, device_address_of(hc.w_down),
-		                                device_address_of(hc.w_down_scales), ws_base + pws.hc_norm_scratch.offset,
-		                                ws_base + pws.hc_z_scratch.offset);
+		if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::HcDown>(rows, ws_base + pws.hc_norm_scratch.offset,
+		                                ws_base + pws.hc_z_scratch.offset,
+		                                device_address_of(hc.w_down), device_address_of(hc.w_down_scales));
 		    !ok) {
 			return ok;
 		}
@@ -499,8 +496,8 @@ struct PrefillCardView {
 		for (auto lane_c = std::uint32_t{0}; lane_c < model::hc_count; ++lane_c) {
 			auto const w_addr = device_address_of(hc.w_up) + (std::uint64_t{lane_c} * w_lane_bytes);
 			auto const s_addr = scales + lane_c * model::hidden * sizeof(float);
-			if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::HcUpLane>(rows, w_addr, s_addr,
-			                                ws_base + pws.hc_z_scratch.offset, ws_base + pws.hidden_rows.offset);
+			if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::HcUpLane>(rows, ws_base + pws.hc_z_scratch.offset,
+			                                ws_base + pws.hidden_rows.offset, w_addr, s_addr);
 			    !ok) {
 				return ok;
 			}
@@ -559,10 +556,10 @@ struct PrefillCardView {
 			bind_device(ple.ple_conv_states, st_base + device_state_layout.ple_conv_states);
 			bind_device(ple.hc_streams, ws_base + pws.hc_streams.offset);
 			if (auto const ok = launch<qwen4_prefill::PrefillPleUnpackKernel>(ple); !ok) { return ok; }
-			if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::PleKey>(chunk_tokens, device_address_of(mega_w.ple.w_key), 0,
-			                                ws_base + pws.hidden_rows.offset, ws_base + pws.hc_norm_scratch.offset); !ok) { return ok; }
-			if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::PleVal>(chunk_tokens, device_address_of(mega_w.ple.w_val), 0,
-			                                ws_base + pws.hidden_rows.offset, ws_base + pws.ple_v.offset); !ok) { return ok; }
+			if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::PleKey>(chunk_tokens, ws_base + pws.hidden_rows.offset,
+			                                ws_base + pws.hc_norm_scratch.offset, device_address_of(mega_w.ple.w_key)); !ok) { return ok; }
+			if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::PleVal>(chunk_tokens, ws_base + pws.hidden_rows.offset,
+			                                ws_base + pws.ple_v.offset, device_address_of(mega_w.ple.w_val)); !ok) { return ok; }
 			if (auto const ok = launch<qwen4_prefill::PrefillPleGateNormKernel>(ple); !ok) { return ok; }
 			if (auto const ok = launch<qwen4_prefill::PrefillPleConvKernel>(ple); !ok) { return ok; }
 		}
@@ -579,12 +576,11 @@ struct PrefillCardView {
 		if (model::is_gdn_layer(core::narrow<int>(layer))) {
 			auto const gdn_idx = model::gdn_layer_index(layer);
 			auto const& g = mega_w.gdn[gdn_idx];
-			if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::GdnQkv>(chunk_tokens, device_address_of(g.qkv_proj),
-			                                device_address_of(g.qkv_scales), ws_base + pws.hidden_rows.offset,
-			                                ws_base + pws.proj_scratch.offset); !ok) { return ok; }
-			if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::GdnZ>(chunk_tokens, device_address_of(g.z_proj),
-			                                device_address_of(g.z_scales), ws_base + pws.hidden_rows.offset,
-			                                ws_base + pws.gdn_z.offset); !ok) { return ok; }
+			if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::GdnQkv>(chunk_tokens, ws_base + pws.hidden_rows.offset,
+			                                ws_base + pws.proj_scratch.offset,
+			                                device_address_of(g.qkv_proj), device_address_of(g.qkv_scales)); !ok) { return ok; }
+			if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::GdnZ>(chunk_tokens, ws_base + pws.hidden_rows.offset,
+			                                ws_base + pws.gdn_z.offset, device_address_of(g.z_proj), device_address_of(g.z_scales)); !ok) { return ok; }
 			auto ab = qwen4_prefill::PrefillGdnAbParams{};
 			ab.chunk_tokens = chunk_tokens;
 			bind_device(ab.sub_in, ws_base + pws.hidden_rows.offset);
@@ -613,23 +609,23 @@ struct PrefillCardView {
 			bind_device(wy.recurrent_state, st_base + device_state_layout.gdn_states + gdn_slot_off);
 			bind_device(wy.out, ws_base + pws.hidden_rows.offset);
 			if (auto const ok = launch<qwen4_prefill::PrefillGdnWyKernel>(wy); !ok) { return ok; }
-			if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::AttnOut>(chunk_tokens, device_address_of(g.out_proj),
-			                                device_address_of(g.out_scales), ws_base + pws.hidden_rows.offset,
-			                                ws_base + pws.local_out.offset); !ok) { return ok; }
+			if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::AttnOut>(chunk_tokens, ws_base + pws.hidden_rows.offset,
+			                                ws_base + pws.local_out.offset,
+			                                device_address_of(g.out_proj), device_address_of(g.out_scales)); !ok) { return ok; }
 		} else {
 			auto const qsa_idx = model::qsa_layer_index(layer);
 			auto const& q = mega_w.qsa[qsa_idx];
-			if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::QsaQGate>(chunk_tokens, device_address_of(q.q_gate_proj),
-			                                device_address_of(q.q_gate_scales), ws_base + pws.hidden_rows.offset,
-			                                ws_base + pws.proj_scratch.offset); !ok) { return ok; }
-			if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::QsaK>(chunk_tokens, device_address_of(q.k_proj),
-			                                device_address_of(q.k_scales), ws_base + pws.hidden_rows.offset,
-			                                ws_base + pws.qsa_k_buf.offset); !ok) { return ok; }
-			if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::QsaV>(chunk_tokens, device_address_of(q.v_proj),
-			                                device_address_of(q.v_scales), ws_base + pws.hidden_rows.offset,
-			                                ws_base + pws.qsa_v_buf.offset); !ok) { return ok; }
-			if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::QsaIdxQk>(chunk_tokens, device_address_of(q.idx_qk_proj), 0,
-			                                ws_base + pws.hidden_rows.offset, ws_base + pws.qsa_idx_qk_buf.offset); !ok) { return ok; }
+			if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::QsaQGate>(chunk_tokens, ws_base + pws.hidden_rows.offset,
+			                                ws_base + pws.proj_scratch.offset,
+			                                device_address_of(q.q_gate_proj), device_address_of(q.q_gate_scales)); !ok) { return ok; }
+			if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::QsaK>(chunk_tokens, ws_base + pws.hidden_rows.offset,
+			                                ws_base + pws.qsa_k_buf.offset,
+			                                device_address_of(q.k_proj), device_address_of(q.k_scales)); !ok) { return ok; }
+			if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::QsaV>(chunk_tokens, ws_base + pws.hidden_rows.offset,
+			                                ws_base + pws.qsa_v_buf.offset,
+			                                device_address_of(q.v_proj), device_address_of(q.v_scales)); !ok) { return ok; }
+			if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::QsaIdxQk>(chunk_tokens, ws_base + pws.hidden_rows.offset,
+			                                ws_base + pws.qsa_idx_qk_buf.offset, device_address_of(q.idx_qk_proj)); !ok) { return ok; }
 			auto fa2 = qwen4_prefill::QsaFa2Params{};
 			fa2.chunk_tokens = chunk_tokens;
 			fa2.pos0 = pos0;
@@ -652,9 +648,9 @@ struct PrefillCardView {
 			bind_device(fa2.phase_sync_counter, ws_base + pws.phase_sync_counter.offset + qsa_idx * sizeof(std::uint32_t));
 			bind_device(fa2.out, ws_base + pws.hidden_rows.offset);
 			if (auto const ok = launch<qwen4_prefill::PrefillQsaFa2Bf16KvKernel>(fa2); !ok) { return ok; }
-			if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::AttnOut>(chunk_tokens, device_address_of(q.o_proj),
-			                                device_address_of(q.o_scales), ws_base + pws.hidden_rows.offset,
-			                                ws_base + pws.local_out.offset); !ok) { return ok; }
+			if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::AttnOut>(chunk_tokens, ws_base + pws.hidden_rows.offset,
+			                                ws_base + pws.local_out.offset,
+			                                device_address_of(q.o_proj), device_address_of(q.o_scales)); !ok) { return ok; }
 		}
 
 		return launch<qwen4_prefill::PrefillHcPostInjectKernel>(injection<Inbox::Attention>());
@@ -663,8 +659,8 @@ struct PrefillCardView {
 	[[nodiscard]] auto experts(std::uint32_t layer) const -> core::Result<void, EngineError> {
 		auto const& m = mega_w.moe[layer];
 		auto const sub_in = ws_base + pws.hidden_rows.offset;
-		if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::Router>(chunk_tokens, device_address_of(m.router_weight), 0, sub_in,
-		                                ws_base + pws.moe_router_logits.offset); !ok) { return ok; }
+		if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::Router>(chunk_tokens, sub_in, ws_base + pws.moe_router_logits.offset,
+		                                device_address_of(m.router_weight)); !ok) { return ok; }
 		auto route = qwen4_prefill::PrefillMoeRouteParams{};
 		route.sub_tokens = chunk_tokens;
 		route.card = card;
@@ -706,18 +702,19 @@ struct PrefillCardView {
 		                                   device_address_of(m.expert_down_scales), device_address_of(m.expert_down_scale2),
 		                                   ws_base + pws.moe_gate_buf.offset, ws_base + pws.moe_slot_out.offset); !ok) { return ok; }
 
-		if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::SharedGate>(chunk_tokens, device_address_of(m.shared_gate_w),
-		                                device_address_of(m.shared_gate_scales), sub_in, ws_base + pws.moe_shared_gate.offset); !ok) { return ok; }
-		if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::SharedUp>(chunk_tokens, device_address_of(m.shared_up_w),
-		                                device_address_of(m.shared_up_scales), sub_in, ws_base + pws.moe_shared_up.offset); !ok) { return ok; }
+		if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::SharedGate>(chunk_tokens, sub_in,
+		                                ws_base + pws.moe_shared_gate.offset,
+		                                device_address_of(m.shared_gate_w), device_address_of(m.shared_gate_scales)); !ok) { return ok; }
+		if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::SharedUp>(chunk_tokens, sub_in, ws_base + pws.moe_shared_up.offset,
+		                                device_address_of(m.shared_up_w), device_address_of(m.shared_up_scales)); !ok) { return ok; }
 		auto sw_shared = qwen4_prefill::PrefillSwigluParams{};
 		sw_shared.total_elems = std::uint64_t{chunk_tokens} * model::shared_inter_per_card;
 		bind_device(sw_shared.gate_in_out, ws_base + pws.moe_shared_gate.offset);
 		bind_device(sw_shared.up_in, ws_base + pws.moe_shared_up.offset);
 		if (auto const ok = launch<qwen4_prefill::PrefillSwigluKernel>(sw_shared); !ok) { return ok; }
-		if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::SharedDown>(chunk_tokens, device_address_of(m.shared_down_w),
-		                                device_address_of(m.shared_down_scales), ws_base + pws.moe_shared_gate.offset,
-		                                ws_base + pws.moe_shared_out.offset); !ok) { return ok; }
+		if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::SharedDown>(chunk_tokens, ws_base + pws.moe_shared_gate.offset,
+		                                ws_base + pws.moe_shared_out.offset,
+		                                device_address_of(m.shared_down_w), device_address_of(m.shared_down_scales)); !ok) { return ok; }
 
 		auto comb = qwen4_prefill::PrefillMoeCombineParams{};
 		comb.inject = injection<Inbox::Moe>();

@@ -32,6 +32,10 @@ using enum driver::Residency;
 export using PrefillMoeGroupedNvFp4Kernel = Spec<"hadal_prefill_moe_grouped_nvfp4", prefill_grid_blocks, Ordinary, PrefillMoeGroupedParams>;
 export using PrefillGemmInt8Kernel = Spec<"hadal_prefill_gemm_int8", prefill_grid_blocks, Ordinary, PrefillParams>;
 export using PrefillGemmBf16Kernel = Spec<"hadal_prefill_gemm_bf16", prefill_grid_blocks, Ordinary, PrefillParams>;
+export template<GemmOp Op>
+inline constexpr bool scaled_gemm = dp::gemm_schedule(Op).format == model::DenseFormat::Int8PerChan;
+export template<GemmOp Op>
+using PrefillGemmKernel = std::conditional_t<scaled_gemm<Op>, PrefillGemmInt8Kernel, PrefillGemmBf16Kernel>;
 export using PrefillGdnWyKernel = Spec<"hadal_prefill_gdn_wy", prefill_gdn_wy_grid_blocks, Ordinary, GdnWyParams>;
 export using PrefillQsaFa2Bf16KvKernel = Spec<"hadal_prefill_qsa_fa2_bf16kv", prefill_grid_blocks, CoResident, QsaFa2Params>;
 export using PrefillEmbedHcInitKernel = Spec<"hadal_prefill_embed_hc_init", prefill_grid_blocks, Ordinary, PrefillEmbedParams>;

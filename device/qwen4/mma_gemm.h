@@ -153,8 +153,9 @@ struct PrefillGemmTileCore {
 	template<class ActRowMapper>
 	__attribute__((device, always_inline)) static void
 	run_producer(SharedLayout& layout, Ring ring, typename Ring::Producer& cursor, prims::Chunk const* weights,
-	             prims::E4m3 const* step_scales, prims::Chunk const* act_chunks, unsigned n_tile_idx, unsigned k_dim, unsigned k_tiles,
-	             unsigned act_row_chunks, unsigned p_tid, ActRowMapper&& map_act_row) {
+	             prims::E4m3 const* step_scales, prims::Chunk const* act_chunks, unsigned n_tile_idx, unsigned k_tiles,
+	             unsigned p_tid, ActRowMapper&& map_act_row) {
+		unsigned const k_dim = k_tiles * KTile, act_row_chunks = k_tiles * act_chunks_per_row;
 		auto const [once, reused] = policies();
 		constexpr unsigned chunks_per_sub_m16 = static_cast<unsigned>(chunks_per_m16_block) * 32U;
 		constexpr unsigned row_stride = static_cast<unsigned>(Producers::threads / act_chunks_per_row);

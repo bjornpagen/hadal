@@ -45,39 +45,47 @@ enum class HcInjectMode : uint8_t { ComputeInject, SkipInject };
 using PrefillLmHeadRowMeta = engine::device::qwen4::LmHeadRowMeta;
 using PrefillLmHeadException = engine::device::qwen4::LmHeadException;
 
-struct GemmDims {
-	int n, k;
+struct alignas(2) GemmSchedule {
+	uint8_t n_tiles, k_tiles;
+	GemmOp op;
+	model::DenseFormat format;
 };
 
-inline constexpr GemmDims gemm_dims_table[] = {
-    {static_cast<int>(model::gdn_conv_channels_per_card), static_cast<int>(model::hidden)},
-    {static_cast<int>(model::gdn_v_heads_per_card * model::gdn_head_dim), static_cast<int>(model::hidden)},
-    {static_cast<int>(2 * model::qsa_q_heads_per_card * model::qsa_head_dim), static_cast<int>(model::hidden)},
-    {static_cast<int>(model::qsa_kv_heads_per_card * model::qsa_head_dim), static_cast<int>(model::hidden)},
-    {static_cast<int>(model::qsa_kv_heads_per_card * model::qsa_head_dim), static_cast<int>(model::hidden)},
-    {static_cast<int>((model::idx_q_heads + model::idx_kv_heads) * model::idx_head_dim), static_cast<int>(model::hidden)},
-    {static_cast<int>(model::hidden), static_cast<int>(model::qsa_q_heads_per_card * model::qsa_head_dim)},
-    {static_cast<int>(model::shared_inter_per_card), static_cast<int>(model::hidden)},
-    {static_cast<int>(model::shared_inter_per_card), static_cast<int>(model::hidden)},
-    {static_cast<int>(model::hidden), static_cast<int>(model::shared_inter_per_card)},
-    {static_cast<int>(model::hc_lowrank), static_cast<int>(model::hc_hidden)},
-    {static_cast<int>(model::hidden), static_cast<int>(model::hc_lowrank)},
-    {static_cast<int>(model::hc_hidden), static_cast<int>(model::hidden)},
-    {static_cast<int>(model::hidden), static_cast<int>(model::hidden)},
-    {static_cast<int>(model::num_experts), static_cast<int>(model::hidden)},
-};
-
-[[nodiscard]] constexpr auto gemm_dims(GemmOp op) -> GemmDims { return gemm_dims_table[static_cast<unsigned>(op)]; }
-
-[[nodiscard]] consteval auto all_gemm_dims_aligned() -> bool {
-	for (auto const dims : gemm_dims_table) {
-		if (dims.n % gemm_n_tile != 0 || dims.k % gemm_k_tile != 0) {
-			return false;
-		}
-	}
-	return true;
+template<model::Count N, model::Count K>
+[[nodiscard]] consteval auto dense_schedule(GemmOp op, model::DenseFormat format) -> GemmSchedule {
+	static_assert(N > 0 && K > 0 && N % gemm_n_tile == 0 && K % gemm_k_tile == 0);
+	static_assert(N / gemm_n_tile < 256 && K / gemm_k_tile < 256);
+	return {.n_tiles = N / gemm_n_tile, .k_tiles = K / gemm_k_tile, .op = op, .format = format};
 }
-static_assert(all_gemm_dims_aligned(), "every prefill dense GEMM shape must divide (128, 64) tiles evenly");
+
+namespace detail {
+using enum GemmOp;
+using enum model::DenseFormat;
+inline constexpr GemmSchedule schedules[] = {
+    dense_schedule<model::gdn_conv_channels_per_card, model::hidden>(GdnQkv, Int8PerChan),
+    dense_schedule<model::gdn_v_heads_per_card * model::gdn_head_dim, model::hidden>(GdnZ, Int8PerChan),
+    dense_schedule<2 * model::qsa_q_heads_per_card * model::qsa_head_dim, model::hidden>(QsaQGate, Int8PerChan),
+    dense_schedule<model::qsa_kv_heads_per_card * model::qsa_head_dim, model::hidden>(QsaK, Int8PerChan),
+    dense_schedule<model::qsa_kv_heads_per_card * model::qsa_head_dim, model::hidden>(QsaV, Int8PerChan),
+    dense_schedule<(model::idx_q_heads + model::idx_kv_heads) * model::idx_head_dim, model::hidden>(QsaIdxQk, Bf16),
+    dense_schedule<model::hidden, model::qsa_q_heads_per_card * model::qsa_head_dim>(AttnOut, Int8PerChan),
+    dense_schedule<model::shared_inter_per_card, model::hidden>(SharedGate, Int8PerChan),
+    dense_schedule<model::shared_inter_per_card, model::hidden>(SharedUp, Int8PerChan),
+    dense_schedule<model::hidden, model::shared_inter_per_card>(SharedDown, Int8PerChan),
+    dense_schedule<model::hc_lowrank, model::hc_hidden>(HcDown, Int8PerChan),
+    dense_schedule<model::hidden, model::hc_lowrank>(HcUpLane, Int8PerChan),
+    dense_schedule<model::hc_hidden, model::hidden>(PleKey, Bf16),
+    dense_schedule<model::hidden, model::hidden>(PleVal, Bf16),
+    dense_schedule<model::num_experts, model::hidden>(Router, Bf16),
+};
+static_assert([] {
+	unsigned i = 0;
+	for (auto const& entry : schedules) { if (static_cast<unsigned>(entry.op) != i++) { return false; } }
+	return true;
+}());
+}
+
+[[nodiscard]] constexpr auto gemm_schedule(GemmOp op) -> GemmSchedule { return detail::schedules[static_cast<unsigned>(op)]; }
 
 struct PrefillParams {
 	uint32_t chunk_tokens;
