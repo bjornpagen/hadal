@@ -14,6 +14,7 @@ import :boundary;
 namespace engine::openai {
 
 enum class Region : std::uint8_t { Thinking, Answering };
+enum class ContentPhase : std::uint8_t { Leading, Active, OpeningCall };
 
 /** Turns committed token IDs into outputs via token-ID `chat::Parser` (zero substring scanning) while counting reasoning tokens. */
 export class Reply {
@@ -24,12 +25,26 @@ public:
 	              std::views::transform(&json::Tool::name) | std::ranges::to<std::vector<std::string>>()},
 	      region_{thinking == chat::Thinking::Enabled ? Region::Thinking : Region::Answering} {}
 
-	[[nodiscard]] auto feed(tokenizer::Tokenizer const& tokenizer, tokenizer::Id token) -> std::vector<Output> {
-		if (token == tokenizer::id(tokenizer::Added::think)) { region_ = Region::Thinking; }
+	[[nodiscard]] auto feed(tokenizer::Tokenizer const& tokenizer, tokenizer::Id token) -> std::vector<Output> { return feed(tokenizer, token, std::nullopt); }
+
+	[[nodiscard]] auto feed(tokenizer::Tokenizer const& tokenizer, tokenizer::Id token,
+	                        std::optional<json::TokenLogprob> logprob) -> std::vector<Output> {
+		auto const special = tokenizer::added(token);
+		if (special == tokenizer::Added::think) { region_ = Region::Thinking; pending_logprobs_.clear(); content_phase_ = ContentPhase::Leading; }
 		if (region_ == Region::Thinking) { ++reasoning_tokens_; }
-		if (token == tokenizer::id(tokenizer::Added::think_end)) { region_ = Region::Answering; }
+		if (special == tokenizer::Added::think_end) { region_ = Region::Answering; pending_logprobs_.clear(); content_phase_ = ContentPhase::Leading; }
+		if (region_ == Region::Answering && !open_ && special == tokenizer::Added::tool_call) { content_phase_ = ContentPhase::OpeningCall; }
 		auto events = parser_.push(tokenizer, token);
 		core::invariant(events.has_value());
+		if (logprob && region_ == Region::Answering && !open_) {
+			auto const structural = special == tokenizer::Added::think || special == tokenizer::Added::think_end ||
+			                        special == tokenizer::Added::tool_call || special == tokenizer::Added::tool_call_end ||
+			                        special == tokenizer::Added::im_end || special == tokenizer::Added::endoftext;
+			// Leading valid-UTF-8 whitespace is stripped by `chat::Parser` in `Fresh` segments, so keep only emitted tokens.
+			auto const stripped = content_phase_ == ContentPhase::Leading && events->empty() &&
+			                      core::utf8::valid(tokenizer.token(token).value_or(std::string_view{}));
+			if (!structural && !stripped) { pending_logprobs_.push_back(*std::move(logprob)); }
+		}
 		auto outputs = std::vector<Output>{};
 		take(outputs, *std::move(events), Closing::Closed);
 		return outputs;
@@ -54,10 +69,16 @@ private:
 		for (auto& event : events) {
 			core::match(
 			    event,
-			    [&](chat::ReasoningDelta& r) { outputs.emplace_back(Reasoning{.text = std::move(r.text)}); },
-			    [&](chat::ContentDelta& c) { outputs.emplace_back(Content{.text = std::move(c.text)}); },
+			    [&](chat::ReasoningDelta& r) { pending_logprobs_.clear(); content_phase_ = ContentPhase::Leading; outputs.emplace_back(Reasoning{.text = std::move(r.text)}); },
+			    [&](chat::ContentDelta& c) {
+				    content_phase_ = ContentPhase::Active;
+				    auto lp = pending_logprobs_.empty() ? std::optional<std::vector<json::TokenLogprob>>{} : std::optional{std::exchange(pending_logprobs_, {})};
+				    outputs.emplace_back(Content{.text = std::move(c.text), .logprobs = std::move(lp)});
+			    },
 			    [&](chat::ToolCallStart& s) {
 				    auto const called = std::ranges::contains(custom_, s.name) ? Callee::Custom : Callee::Function;
+				    pending_logprobs_.clear();
+				    content_phase_ = ContentPhase::Leading;
 				    open_ = called;
 				    outputs.emplace_back(CallBegin{.index = core::narrow<std::uint32_t>(s.index), .name = std::move(s.name), .callee = called});
 			    },
@@ -72,6 +93,7 @@ private:
 				    auto text = open_.value() == Callee::Custom ? chat::custom_input(e.arguments).value_or(std::string{}) : std::move(e.arguments);
 				    outputs.emplace_back(CallEnd{.index = core::narrow<std::uint32_t>(e.index), .text = std::move(text), .closing = closing});
 				    open_.reset();
+				    content_phase_ = ContentPhase::Leading;
 			    });
 		}
 	}
@@ -79,8 +101,10 @@ private:
 	chat::Parser parser_;
 	std::vector<std::string> custom_;
 	Region region_;
+	ContentPhase content_phase_ = ContentPhase::Leading;
 	std::uint64_t reasoning_tokens_ = 0;
 	std::optional<Callee> open_;
+	std::vector<json::TokenLogprob> pending_logprobs_;
 };
 
 struct RenderedPrompt { std::vector<tokenizer::Id> prompt; sched::Marks marks; };

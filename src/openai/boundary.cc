@@ -99,6 +99,8 @@ export struct Submission {
 	std::vector<json::Tool> tools;
 	sampling::Params sampling;
 	sched::Limit limit;
+	json::Logprobs logprobs = json::Logprobs::Off;
+	std::uint8_t top_logprobs = 0;
 };
 
 export [[nodiscard]] inline auto thinking_of(Prompt const& prompt) -> chat::Thinking {
@@ -110,7 +112,7 @@ export [[nodiscard]] inline auto thinking_of(Prompt const& prompt) -> chat::Thin
 export struct Accepted { [[nodiscard]] constexpr auto operator==(Accepted const&) const -> bool = default; };
 export struct PromptTooLong { std::uint64_t prompt_tokens; [[nodiscard]] constexpr auto operator==(PromptTooLong const&) const -> bool = default; };
 export struct Reasoning { std::string text; [[nodiscard]] auto operator==(Reasoning const&) const -> bool = default; };
-export struct Content { std::string text; [[nodiscard]] auto operator==(Content const&) const -> bool = default; };
+export struct Content { std::string text; std::optional<std::vector<json::TokenLogprob>> logprobs = std::nullopt; [[nodiscard]] auto operator==(Content const&) const -> bool = default; };
 export enum class Callee : std::uint8_t { Function, Custom };
 export struct CallBegin { std::uint32_t index; std::string name; Callee callee; [[nodiscard]] auto operator==(CallBegin const&) const -> bool = default; };
 export struct CallDelta { std::uint32_t index; std::string text; [[nodiscard]] auto operator==(CallDelta const&) const -> bool = default; };

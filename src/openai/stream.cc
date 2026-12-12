@@ -62,7 +62,16 @@ static_assert(delta_room > 0 && (delta_room * max_json_escape_bytes) + max_delta
 
 export enum class Flowing : std::uint8_t { Moving, Blocked };
 enum class Pumped : std::uint8_t { Idle, Blocked, Outgrown, Ended, Gone };
-struct Rendered { http::Event event; std::size_t taken; };
+struct Rendered { http::Event event; std::size_t taken; std::size_t taken_logprobs = 0; };
+
+[[nodiscard]] auto logprob_cost(std::span<json::TokenLogprob const> items) -> std::size_t {
+	auto total = std::size_t{0};
+	for (auto const& item : items) {
+		total += sizeof(json::TokenLogprob) + item.token.size() + item.bytes.size();
+		for (auto const& top : item.top_logprobs) { total += sizeof(json::TopLogprob) + top.token.size() + top.bytes.size(); }
+	}
+	return total;
+}
 
 template<class Measure, class Append>
 [[nodiscard]] auto encode_fitting(Measure&& measure, Append&& append) -> std::optional<std::string> {
@@ -101,22 +110,31 @@ public:
 	auto push(Piece piece) -> void {
 		core::invariant(!closed());
 		if (!empty() && try_coalesce(pieces_.back(), piece)) { return; }
-		bytes_ += piece_cost + text_bytes(piece);
+		bytes_ += piece_cost + payload_bytes(piece);
 		pieces_.push_back(std::move(piece));
 	}
 
 	auto clear() -> void { pieces_.clear(); head_ = 0; bytes_ = 0; }
 
-	auto advance(std::size_t count) -> void {
+	auto advance(std::size_t count, std::size_t lp_count) -> void {
 		auto const consumed = std::visit(
 		    [&](auto& item) -> bool {
 			    if constexpr (requires { item.text; }) {
-				    if (count < item.text.size()) {
-					    item.text.erase(0, count);
-					    bytes_ -= count;
+				    auto more_lp = false;
+				    if constexpr (requires { item.logprobs; }) { more_lp = lp_count < item.logprobs.size(); }
+				    if (count < item.text.size() || more_lp) {
+					    auto const dt = std::min(count, item.text.size());
+					    item.text.erase(0, dt);
+					    bytes_ -= dt;
+					    if constexpr (requires { item.logprobs; }) {
+						    auto const dl = std::min(lp_count, item.logprobs.size());
+						    bytes_ -= logprob_cost(std::span{item.logprobs}.first(dl));
+						    item.logprobs.erase(item.logprobs.begin(), item.logprobs.begin() + core::narrow<std::ptrdiff_t>(dl));
+					    }
 					    return false;
 				    }
 				    bytes_ -= piece_cost + item.text.size();
+				    if constexpr (requires { item.logprobs; }) { bytes_ -= logprob_cost(item.logprobs); }
 				    return true;
 			    }
 			    bytes_ -= piece_cost;
@@ -124,35 +142,35 @@ public:
 		    },
 		    pieces_[head_]);
 		if (!consumed) { return; }
-		if (++head_ == pieces_.size()) {
-			pieces_.clear();
-			head_ = 0;
-		} else if (head_ >= 64 && head_ * 2 >= pieces_.size()) {
-			pieces_.erase(pieces_.begin(), pieces_.begin() + core::narrow<std::ptrdiff_t>(head_));
-			head_ = 0;
-		}
+		if (++head_ == pieces_.size()) { pieces_.clear(); head_ = 0; }
+		else if (head_ >= 64 && head_ * 2 >= pieces_.size()) { pieces_.erase(pieces_.begin(), pieces_.begin() + core::narrow<std::ptrdiff_t>(head_)); head_ = 0; }
 	}
 
 private:
-	[[nodiscard]] static auto text_bytes(Piece const& piece) -> std::size_t {
+	[[nodiscard]] static auto payload_bytes(Piece const& piece) -> std::size_t {
 		return std::visit([](auto const& item) -> std::size_t {
-			if constexpr (requires { item.text; }) { return item.text.size(); }
-			return 0;
+			auto n = std::size_t{0};
+			if constexpr (requires { item.text; }) { n += item.text.size(); }
+			if constexpr (requires { item.logprobs; }) { n += logprob_cost(item.logprobs); }
+			return n;
 		}, piece);
 	}
 
-	[[nodiscard]] auto try_coalesce(Piece& back, Piece const& incoming) -> bool {
+	[[nodiscard]] auto try_coalesce(Piece& back, Piece& incoming) -> bool {
 		if (back.index() != incoming.index()) { return false; }
 		return std::visit(
 		    [&](auto& dst) -> bool {
 			    using T = std::remove_cvref_t<decltype(dst)>;
 			    if constexpr (requires { dst.text; }) {
 				    auto const& src = std::get<T>(incoming);
-				    if constexpr (requires { dst.index; }) {
-					    if (dst.index != src.index) { return false; }
-				    }
+				    if constexpr (requires { dst.index; }) { if (dst.index != src.index) { return false; } }
 				    dst.text += src.text;
 				    bytes_ += src.text.size();
+				    if constexpr (requires { dst.logprobs; }) {
+					    auto& src_lp = std::get<T>(incoming).logprobs;
+					    bytes_ += logprob_cost(src_lp);
+					    dst.logprobs.insert(dst.logprobs.end(), std::make_move_iterator(src_lp.begin()), std::make_move_iterator(src_lp.end()));
+				    }
 				    return true;
 			    }
 			    return false;
@@ -195,7 +213,7 @@ public:
 			case http::Flow::Accepted: break;
 			}
 			++sequence_;
-			backlog_.advance(rendered->taken);
+			backlog_.advance(rendered->taken, rendered->taken_logprobs);
 			if (last) {
 				return port.finish(exchange) == http::Delivery::Accepted ? Pumped::Ended : Pumped::Gone;
 			}
@@ -307,7 +325,7 @@ using ResponseStream = StreamSession<ResponsesWire>;
 
 struct ChatRolePiece {};
 struct ChatReasoningPiece { std::string text; };
-struct ChatContentPiece { std::string text; };
+struct ChatContentPiece { std::string text; std::vector<json::TokenLogprob> logprobs; };
 struct ChatCallStartPiece { std::uint32_t index; std::string id; std::string name; };
 struct ChatCallArgsPiece { std::uint32_t index; std::string text; };
 struct ChatFinishPiece { json::FinishReason reason; };
@@ -326,6 +344,7 @@ struct ChatWire {
 	using Piece = ChatPiece;
 	std::string_view id;
 	std::int64_t created;
+	json::Logprobs logprobs = json::Logprobs::Off;
 
 	[[nodiscard]] static auto is_terminal(Piece const& piece) -> bool { return std::holds_alternative<ChatDonePiece>(piece); }
 	static auto push_outgrown(CoalescingBacklog<ChatWire>& backlog) -> void {
@@ -348,7 +367,32 @@ struct ChatWire {
 		    piece,
 		    [&](ChatRolePiece const&) { return chunk(json::ChatRoleDelta{}); },
 		    [&](ChatReasoningPiece const& p) { return split(p.text, [](std::string_view s) { return json::ChatChunkDelta{json::ChatReasoningDelta{.text = s}}; }); },
-		    [&](ChatContentPiece const& p) { return split(p.text, [](std::string_view s) { return json::ChatChunkDelta{json::ChatContentDelta{.text = s}}; }); },
+		    [&](ChatContentPiece const& p) -> std::optional<Rendered> {
+			    auto const encode_lp = [&](std::string_view s, std::optional<std::span<json::TokenLogprob const>> lp) {
+				    return encode_chunk({.id = id, .created = created, .model = model_id, .delta = json::ChatContentDelta{.text = s}, .logprobs = lp});
+			    };
+			    if (logprobs == json::Logprobs::Off || p.logprobs.empty()) {
+				    auto const empty_lp = logprobs == json::Logprobs::On ? std::optional<std::span<json::TokenLogprob const>>{std::span<json::TokenLogprob const>{}} : std::nullopt;
+				    return render_split(p.text, std::nullopt, [&](std::string_view s) { return encode_lp(s, empty_lp); });
+			    }
+			    auto const try_n = [&](std::size_t text_n, std::size_t lp_n) -> std::optional<Rendered> {
+				    return encode_lp(std::string_view{p.text}.substr(0, text_n), std::span{p.logprobs}.first(lp_n))
+				        .transform([text_n, lp_n](std::string data) {
+					        return Rendered{.event = {.data = std::move(data), .event = std::nullopt}, .taken = text_n, .taken_logprobs = lp_n};
+				        });
+			    };
+			    if (auto whole = try_n(p.text.size(), p.logprobs.size())) { return whole; }
+			    auto best = std::optional<Rendered>{};
+			    for (auto lo = std::size_t{1}, hi = p.logprobs.size(); lo <= hi;) {
+				    auto const mid = lo + ((hi - lo) / 2);
+				    auto bytes = std::size_t{0};
+				    for (auto const& e : std::span{p.logprobs}.first(mid)) { bytes += e.token.size(); }
+				    if (auto fit = try_n(character_prefix(p.text, std::min(bytes, p.text.size())), mid)) { best = std::move(fit); lo = mid + 1; }
+				    else if (mid == 1) { break; }
+				    else { hi = mid - 1; }
+			    }
+			    return best;
+		    },
 		    [&](ChatCallStartPiece const& p) { return chunk(json::ChatToolCallStartDelta{.index = p.index, .id = p.id, .name = p.name}); },
 		    [&](ChatCallArgsPiece const& p) {
 			    return split(p.text, [idx = p.index](std::string_view s) { return json::ChatChunkDelta{json::ChatToolCallArgumentsDelta{.index = idx, .arguments = s}}; });
@@ -365,6 +409,8 @@ struct Waiting { json::Delivery delivery; };
 struct Gathering {};
 template<class Wire> using PhaseOf = std::variant<Waiting, Gathering, StreamSession<Wire>>;
 enum class StopState : std::uint8_t { Open, Matched };
+struct FilteredContent { std::string text; std::vector<json::TokenLogprob> logprobs; };
+struct HeldLogprob { std::size_t end_offset; json::TokenLogprob entry; };
 
 /** One live `POST /v1/chat/completions` exchange with stop-sequence filtering and whole/streamed assembly. */
 struct ChatSession {
@@ -372,10 +418,13 @@ struct ChatSession {
 	std::int64_t created;
 	std::optional<std::int64_t> max_tokens;
 	json::IncludeUsage include_usage;
+	json::Logprobs logprobs;
 	std::vector<std::string> stop;
 	std::string reasoning;
 	std::string content;
+	std::vector<json::TokenLogprob> content_logprobs;
 	std::string stop_buffer;
+	std::vector<HeldLogprob> stop_logprobs;
 	StopState stop_state = StopState::Open;
 	std::vector<json::ChatCompletionToolCall> calls;
 	std::size_t text_bytes = 0;
@@ -383,13 +432,31 @@ struct ChatSession {
 
 	[[nodiscard]] static auto from(AdmittedChat a) -> ChatSession {
 		return ChatSession{.id = std::move(a.completion_id), .created = a.created, .max_tokens = a.max_tokens, .include_usage = a.include_usage,
-		                   .stop = std::move(a.stop), .reasoning = {}, .content = {}, .stop_buffer = {}, .stop_state = StopState::Open,
-		                   .calls = {}, .text_bytes = 0, .phase = Waiting{.delivery = a.delivery}};
+		                   .logprobs = a.logprobs, .stop = std::move(a.stop), .reasoning = {}, .content = {}, .content_logprobs = {},
+		                   .stop_buffer = {}, .stop_logprobs = {}, .stop_state = StopState::Open, .calls = {}, .text_bytes = 0,
+		                   .phase = Waiting{.delivery = a.delivery}};
 	}
 
-	[[nodiscard]] auto filter_content(std::string_view piece) -> std::string {
-		if (stop.empty()) { return std::string{piece}; }
+	[[nodiscard]] auto filter_content(std::string_view piece, std::span<json::TokenLogprob const> incoming) -> FilteredContent {
+		if (stop.empty()) {
+			return {.text = std::string{piece}, .logprobs = logprobs == json::Logprobs::On ? std::vector<json::TokenLogprob>{incoming.begin(), incoming.end()} : std::vector<json::TokenLogprob>{}};
+		}
+		auto const drain_lp = [&](std::size_t cut) {
+			auto out = std::vector<json::TokenLogprob>{};
+			auto kept = std::size_t{0};
+			while (kept < stop_logprobs.size() && stop_logprobs[kept].end_offset <= cut) { out.push_back(std::move(stop_logprobs[kept++].entry)); }
+			stop_logprobs.erase(stop_logprobs.begin(), stop_logprobs.begin() + core::narrow<std::ptrdiff_t>(kept));
+			for (auto& rem : stop_logprobs) { rem.end_offset -= cut; }
+			return out;
+		};
+		auto const base = stop_buffer.size();
 		stop_buffer.append(piece);
+		if (logprobs == json::Logprobs::On && !incoming.empty()) {
+			for (auto i = std::size_t{0}, cursor = base; i < incoming.size(); ++i) {
+				cursor = i + 1 == incoming.size() ? stop_buffer.size() : std::min(stop_buffer.size(), cursor + incoming[i].token.size());
+				stop_logprobs.push_back(HeldLogprob{.end_offset = cursor, .entry = incoming[i]});
+			}
+		}
 		auto earliest = std::string_view::npos;
 		auto max_len = std::size_t{0};
 		for (auto const& seq : stop) {
@@ -397,17 +464,25 @@ struct ChatSession {
 			if (auto const at = stop_buffer.find(seq); at != std::string::npos) { earliest = std::min(earliest, at); }
 		}
 		if (earliest != std::string_view::npos) {
-			auto emitted = stop_buffer.substr(0, earliest);
+			auto out = FilteredContent{.text = stop_buffer.substr(0, earliest), .logprobs = drain_lp(earliest)};
 			stop_buffer.clear();
+			stop_logprobs.clear();
 			stop_state = StopState::Matched;
-			return emitted;
+			return out;
 		}
 		auto const hold = max_len > 1 ? max_len - 1 : std::size_t{0};
-		if (stop_buffer.size() <= hold) { return {}; }
+		if (stop_buffer.size() <= hold) { return {.text = {}, .logprobs = {}}; }
 		auto const cut = character_prefix(stop_buffer, stop_buffer.size() - hold);
 		auto emitted = stop_buffer.substr(0, cut);
 		stop_buffer.erase(0, cut);
-		return emitted;
+		return {.text = std::move(emitted), .logprobs = drain_lp(cut)};
+	}
+
+	[[nodiscard]] auto flush_stop() -> FilteredContent {
+		auto out = FilteredContent{.text = std::exchange(stop_buffer, {}), .logprobs = {}};
+		for (auto& held : stop_logprobs) { out.logprobs.push_back(std::move(held.entry)); }
+		stop_logprobs.clear();
+		return out;
 	}
 
 	[[nodiscard]] auto build_completion(json::FinishReason reason, json::Usage usage) const -> json::ChatCompletion {
@@ -416,6 +491,7 @@ struct ChatSession {
 		    .reasoning_content = reasoning.empty() ? std::optional<std::string>{} : std::optional<std::string>{reasoning},
 		    .content = content.empty() && !calls.empty() ? std::optional<std::string>{} : std::optional<std::string>{content},
 		    .tool_calls = calls, .finish_reason = reason, .usage = usage,
+		    .logprobs = logprobs == json::Logprobs::On ? std::optional{content_logprobs} : std::nullopt,
 		};
 	}
 };

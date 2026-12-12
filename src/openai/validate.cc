@@ -27,6 +27,7 @@ export struct AdmittedChat {
 	std::optional<std::int64_t> max_tokens;
 	json::Delivery delivery;
 	json::IncludeUsage include_usage;
+	json::Logprobs logprobs;
 	std::vector<std::string> stop;
 };
 
@@ -247,6 +248,13 @@ export template<Sources S, Previous P>
 
 export template<Sources S>
 [[nodiscard]] auto admit_chat(json::ChatCompletionRequest request, std::string_view tag, S& sources) -> core::Result<AdmittedChat, ApiError> {
+	if (request.top_logprobs && request.logprobs != json::Logprobs::On) {
+		return refuse(Code::ConflictingParameters, "'top_logprobs' conflicts with 'logprobs'", "top_logprobs");
+	}
+	if (request.top_logprobs && (*request.top_logprobs < 0 || std::cmp_greater(*request.top_logprobs, json::max_top_logprobs))) {
+		return refuse(Code::InvalidValue, std::format("top_logprobs must be from 0 to {}", json::max_top_logprobs), "top_logprobs");
+	}
+	auto const top_logprobs = request.top_logprobs ? core::narrow<std::uint8_t>(*request.top_logprobs) : std::uint8_t{0};
 	auto const limit_param =
 	    request.limit_field == json::TokenLimitField::MaxTokens ? std::string_view{"max_tokens"} : std::string_view{"max_completion_tokens"};
 	auto const seed = request.seed ? std::bit_cast<std::uint64_t>(*request.seed) : sources.draw();
@@ -257,12 +265,14 @@ export template<Sources S>
 		    return AdmittedChat{
 		        .submission = Submission{.tag = std::string{tag}, .prompt = Fresh{.conversation = std::move(conv)},
 		                                 .grammar = std::move(common.grammar), .tools = std::move(request.tools),
-		                                 .sampling = common.sampling, .limit = common.limit},
+		                                 .sampling = common.sampling, .limit = common.limit,
+		                                 .logprobs = request.logprobs, .top_logprobs = top_logprobs},
 		        .completion_id = fresh_id(sources, "chatcmpl"),
 		        .created = sources.unix_seconds(),
 		        .max_tokens = request.max_completion_tokens,
 		        .delivery = request.delivery,
 		        .include_usage = request.include_usage,
+		        .logprobs = request.logprobs,
 		        .stop = std::move(request.stop),
 		    };
 	    });

@@ -301,7 +301,7 @@ struct MegaParams {
 	unsigned draft_depth, draft_candidate_stride;
 	float ple_weight_scale;
 	sampling::Settled* settled_out;
-	float* logprobs_out;
+	sampling::Candidate* top64_out;
 	unsigned long long* completion_flag;
 	model::Card card;
 	PleStorageFormat ple_format;

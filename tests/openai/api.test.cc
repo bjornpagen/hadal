@@ -709,10 +709,64 @@ auto push_run(std::vector<Seen>& out, std::int64_t idx, std::string_view stream,
 	    {.req = create_chat(R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":0})", ""), .status = 400, .code = "max_output_tokens_below_one", .param = "max_tokens"},
 	    {.req = create_chat(R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":5,"max_completion_tokens":5})", ""), .status = 400, .code = "conflicting_parameters", .param = "max_completion_tokens"},
 	    {.req = create_chat(R"({"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"medium"})", ""), .status = 400, .code = "unsupported_parameter", .param = "reasoning_effort"},
-	    {.req = create_chat(R"({"messages":[{"role":"user","content":"hi"}],"logprobs":true})", ""), .status = 400, .code = "unsupported_parameter", .param = "logprobs"},
-	    {.req = create_chat(R"({"messages":[{"role":"user","content":"hi"}],"top_logprobs":5})", ""), .status = 400, .code = "unsupported_parameter", .param = "top_logprobs"},
+	    {.req = create_chat(R"({"messages":[{"role":"user","content":"hi"}],"top_logprobs":5})", ""), .status = 400, .code = "conflicting_parameters", .param = "top_logprobs"},
+	    {.req = create_chat(R"({"messages":[{"role":"user","content":"hi"}],"logprobs":false,"top_logprobs":1})", ""), .status = 400, .code = "conflicting_parameters", .param = "top_logprobs"},
+	    {.req = create_chat(R"({"messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":21})", ""), .status = 400, .code = "invalid_value", .param = "top_logprobs"},
+	    {.req = create_chat(R"({"messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":-1})", ""), .status = 400, .code = "invalid_value", .param = "top_logprobs"},
 	};
 	return check_refusals(h, r, refs);
+}
+
+[[nodiscard]] auto chat_completions_logprobs_whole_stream_and_stop(Harness& h, JsonReader& r) -> bool {
+	auto const mk_lp = [](std::string const& tok, double lp, std::vector<std::uint8_t> const& bytes, std::uint32_t id) {
+		return json::TokenLogprob{
+		    .token = tok, .logprob = lp, .bytes = bytes,
+		    .top_logprobs = {{.token = tok, .logprob = lp, .bytes = bytes, .token_id = id},
+		                     {.token = "a1", .logprob = lp - 1.0, .bytes = {'a', '1'}, .token_id = id + 1},
+		                     {.token = "a2", .logprob = lp - 2.0, .bytes = {'a', '2'}, .token_id = id + 2}},
+		};
+	};
+	auto const lp_hi = mk_lp("Hi", -0.25, {'H', 'i'}, 100), lp_ex = mk_lp("!", -0.5, {'!'}, 200), lp_st = mk_lp("STOP", -0.1, {'S', 'T', 'O', 'P'}, 300);
+
+	h.service.engine().queue(Script{{openai::Accepted{}, openai::Content{.text = "Hi", .logprobs = std::vector{lp_hi}}, openai::Content{.text = "!", .logprobs = std::vector{lp_ex}}, stopped({100, 200}, usage(4, 0, 2, 0))}});
+	auto const whole = ask(h, create_chat(R"({"messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":3})", ""));
+	auto const wd = whole && whole->status == 200 ? r.parse(whole->body) : std::nullopt;
+	auto const& sub0 = h.service.engine().submissions().back().second;
+	if (!wd || sub0.logprobs != json::Logprobs::On || sub0.top_logprobs != 3 || array_size(*wd, {"choices", 0UZ, "logprobs", "content"}) != 2 ||
+	    wd->string_at({"choices", 0UZ, "logprobs", "content", 0UZ, "token"}) != "Hi" || wd->real_at({"choices", 0UZ, "logprobs", "content", 0UZ, "logprob"}) != -0.25 ||
+	    wd->int_at({"choices", 0UZ, "logprobs", "content", 0UZ, "bytes", 0UZ}) != 'H' || array_size(*wd, {"choices", 0UZ, "logprobs", "content", 0UZ, "top_logprobs"}) != 3 ||
+	    wd->int_at({"choices", 0UZ, "logprobs", "content", 0UZ, "top_logprobs", 0UZ, "token_id"}) != 100 ||
+	    wd->int_at({"choices", 0UZ, "logprobs", "content", 1UZ, "top_logprobs", 2UZ, "token_id"}) != 202) { return false; }
+
+	h.service.engine().queue(Script{{openai::Accepted{}}, {openai::Reasoning{.text = "r"}}, {openai::Content{.text = "Hi", .logprobs = std::vector{lp_hi}}}, {openai::Content{.text = "!", .logprobs = std::vector{lp_ex}}}, {stopped({100, 200}, usage(4, 0, 2, 1))}});
+	auto const st = ask(h, create_chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true},"logprobs":true,"top_logprobs":3})", ""));
+	if (!st || st->status != 200) { return false; }
+	auto toks = std::vector<std::string>{};
+	auto ids = std::vector<std::int64_t>{};
+	for (auto const& frame : decode_sse_frames(st->body)) {
+		if (frame.data == "[DONE]") { continue; }
+		auto const d = r.parse(frame.data);
+		if (!d) { return false; }
+		if (array_size(*d, {"choices"}) == 0) { continue; }
+		if (d->string_at({"choices", 0UZ, "delta", "content"}).has_value() && !d->string_at({"choices", 0UZ, "delta", "role"}).has_value()) {
+			for (auto i = std::size_t{0}; i < array_size(*d, {"choices", 0UZ, "logprobs", "content"}).value_or(0); ++i) {
+				toks.emplace_back(d->string_at({"choices", 0UZ, "logprobs", "content", i, "token"}).value_or(""));
+				ids.push_back(d->int_at({"choices", 0UZ, "logprobs", "content", i, "top_logprobs", 0UZ, "token_id"}).value_or(-1));
+			}
+		} else if (!d->is_null_at({"choices", 0UZ, "logprobs"})) { return false; }
+	}
+	if (toks != (std::vector<std::string>{"Hi", "!"}) || ids != (std::vector<std::int64_t>{100, 200})) { return false; }
+
+	h.service.engine().queue(Script{{openai::Accepted{}, openai::Reasoning{.text = "only"}, stopped({1}, usage(2, 0, 1, 1))}});
+	auto const ed = ask(h, create_chat(R"({"messages":[{"role":"user","content":"hi"}],"logprobs":true})", "")).and_then([&](auto const& a) { return r.parse(a.body); });
+	h.service.engine().set_cancel_usage(usage(2, 0, 2, 0));
+	h.service.engine().queue(Script{{openai::Accepted{}, openai::Content{.text = "Hi", .logprobs = std::vector{lp_hi}}, openai::Content{.text = "STOP", .logprobs = std::vector{lp_st}}}});
+	auto const sd = ask(h, create_chat(R"({"messages":[{"role":"user","content":"hi"}],"logprobs":true,"stop":["STOP"]})", "")).and_then([&](auto const& a) { return r.parse(a.body); });
+	h.service.engine().queue(Script{{openai::Accepted{}, openai::Content{.text = "Hi"}, stopped({100}, usage(2, 0, 1, 0))}});
+	auto const od = ask(h, create_chat(R"({"messages":[{"role":"user","content":"hi"}],"logprobs":false})", "")).and_then([&](auto const& a) { return r.parse(a.body); });
+	return ed && array_size(*ed, {"choices", 0UZ, "logprobs", "content"}) == 0 && sd && sd->string_at({"choices", 0UZ, "message", "content"}) == "Hi" &&
+	       array_size(*sd, {"choices", 0UZ, "logprobs", "content"}) == 1 && sd->string_at({"choices", 0UZ, "logprobs", "content", 0UZ, "token"}) == "Hi" &&
+	       od && od->is_null_at({"choices", 0UZ, "logprobs"}) && h.service.engine().submissions().back().second.logprobs == json::Logprobs::Off;
 }
 
 }
@@ -747,5 +801,6 @@ auto main(int argc, char** argv) -> int {
 	add("chat_completions_whole_and_fast_path", chat_completions_whole_and_fast_path);
 	add("chat_completions_streams_reasoning_and_tool_deltas", chat_completions_streams_reasoning_and_live_tool_deltas);
 	add("chat_completions_stop_preserves_usage_and_refusals", chat_completions_stop_preserves_usage_and_refusals);
+	add("chat_completions_logprobs_whole_stream_and_stop", chat_completions_logprobs_whole_stream_and_stop);
 	return suite.run(argc, argv);
 }

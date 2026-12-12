@@ -398,6 +398,10 @@ __attribute__((device, always_inline)) inline void run_lm_head_last(PrefillLmHea
 				params.merged_top64[i] = sh.cta_top64[i];
 			}
 		}
+		if (params.top64_out != nullptr) {
+			sampling::Candidate* const dst = params.top64_out + static_cast<model::Count>(params.slot) * lm_head_top_k;
+			for (uint32_t i = 0U; i < top_k; ++i) { dst[i] = params.merged_top64[i]; }
+		}
 		if (params.settled_out != nullptr) {
 			sh.rule_smem = params.rule;
 			params.settled_out[params.slot] = qwen4::sample_top64_from_rule(sh.rule_smem, params.merged_top64, params.position, 0U, sh.surv);

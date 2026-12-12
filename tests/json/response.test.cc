@@ -404,6 +404,70 @@ enum class Shown : std::uint8_t { Opening, Whole };
 	       json::chat_stream_done == "[DONE]";
 }
 
+[[nodiscard]] auto chat_logprobs_as_documented() -> bool {
+	auto reader = model::make_reader();
+	auto const usage = json::Usage{.input_tokens = 4, .cached_tokens = 0, .output_tokens = 2, .reasoning_tokens = 0};
+	auto const usage_model = object({{"prompt_tokens", integer(4)}, {"completion_tokens", integer(2)}, {"total_tokens", integer(6)},
+	                                 {"prompt_tokens_details", object({{"cached_tokens", integer(0)}})},
+	                                 {"completion_tokens_details", object({{"reasoning_tokens", integer(0)}})}});
+	auto const items = std::vector<json::TokenLogprob>{
+	    {.token = "é\n", .logprob = -0.25, .bytes = {0xc3, 0xa9, 0x0a}, .top_logprobs = {
+	         {.token = "é\n", .logprob = -0.25, .bytes = {0xc3, 0xa9, 0x0a}, .token_id = 15339},
+	         {.token = "e", .logprob = -1.5, .bytes = {0x65}, .token_id = std::nullopt},
+	     }},
+	    {.token = "ok", .logprob = 0.0, .bytes = {}, .top_logprobs = {}},
+	};
+	if (items[0] == items[1] || items[0].top_logprobs[0] == items[0].top_logprobs[1]) { return false; }
+	auto const lp_model = object({{"content", array({
+	    object({{"token", text("é\n")}, {"logprob", real(-0.25)}, {"bytes", array({integer(195), integer(169), integer(10)})},
+	            {"top_logprobs", array({
+	                object({{"token", text("é\n")}, {"logprob", real(-0.25)}, {"bytes", array({integer(195), integer(169), integer(10)})}, {"token_id", integer(15339)}}),
+	                object({{"token", text("e")}, {"logprob", real(-1.5)}, {"bytes", array({integer(101)})}}),
+	            })}}),
+	    object({{"token", text("ok")}, {"logprob", real(0.0)}, {"bytes", array({})}, {"top_logprobs", array({})}}),
+	})}});
+	auto const check_whole = [&](std::optional<std::vector<json::TokenLogprob>> lp, Model expected_lp) {
+		auto const comp = json::ChatCompletion{
+		    .id = "chatcmpl_lp", .created = 1700000001, .model = "Qwen4-35B-A3B", .reasoning_content = std::nullopt,
+		    .content = "é\nok", .tool_calls = {}, .finish_reason = json::FinishReason::Stop, .usage = usage, .logprobs = std::move(lp),
+		};
+		auto const encoded = json::encode(comp);
+		auto fit = json::Buffer{encoded.size()};
+		auto small = json::Buffer{encoded.size() - 1};
+		auto const rejected = json::append(small, comp);
+		auto const fixture = object({
+		    {"id", text("chatcmpl_lp")}, {"object", text("chat.completion")}, {"created", signed_integer(1700000001)},
+		    {"model", text("Qwen4-35B-A3B")}, {"usage", usage_model},
+		    {"choices", array({object({{"index", integer(0)}, {"message", object({{"role", text("assistant")}, {"content", text("é\nok")}})},
+		                               {"logprobs", std::move(expected_lp)}, {"finish_reason", text("stop")}})})},
+		});
+		return json::append(fit, comp).has_value() && fit.text() == encoded && !rejected && small.text().empty() &&
+		       rejected.error().needed == encoded.size() && agrees(*reader, encoded, fixture);
+	};
+	auto const check_chunk = [&](std::optional<std::span<json::TokenLogprob const>> lp, Model expected_lp) {
+		auto const chunk = json::ChatCompletionChunk{
+		    .id = "chatcmpl_lp", .created = 1700000001, .model = "Qwen4-35B-A3B",
+		    .delta = json::ChatContentDelta{.text = "é\n"}, .logprobs = lp,
+		};
+		auto const size = json::measure(chunk);
+		auto const out = json::encode(chunk);
+		auto fit = json::Buffer{size};
+		auto small = json::Buffer{size - 1};
+		auto const rejected = json::append(small, chunk);
+		auto const fixture = object({
+		    {"id", text("chatcmpl_lp")}, {"object", text("chat.completion.chunk")}, {"created", signed_integer(1700000001)},
+		    {"model", text("Qwen4-35B-A3B")},
+		    {"choices", array({object({{"index", integer(0)}, {"delta", object({{"content", text("é\n")}})},
+		                               {"logprobs", std::move(expected_lp)}, {"finish_reason", null()}})})},
+		});
+		return out.size() == size && json::append(fit, chunk).has_value() && fit.text() == out && !rejected &&
+		       small.text().empty() && rejected.error().needed == size && agrees(*reader, out, fixture);
+	};
+	return check_whole(items, lp_model) && check_whole(std::vector<json::TokenLogprob>{}, object({{"content", array({})}})) &&
+	       check_chunk(std::span<json::TokenLogprob const>{items}, lp_model) &&
+	       check_chunk(std::span<json::TokenLogprob const>{}, object({{"content", array({})}}));
+}
+
 }
 
 auto main(int argc, char** argv) -> int {
@@ -415,5 +479,6 @@ auto main(int argc, char** argv) -> int {
 	                  t::test("input_items_as_documented_seed_3", [](t::Context& ctx) { ctx.expect(input_items_as_documented(3, 2000), "input item list matches documented schema"); }),
 	                  t::test("deletion_as_documented", [](t::Context& ctx) { ctx.expect(deletion_as_documented(), "deletion matches documented schema"); }),
 	                  t::test("chat_completion_and_chunks_as_documented", [](t::Context& ctx) { ctx.expect(chat_completion_and_chunks_as_documented(), "chat completion and chunks match documented schemas"); }),
+	                  t::test("chat_logprobs_as_documented", [](t::Context& ctx) { ctx.expect(chat_logprobs_as_documented(), "chat completion and chunk logprobs match documented schemas"); }),
 	              });
 }

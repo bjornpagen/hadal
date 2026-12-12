@@ -5,6 +5,7 @@ import std;
 import engine.core;
 import engine.driver;
 import engine.exec;
+import engine.json;
 import engine.kv;
 import engine.model;
 import engine.ple;
@@ -29,6 +30,16 @@ export struct SettledSlot {
 
 static_assert(sizeof(SettledSlot) == 8 && alignof(SettledSlot) == 4 && std::is_standard_layout_v<SettledSlot> &&
               std::is_trivially_copyable_v<SettledSlot>);
+
+/** Top-64 sorted `(logit, token_id)` candidates merged across both cards for one lm_head row. */
+export using Top64Candidates = std::array<sampling::Candidate, qwen4_mega::lm_head_top_k>;
+static_assert(qwen4_mega::lm_head_top_k == qwen4_prefill::lm_head_top_k && qwen4_mega::lm_head_top_k == 64);
+
+[[nodiscard]] auto copy_top64(std::span<sampling::Candidate const> table, std::size_t row) -> Top64Candidates {
+	auto out = Top64Candidates{};
+	std::ranges::copy(table.subspan(row * qwen4_mega::lm_head_top_k, qwen4_mega::lm_head_top_k), out.begin());
+	return out;
+}
 
 /** Number of verified PTX 9.3 kernel entries loaded onto each card (`qwen4_mega`: 7, `qwen4_prefill`: 21, `qwen4_draft`: 8). */
 export inline constexpr std::size_t verified_kernels_per_card = 7 + 21 + 8;
@@ -147,6 +158,8 @@ export struct DeviceHardware {
 	driver::MappedArray<SettledSlot, model::slots> settled_out;
 	driver::MappedArray<int, model::slots> prefill_settled_out;
 	driver::MappedArray<int, model::max_verify_rows> draft_tokens_readback;
+	driver::MappedArray<sampling::Candidate, model::max_verify_rows * qwen4_mega::lm_head_top_k> mega_top64_out;
+	driver::MappedArray<sampling::Candidate, model::slots * qwen4_prefill::lm_head_top_k> prefill_top64_out;
 	std::array<CardWeightTables, model::cards> weight_tables;
 	KvPoolLayout kv_layout;
 	std::vector<std::uint32_t> host_kv_free_list;
@@ -176,7 +189,11 @@ export struct PrefillStepInput {
 	std::optional<tokenizer::Id> forced_first_token;
 	std::uint64_t step_epoch;
 	std::chrono::steady_clock::time_point deadline;
+	json::Logprobs logprobs = json::Logprobs::Off;
 };
+
+/** Outcome of one prefill chunk returned by a `DeviceBackend`. */
+export struct PrefillStepOutput { sched::ChunkDone done; std::optional<Top64Candidates> top64 = std::nullopt; };
 
 /** Owning per-row descriptor inside one decode/verify batch handed to a `DeviceBackend`. */
 export struct DecodeRowInput {
@@ -189,6 +206,7 @@ export struct DecodeRowInput {
 	std::array<std::vector<std::uint32_t>, model::cards> presence_bitsets;
 	std::array<std::vector<std::uint32_t>, model::cards> grammar_masks;
 	std::vector<tokenizer::Id> allowed_sample_hint;
+	json::Logprobs logprobs = json::Logprobs::Off;
 };
 
 /** Owning descriptor of one decode/verify batch handed to a `DeviceBackend`. */
@@ -205,6 +223,7 @@ export struct DecodeStepInput {
 export struct DecodeRowResult {
 	sched::Accepted accepted;
 	spec::VerifiedOutcome spec_outcome;
+	std::vector<Top64Candidates> top64;
 };
 
 /** Outcome of one decode/verify batch returned by a `DeviceBackend`. */
@@ -223,7 +242,7 @@ concept DeviceBackend = requires(B& backend, DeviceHardware& hw, model::Card car
 	{ backend.open_driver() } -> std::same_as<core::Result<driver::Driver, driver::DeviceError>>;
 	{ backend.apply_kv(hw, ops) } -> std::same_as<core::Result<void, EngineError>>;
 	{ backend.launch_prefill(hw, card, prefill_in) } -> std::same_as<core::Result<void, EngineError>>;
-	{ backend.complete_prefill(hw, prefill_in) } -> std::same_as<core::Result<sched::ChunkDone, EngineError>>;
+	{ backend.complete_prefill(hw, prefill_in) } -> std::same_as<core::Result<PrefillStepOutput, EngineError>>;
 	{ backend.launch_decode(hw, card, decode_in) } -> std::same_as<core::Result<void, EngineError>>;
 	{ backend.complete_decode(hw, decode_in) } -> std::same_as<core::Result<DecodeStepOutput, EngineError>>;
 };
@@ -790,6 +809,7 @@ export [[nodiscard]] auto launch_card_prefill(DeviceHardware& hw, model::Card ca
 		bind_device(lm.merged_top64, ws_base + pws.lm_head_merged_top64.offset);
 		lm.rule = input.sampling_rule;
 		bind_device(lm.settled_out, hw.prefill_settled_out.device_address());
+		bind_device(lm.top64_out, card == model::Card::Zero && input.logprobs == json::Logprobs::On ? hw.prefill_top64_out.device_address() : driver::CUdeviceptr{0});
 		if (auto const ok = qwen4_prefill::launch_lm_head_last(ctx, prog, stream, lm); !ok) {
 			return std::unexpected(from_device_error(ok.error()));
 		}
@@ -822,6 +842,7 @@ export [[nodiscard]] auto launch_card_decode(DeviceHardware& hw, model::Card car
 	auto penalties = std::array<float, model::slots>{};
 	auto any_constrained = false;
 	auto any_presence = false;
+	auto any_logprobs = json::Logprobs::Off;
 	auto needs_df2 = false;
 	auto needs_df2_inject = false;
 	auto df2_inject_tokens = std::uint32_t{0};
@@ -836,6 +857,7 @@ export [[nodiscard]] auto launch_card_decode(DeviceHardware& hw, model::Card car
 
 	for (auto const& r : input.rows) {
 		auto const slot = core::narrow<std::size_t>(r.row.slot.index());
+		if (r.logprobs == json::Logprobs::On) { any_logprobs = json::Logprobs::On; }
 		rules[slot] = r.sampling_rule;
 		penalties[slot] = static_cast<float>(r.presence_penalty);
 		if (r.presence_penalty > 0.0 && !r.presence_bitsets[idx].empty()) {
@@ -1027,7 +1049,7 @@ export [[nodiscard]] auto launch_card_decode(DeviceHardware& hw, model::Card car
 	mega.draft_candidate_stride = core::narrow<unsigned>(qwen4_draft::mtp_top_k_merge);
 	mega.ple_weight_scale = hw.ple_weight_scale;
 	bind_device(mega.settled_out, hw.settled_out.device_address());
-	bind_device(mega.logprobs_out, driver::CUdeviceptr{0});
+	bind_device(mega.top64_out, card == model::Card::Zero && any_logprobs == json::Logprobs::On ? hw.mega_top64_out.device_address() : driver::CUdeviceptr{0});
 	bind_device(mega.completion_flag, hw.completion_flag.device_address());
 	mega.card = card;
 	mega.ple_format = hw.ple_format;
@@ -1376,12 +1398,13 @@ export struct CudaBackend {
 	}
 
 	[[nodiscard]] auto complete_prefill(DeviceHardware& hw, PrefillStepInput const& input) const
-	    -> core::Result<sched::ChunkDone, EngineError> {
+	    -> core::Result<PrefillStepOutput, EngineError> {
 		auto const start = std::chrono::steady_clock::now();
 		if (auto const waited = wait_streams(hw, hw.compute_streams, input.deadline, "prefill"); !waited) {
 			return std::unexpected(waited.error());
 		}
 		auto sampled = std::optional<tokenizer::Id>{};
+		auto top64 = std::optional<Top64Candidates>{};
 		if (input.chunk.read == sched::Read::Last) {
 			auto const slot = core::narrow<std::size_t>(input.chunk.slot.index());
 			auto const token = hw.prefill_settled_out.host()[slot];
@@ -1390,9 +1413,10 @@ export struct CudaBackend {
 				              std::format("device settled invalid prefill token id {} for slot {}", token, slot));
 			}
 			sampled = core::narrow<tokenizer::Id>(token);
+			if (input.logprobs == json::Logprobs::On) { top64 = copy_top64(hw.prefill_top64_out.host(), slot); }
 		}
 		auto const elapsed = std::max(std::chrono::nanoseconds{1}, std::chrono::steady_clock::now() - start);
-		return sched::ChunkDone{.sampled = sampled, .took = elapsed};
+		return PrefillStepOutput{.done = sched::ChunkDone{.sampled = sampled, .took = elapsed}, .top64 = top64};
 	}
 
 	[[nodiscard]] auto launch_decode(DeviceHardware& hw, model::Card card, DecodeStepInput const& input) const
@@ -1487,6 +1511,14 @@ export struct CudaBackend {
 				bonus = spec::BonusToken::Included;
 			}
 
+			auto row_top64 = std::vector<Top64Candidates>{};
+			if (row_in.logprobs == json::Logprobs::On) {
+				row_top64.reserve(committed.size());
+				for (auto k = std::size_t{0}; k < committed.size() && (row_cursor + k) < model::max_verify_rows; ++k) {
+					row_top64.push_back(copy_top64(hw.mega_top64_out.host(), row_cursor + k));
+				}
+			}
+
 			// Mark every accepted verify row (anchor + accepted drafts) for `hadal_gdn_replay_commit`.
 			auto const committed_rows = std::min<std::size_t>(1 + accepted_drafts, slot_rows);
 			for (auto k = std::size_t{0}; k < committed_rows; ++k) {
@@ -1507,6 +1539,7 @@ export struct CudaBackend {
 			            .bonus = bonus,
 			            .committed_tokens = std::move(committed),
 			        },
+			    .top64 = std::move(row_top64),
 			});
 		}
 

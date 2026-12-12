@@ -8,6 +8,7 @@ import engine.driver;
 import engine.exec;
 import engine.grammar;
 import engine.hugepage;
+import engine.json;
 import engine.kv;
 import engine.model;
 import engine.openai;
@@ -88,6 +89,8 @@ export struct RuntimeRequest {
 	std::optional<openai::Reply> reply;
 	sampling::ReplyMode reply_mode;
 	spec::RegimeHint regime;
+	json::Logprobs logprobs = json::Logprobs::Off;
+	std::uint8_t top_logprobs = 0;
 };
 
 /** One output emitted for a request during `BasicRuntime::step`. */
@@ -123,21 +126,69 @@ enum class GrammarState : std::uint8_t { Healthy, Faulted };
 
 /** Per-request runtime state owning its per-reply `PresenceSet`, `SpecController`, grammar matcher, and PLE history. */
 struct SlotExecution {
+	double presence_penalty;
+	std::unique_ptr<sampling::PresenceSet> presence;
+	std::unique_ptr<spec::SpecController> spec_controller;
 	std::string tag;
 	std::vector<tokenizer::Id> prompt_tokens;
-	PromptSync prompt_sync;
-	sampling::Rule sampling_rule;
-	sampling::ReplyMode reply_mode;
-	double presence_penalty;
-	spec::RegimeHint regime;
-	std::optional<grammar::Matcher> grammar;
-	GrammarState grammar_state;
-	std::optional<openai::Reply> reply;
-	std::unique_ptr<sampling::PresenceSet> presence;
 	std::vector<std::uint32_t> presence_words;
-	std::unique_ptr<spec::SpecController> spec_controller;
+	sampling::Rule sampling_rule;
+	std::optional<openai::Reply> reply;
+	std::optional<grammar::Matcher> grammar;
 	ple::PleHistory ple_history;
+	PromptSync prompt_sync;
+	sampling::ReplyMode reply_mode;
+	spec::RegimeHint regime;
+	GrammarState grammar_state;
+	json::Logprobs logprobs;
+	std::uint8_t top_logprobs;
 };
+
+struct ScoredCandidate { std::uint32_t id; double logprob; };
+struct ScoredTop64 { double emitted_logprob; std::array<ScoredCandidate, json::max_top_logprobs> top; std::size_t count; };
+
+// Split from `std::optional`-using token assembly so merged-module `Candidate` field reads avoid clang-tidy 23's dataflow crash.
+[[nodiscard]] auto score_top64(std::span<sampling::Candidate const, qwen4_mega::lm_head_top_k> top64, tokenizer::Id emitted_token, std::uint8_t top_k) -> ScoredTop64 {
+	auto valid = Top64Candidates{};
+	auto count = std::size_t{0};
+	for (auto const cand : top64) {
+		if (std::isfinite(cand.logit) && cand.id >= 0 && std::cmp_less(cand.id, model::sampled_vocabulary) &&
+		    !std::ranges::contains(std::span{valid}.first(count), cand.id, &sampling::Candidate::id)) { valid[count++] = cand; }
+	}
+	auto const kept = std::span{valid}.first(count);
+	std::ranges::sort(kept, sampling::ranks_before);
+	auto out = ScoredTop64{};
+	if (kept.empty()) { return out; }
+	auto const max_l = static_cast<double>(kept[0].logit);
+	auto sum_exp = 0.0;
+	for (auto const cand : kept) { sum_exp += std::exp(static_cast<double>(cand.logit) - max_l); }
+	auto const log_z = max_l + std::log(sum_exp);
+	auto const found = std::ranges::find_if(kept, [emitted_token](sampling::Candidate c) { return std::cmp_equal(c.id, emitted_token); });
+	out.emitted_logprob = (found != kept.end() ? static_cast<double>(found->logit) : static_cast<double>(kept.back().logit)) - log_z;
+	out.count = std::min<std::size_t>({std::size_t{top_k}, kept.size(), json::max_top_logprobs});
+	for (auto i = std::size_t{0}; i < out.count; ++i) { out.top[i] = {.id = core::narrow<std::uint32_t>(kept[i].id), .logprob = static_cast<double>(kept[i].logit) - log_z}; }
+	return out;
+}
+
+/** Exact FP64 `log_softmax` over a row's merged top-64 candidates, producing finite OpenAI `TokenLogprob` + `token_id`. */
+export [[nodiscard]] auto build_token_logprob(tokenizer::Tokenizer const& tokenizer, tokenizer::Id emitted_token,
+                                              std::span<sampling::Candidate const, qwen4_mega::lm_head_top_k> top64, std::uint8_t top_k) -> json::TokenLogprob {
+	auto const scored = score_top64(top64, emitted_token, top_k);
+	auto const piece_of = [&tokenizer](tokenizer::Id id) -> std::pair<std::string, std::vector<std::uint8_t>> {
+		auto const raw = tokenizer.token(id).value_or(std::string_view{});
+		auto bytes = std::vector<std::uint8_t>(raw.size());
+		std::ranges::transform(raw, bytes.begin(), [](char ch) { return std::bit_cast<std::uint8_t>(ch); });
+		return {core::utf8::valid(raw) ? std::string{raw} : tokenizer.decode(std::array{id}).value_or(std::string{core::utf8::replacement}), std::move(bytes)};
+	};
+	auto [tok_str, tok_bytes] = piece_of(emitted_token);
+	auto tops = std::vector<json::TopLogprob>{};
+	tops.reserve(scored.count);
+	for (auto i = std::size_t{0}; i < scored.count; ++i) {
+		auto [c_str, c_bytes] = piece_of(scored.top[i].id);
+		tops.push_back({.token = std::move(c_str), .logprob = scored.top[i].logprob, .bytes = std::move(c_bytes), .token_id = scored.top[i].id});
+	}
+	return {.token = std::move(tok_str), .logprob = scored.emitted_logprob, .bytes = std::move(tok_bytes), .top_logprobs = std::move(tops)};
+}
 
 /** Minimal `kv::Device` collector capturing geometry-independent `kv::Command` ops directly. */
 struct KvCollector {
@@ -359,18 +410,19 @@ template<kv::Geometry G>
 	if (!host_ctrl) { return std::unexpected(from_device_error(host_ctrl.error())); }
 
 	auto ple_flag = contexts[0].allocate_mapped<std::uint64_t, 1>(config.host_slab_policy);
+	if (!ple_flag) { return std::unexpected(from_device_error(ple_flag.error())); }
 	auto comp_flag = contexts[0].allocate_mapped<std::uint64_t, 1>(config.host_slab_policy);
+	if (!comp_flag) { return std::unexpected(from_device_error(comp_flag.error())); }
 	auto settled = contexts[0].allocate_mapped<SettledSlot, model::slots>(config.host_slab_policy);
+	if (!settled) { return std::unexpected(from_device_error(settled.error())); }
 	auto pref_settled = contexts[0].allocate_mapped<int, model::slots>(config.host_slab_policy);
+	if (!pref_settled) { return std::unexpected(from_device_error(pref_settled.error())); }
 	auto draft_rb = contexts[0].allocate_mapped<int, model::max_verify_rows>(config.host_slab_policy);
-	if (!ple_flag || !comp_flag || !settled || !pref_settled || !draft_rb) {
-		auto const& err = !ple_flag     ? ple_flag.error()
-		                  : !comp_flag  ? comp_flag.error()
-		                  : !settled    ? settled.error()
-		                  : !pref_settled ? pref_settled.error()
-		                                : draft_rb.error();
-		return std::unexpected(from_device_error(err));
-	}
+	if (!draft_rb) { return std::unexpected(from_device_error(draft_rb.error())); }
+	auto mega_top64 = contexts[0].allocate_mapped<sampling::Candidate, model::max_verify_rows * qwen4_mega::lm_head_top_k>(config.host_slab_policy);
+	if (!mega_top64) { return std::unexpected(from_device_error(mega_top64.error())); }
+	auto pref_top64 = contexts[0].allocate_mapped<sampling::Candidate, model::slots * qwen4_prefill::lm_head_top_k>(config.host_slab_policy);
+	if (!pref_top64) { return std::unexpected(from_device_error(pref_top64.error())); }
 
 	auto weight_tables = upload_bundle_weights(bundle, contexts, transfer_streams, weights_slabs, state_slabs, *host_embed,
 	                                           host_df2_pred, config.host_slab_policy, std::max(config.step_deadline, std::chrono::milliseconds{30000}));
@@ -407,6 +459,8 @@ template<kv::Geometry G>
 	    .settled_out = std::move(*settled),
 	    .prefill_settled_out = std::move(*pref_settled),
 	    .draft_tokens_readback = std::move(*draft_rb),
+	    .mega_top64_out = std::move(*mega_top64),
+	    .prefill_top64_out = std::move(*pref_top64),
 	    .weight_tables = std::move(*weight_tables),
 	    .kv_layout = kv_layout,
 	    .host_kv_free_list = std::move(free_list),
@@ -511,20 +565,22 @@ public:
 		core::invariant(controller.has_value());
 		slots_.emplace(submitted->request.bits,
 		               SlotExecution{
+		                   .presence_penalty = penalty,
+		                   .presence = std::make_unique<sampling::PresenceSet>(),
+		                   .spec_controller = std::make_unique<spec::SpecController>(std::move(*controller)),
 		                   .tag = std::move(request.tag),
 		                   .prompt_tokens = std::move(prompt_copy),
-		                   .prompt_sync = PromptSync::Pending,
-		                   .sampling_rule = rule,
-		                   .reply_mode = request.reply_mode,
-		                   .presence_penalty = penalty,
-		                   .regime = request.regime,
-		                   .grammar = std::move(request.grammar),
-		                   .grammar_state = GrammarState::Healthy,
-		                   .reply = std::move(request.reply),
-		                   .presence = std::make_unique<sampling::PresenceSet>(),
 		                   .presence_words = {},
-		                   .spec_controller = std::make_unique<spec::SpecController>(std::move(*controller)),
+		                   .sampling_rule = rule,
+		                   .reply = std::move(request.reply),
+		                   .grammar = std::move(request.grammar),
 		                   .ple_history = ple::PleHistory{},
+		                   .prompt_sync = PromptSync::Pending,
+		                   .reply_mode = request.reply_mode,
+		                   .regime = request.regime,
+		                   .grammar_state = GrammarState::Healthy,
+		                   .logprobs = request.logprobs,
+		                   .top_logprobs = request.top_logprobs,
 		               });
 		return *submitted;
 	}
@@ -698,6 +754,7 @@ public:
 
 		struct CycleWorkOutcome {
 			sched::Done done;
+			std::optional<std::array<Top64Candidates, 1>> prefill_top64;
 			std::optional<DecodeStepOutput> decode_out;
 		};
 
@@ -727,34 +784,29 @@ public:
 			           exec::let_value([this, &prefill_in, &decode_in](int, int) {
 				           return exec::from_result<CycleWorkOutcome, EngineError>([this, &prefill_in, &decode_in]
 				                                                                   -> core::Result<CycleWorkOutcome, EngineError> {
-					           if (decode_in && prefill_in) {
-						           auto dec = backend_.complete_decode(*hardware_, *decode_in);
-						           if (!dec) { return std::unexpected(dec.error()); }
-						           auto pre = backend_.complete_prefill(*hardware_, *prefill_in);
-						           if (!pre) { return std::unexpected(pre.error()); }
-						           auto batch_done = sched::BatchDone{.rows = {}, .took = dec->took};
-						           batch_done.rows.reserve(dec->rows.size());
-						           for (auto const& r : dec->rows) { batch_done.rows.push_back(r.accepted); }
-						           return CycleWorkOutcome{
-						               .done = sched::Done{sched::BothDone{.batch = std::move(batch_done), .chunk = *pre}},
-						               .decode_out = std::move(*dec),
-						           };
-					           }
+					           auto batch_done = std::optional<sched::BatchDone>{};
+					           auto decode_out = std::optional<DecodeStepOutput>{};
 					           if (decode_in) {
 						           auto dec = backend_.complete_decode(*hardware_, *decode_in);
 						           if (!dec) { return std::unexpected(dec.error()); }
-						           auto batch_done = sched::BatchDone{.rows = {}, .took = dec->took};
-						           batch_done.rows.reserve(dec->rows.size());
-						           for (auto const& r : dec->rows) { batch_done.rows.push_back(r.accepted); }
-						           return CycleWorkOutcome{
-						               .done = sched::Done{std::move(batch_done)},
-						               .decode_out = std::move(*dec),
-						           };
+						           auto& bd = batch_done.emplace(sched::BatchDone{.rows = {}, .took = dec->took});
+						           bd.rows.reserve(dec->rows.size());
+						           for (auto const& r : dec->rows) { bd.rows.push_back(r.accepted); }
+						           decode_out = std::move(*dec);
 					           }
-					           core::invariant(prefill_in.has_value());
-					           auto pre = backend_.complete_prefill(*hardware_, prefill_in.value());
-					           if (!pre) { return std::unexpected(pre.error()); }
-					           return CycleWorkOutcome{.done = sched::Done{*pre}, .decode_out = std::nullopt};
+					           auto pre_out = std::optional<PrefillStepOutput>{};
+					           if (prefill_in) {
+						           auto pre = backend_.complete_prefill(*hardware_, *prefill_in);
+						           if (!pre) { return std::unexpected(pre.error()); }
+						           pre_out = std::move(*pre);
+					           }
+					           auto const pre_top64 = pre_out && pre_out->top64 ? std::optional{std::array<Top64Candidates, 1>{*pre_out->top64}} : std::nullopt;
+					           return CycleWorkOutcome{
+					               .done = batch_done && pre_out ? sched::Done{sched::BothDone{.batch = *std::move(batch_done), .chunk = pre_out->done}}
+					                       : batch_done          ? sched::Done{*std::move(batch_done)}
+					                                             : sched::Done{pre_out.value().done},
+					               .prefill_top64 = pre_top64, .decode_out = std::move(decode_out),
+					           };
 				           });
 			           });
 		    });
@@ -810,12 +862,18 @@ public:
 			}
 		}
 
-		for (auto const& ev : settled_events) {
-			if (auto const generated = core::alternative<sched::Generated>(ev)) {
-				handle_generated(*generated, outputs);
-			} else if (auto const finished = core::alternative<sched::Finished>(ev)) {
-				emit_finished(*finished, outputs);
+		auto const top64_for = [&](sched::RequestHandle request) -> std::span<Top64Candidates const> {
+			if (prefill_in && prefill_in->chunk.request == request && outcome.prefill_top64) { return *outcome.prefill_top64; }
+			if (decode_in && outcome.decode_out) {
+				for (auto i = std::size_t{0}; i < decode_in->rows.size(); ++i) {
+					if (decode_in->rows[i].row.request == request) { return outcome.decode_out->rows[i].top64; }
+				}
 			}
+			return {};
+		};
+		for (auto const& ev : settled_events) {
+			if (auto const generated = core::alternative<sched::Generated>(ev)) { handle_generated(*generated, top64_for(generated->request), outputs); }
+			else if (auto const finished = core::alternative<sched::Finished>(ev)) { emit_finished(*finished, outputs); }
 		}
 		all_events.insert(all_events.end(), std::make_move_iterator(settled_events.begin()),
 		                  std::make_move_iterator(settled_events.end()));
@@ -1057,6 +1115,7 @@ private:
 		    .forced_first_token = forced_first,
 		    .step_epoch = step_epoch_,
 		    .deadline = deadline,
+		    .logprobs = slot.logprobs,
 		};
 	}
 
@@ -1125,6 +1184,7 @@ private:
 			    .presence_bitsets = std::move(pres_cards),
 			    .grammar_masks = std::move(grammar_masks),
 			    .allowed_sample_hint = std::move(allowed_hint),
+			    .logprobs = slot.logprobs,
 			});
 		}
 		return DecodeStepInput{
@@ -1145,13 +1205,14 @@ private:
 		}
 	}
 
-	auto handle_generated(sched::Generated const& generated, std::vector<RequestOutput>& outputs) -> void {
+	auto handle_generated(sched::Generated const& generated, std::span<Top64Candidates const> top64_rows,
+	                      std::vector<RequestOutput>& outputs) -> void {
 		auto found = slots_.find(generated.request.bits);
 		if (found == slots_.end()) {
 			return;
 		}
 		auto& slot = found->second;
-		for (auto const tok : generated.tokens) {
+		for (auto const [tok_idx, tok] : std::views::enumerate(generated.tokens)) {
 			slot.presence->record(tok);
 			if (slot.presence_penalty > 0.0 && tok < model::vocab) {
 				if (slot.presence_words.empty()) {
@@ -1167,7 +1228,11 @@ private:
 				}
 			}
 			if (slot.reply) {
-				auto produced = slot.reply.value().feed(tokenizer_, tok);
+				auto lp = std::optional<json::TokenLogprob>{};
+				if (slot.logprobs == json::Logprobs::On && std::cmp_less(tok_idx, top64_rows.size())) {
+					lp = build_token_logprob(tokenizer_, tok, top64_rows[core::narrow<std::size_t>(tok_idx)], slot.top_logprobs);
+				}
+				auto produced = slot.reply.value().feed(tokenizer_, tok, std::move(lp));
 				for (auto& out : produced) {
 					outputs.push_back(RequestOutput{.request = generated.request, .output = std::move(out)});
 				}

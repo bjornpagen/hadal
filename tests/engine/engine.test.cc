@@ -13,6 +13,7 @@ import engine.http;
 import engine.http_test_client;
 import engine.hugepage;
 import engine.json;
+import engine.json_model;
 import engine.kv;
 import engine.model;
 import engine.net;
@@ -281,22 +282,27 @@ struct DoubleBackend {
 		return eng::launch_card_prefill(hw, card, input);
 	}
 
-	[[nodiscard]] auto complete_prefill(eng::DeviceHardware& hw, eng::PrefillStepInput const& input)
-	    -> core::Result<sched::ChunkDone, eng::EngineError> {
-		if (auto const waited = eng::wait_streams(hw, hw.compute_streams, input.deadline, "prefill"); !waited) {
-			return std::unexpected(waited.error());
-		}
+	[[nodiscard]] static auto synthetic_top64(tok::Id primary) -> eng::Top64Candidates {
+		auto out = eng::Top64Candidates{};
+		out.fill({.logit = -std::numeric_limits<float>::infinity(), .id = core::narrow<int>(model::vocab)});
+		out[0] = {.logit = 4.0F, .id = core::narrow<int>(primary)};
+		out[1] = {.logit = 3.0F, .id = primary == 10U ? 11 : 10};
+		out[2] = {.logit = 2.0F, .id = primary == 12U ? 13 : 12};
+		return out;
+	}
+
+	[[nodiscard]] auto complete_prefill(eng::DeviceHardware& hw, eng::PrefillStepInput const& input) -> core::Result<eng::PrefillStepOutput, eng::EngineError> {
+		if (auto const waited = eng::wait_streams(hw, hw.compute_streams, input.deadline, "prefill"); !waited) { return std::unexpected(waited.error()); }
 		observed_sampling.emplace_back(input.reply_mode, input.presence_penalty);
-		if (input.constraint == eng::StepConstraint::Constrained) {
-			observed_constrained_masks += input.grammar_masks[0].empty() ? 0 : 1;
-		} else {
-			observed_unconstrained_steps += 1;
-		}
+		if (input.constraint == eng::StepConstraint::Constrained) { observed_constrained_masks += input.grammar_masks[0].empty() ? 0 : 1; }
+		else { observed_unconstrained_steps += 1; }
 		auto sampled = std::optional<tok::Id>{};
+		auto top64 = std::optional<eng::Top64Candidates>{};
 		if (input.chunk.read == sched::Read::Last) {
 			sampled = input.forced_first_token ? *input.forced_first_token : next_token(input.chunk.request.bits, {});
+			if (input.logprobs == json::Logprobs::On) { top64 = synthetic_top64(*sampled); }
 		}
-		return sched::ChunkDone{.sampled = sampled, .took = std::chrono::microseconds{250}};
+		return eng::PrefillStepOutput{.done = {.sampled = sampled, .took = std::chrono::microseconds{250}}, .top64 = top64};
 	}
 
 	[[nodiscard]] auto launch_decode(eng::DeviceHardware& hw, model::Card card, eng::DecodeStepInput const& input)
@@ -370,10 +376,16 @@ struct DoubleBackend {
 
 			auto acc = sched::Accepted{.tokens = {}, .count = committed.size()};
 			std::ranges::copy(committed, acc.tokens.begin());
+			auto top64 = std::vector<eng::Top64Candidates>{};
+			if (r.logprobs == json::Logprobs::On) {
+				top64.reserve(committed.size());
+				for (auto const id : committed) { top64.push_back(synthetic_top64(id)); }
+			}
 			out_rows.push_back(eng::DecodeRowResult{
 			    .accepted = acc,
 			    .spec_outcome = {.source = source, .drafted_count = drafted, .accepted_drafts = accepted_drafts,
 			                     .bonus = bonus, .committed_tokens = std::move(committed)},
+			    .top64 = std::move(top64),
 			});
 		}
 		if (commit_mask != 0ULL) {
@@ -618,6 +630,14 @@ auto weight_streaming_36_kernels_and_machine_gates(t::Context& ctx) -> void {
 	{ auto m = fake_driver::Machine{}; m.cards[0].memory_bytes = 8ULL << 30U; check_machine_refusal("insufficient VRAM", std::move(m), DriverPresence::Available, eng::EngineFault::WrongMachine); }
 }
 
+template<class Params>
+[[nodiscard]] auto read_launch_params(fake_driver::Launch const& launch) -> std::optional<Params> {
+	if (launch.parameters.size() != sizeof(Params)) { return std::nullopt; }
+	auto buf = std::array<std::byte, sizeof(Params)>{};
+	std::ranges::copy(launch.parameters, buf.begin());
+	return std::bit_cast<Params>(buf);
+}
+
 auto dual_gpu_non_deadlocking_enqueue_and_settled_slot_abi(t::Context& ctx) -> void {
 	auto const dir = TempDir{"nodeadlock"};
 	auto const stem = write_synthetic_bundle(dir, "nd", tier_a_bundle_spec);
@@ -640,7 +660,7 @@ auto dual_gpu_non_deadlocking_enqueue_and_settled_slot_abi(t::Context& ctx) -> v
 			auto const sched_row = sched::Row{
 			    .slot = slot5, .request = {1}, .position = 10, .token = 42, .rule = greedy_rule, .draft_depth = 3, .most = 8,
 			};
-			auto const decode_in = eng::DecodeStepInput{
+			auto decode_in = eng::DecodeStepInput{
 			    .profile = tier_a_full_profile,
 			    .batch = {.verify_rows = 4, .max_depth = 3, .rows = {sched_row}},
 			    .rows = {{
@@ -672,8 +692,11 @@ auto dual_gpu_non_deadlocking_enqueue_and_settled_slot_abi(t::Context& ctx) -> v
 			auto saw_premature_commit = false;
 			for (auto i = launches_before; i < fake.launches().size(); ++i) {
 				auto const& l = fake.launches()[i];
-				if (l.entry == "hadal_mega_step_tier_a_bf16kv" && l.ordinal == 0) { saw_c0_mega = true; }
-				if (l.entry == "hadal_mega_step_tier_a_bf16kv" && l.ordinal == 1) { saw_c1_mega = true; }
+				if (l.entry == "hadal_mega_step_tier_a_bf16kv") {
+					auto const p = read_launch_params<qmega::MegaParams>(l);
+					ctx.expect(p && eng::device_address_of(p->top64_out) == driver::CUdeviceptr{0}, "Logprobs::Off mega top64_out is null");
+					if (l.ordinal == 0) { saw_c0_mega = true; } else if (l.ordinal == 1) { saw_c1_mega = true; }
+				}
 				if (l.entry == "hadal_gdn_replay_commit") { saw_premature_commit = true; }
 			}
 			ctx.expect(saw_c0_mega && saw_c1_mega, "both cards queued megakernel before any event wait");
@@ -708,27 +731,46 @@ auto dual_gpu_non_deadlocking_enqueue_and_settled_slot_abi(t::Context& ctx) -> v
 			}
 			ctx.expect(commit_c0 && commit_c1, "GDN replay commit ran on BOTH cards after reading settled_out");
 
-			// Verify `CudaBackend::complete_prefill` reads `prefill_settled_out[slot=5]`!
+			// Verify `CudaBackend::complete_prefill` reads `prefill_settled_out[slot=5]` + `top64_out` Off/On ABI!
 			hw.prefill_settled_out.host()[0] = 111;
 			hw.prefill_settled_out.host()[5] = 888;
-			auto const pre_in = eng::PrefillStepInput{
+			auto pre_in = eng::PrefillStepInput{
 			    .profile = tier_a_full_profile,
 			    .chunk = {.slot = slot5, .request = {1}, .from = 0, .tokens = {10, 20}, .read = sched::Read::Last, .rule = greedy_rule},
-			    .sampling_rule = greedy_rule,
-			    .reply_mode = sampling::ReplyMode::Thinking,
-			    .presence_penalty = 0.0,
-			    .constraint = eng::StepConstraint::Unconstrained,
-			    .presence_bitset = {},
-			    .grammar_masks = {},
-			    .ple_staging_offset = 0,
-			    .forced_first_token = std::nullopt,
-			    .step_epoch = 2,
-			    .deadline = deadline,
+			    .sampling_rule = greedy_rule, .reply_mode = sampling::ReplyMode::Thinking, .presence_penalty = 0.0,
+			    .constraint = eng::StepConstraint::Unconstrained, .presence_bitset = {}, .grammar_masks = {},
+			    .ple_staging_offset = 0, .forced_first_token = std::nullopt, .step_epoch = 2, .deadline = deadline,
 			};
+			auto const pre_off_mark = fake.launches().size();
+			ctx.expect(eng::launch_card_prefill(hw, model::Card::Zero, pre_in).has_value() && eng::launch_card_prefill(hw, model::Card::One, pre_in).has_value(), "prefill Off launched");
 			auto const pre_done = eng::CudaBackend{}.complete_prefill(hw, pre_in);
-			if (ctx.expect(pre_done.has_value() && pre_done->sampled.has_value(), "complete_prefill read prefill_settled_out[5]")) {
-				ctx.expect_eq(pre_done->sampled.value(), tok::Id{888});
+			ctx.expect(pre_done && pre_done->done.sampled == std::optional{tok::Id{888}} && !pre_done->top64.has_value() && done && done->rows[0].top64.empty(), "Logprobs::Off skips top64 readback");
+			pre_in.logprobs = decode_in.rows[0].logprobs = json::Logprobs::On;
+			auto const lp_on_mark = fake.launches().size();
+			ctx.expect(eng::launch_card_prefill(hw, model::Card::Zero, pre_in).has_value() && eng::launch_card_prefill(hw, model::Card::One, pre_in).has_value() &&
+			           eng::launch_card_decode(hw, model::Card::Zero, decode_in).has_value() && eng::launch_card_decode(hw, model::Card::One, decode_in).has_value(), "Logprobs::On launched");
+			auto const check_top64 = [&](std::size_t from, std::size_t to, json::Logprobs mode) {
+				for (auto i = from; i < to; ++i) {
+					auto const& l = fake.launches()[i];
+					if (l.entry == "hadal_prefill_lm_head_last") {
+						auto const p = read_launch_params<engine::qwen4_prefill::PrefillLmHeadParams>(l);
+						ctx.expect(p && eng::device_address_of(p->top64_out) == (mode == json::Logprobs::On && l.ordinal == 0 ? hw.prefill_top64_out.device_address() : driver::CUdeviceptr{0}), "prefill top64_out");
+					} else if (l.entry == "hadal_mega_step_tier_a_bf16kv") {
+						auto const p = read_launch_params<qmega::MegaParams>(l);
+						ctx.expect(p && eng::device_address_of(p->top64_out) == (mode == json::Logprobs::On && l.ordinal == 0 ? hw.mega_top64_out.device_address() : driver::CUdeviceptr{0}), "mega top64_out");
+					}
+				}
+			};
+			check_top64(pre_off_mark, lp_on_mark, json::Logprobs::Off);
+			check_top64(lp_on_mark, fake.launches().size(), json::Logprobs::On);
+			std::ranges::copy(DoubleBackend::synthetic_top64(888), hw.prefill_top64_out.host().subspan(5UZ * 64UZ, 64UZ).begin());
+			for (auto const [k, id] : std::array<std::pair<std::size_t, tok::Id>, 3>{{{0, 101}, {1, 202}, {2, 777}}}) {
+				std::ranges::copy(DoubleBackend::synthetic_top64(id), hw.mega_top64_out.host().subspan(k * 64, 64).begin());
 			}
+			auto const pre_lp = eng::CudaBackend{}.complete_prefill(hw, pre_in);
+			auto const dec_lp = eng::CudaBackend{}.complete_decode(hw, decode_in);
+			ctx.expect(pre_lp && pre_lp->top64 && (*pre_lp->top64)[0].id == 888 && dec_lp && dec_lp->rows[0].top64.size() == 3 &&
+			           dec_lp->rows[0].top64[0][0].id == 101 && dec_lp->rows[0].top64[2][0].id == 777, "Logprobs::On reads back prefill + verify top64");
 		}
 		ctx.expect(fake.nothing_live() && fake.violations().empty(), "clean teardown after deadlock/ABI test");
 	}
@@ -1176,6 +1218,32 @@ auto live_http_inline_and_dedicated_worker(t::Context& ctx) -> void {
 			auto const resp_req = std::format("POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", resp_body.size(), resp_body);
 			auto const resp_out = drive_request(*server, peer, resp_req);
 			ctx.expect(resp_out && resp_out->status == 200, "POST /v1/responses 200");
+
+			// End-to-end loopback `/v1/chat/completions` logprobs (`verify_teacher.py` JSON contract, streaming & `logprobs: false`).
+			auto reader = json::Reader<json::request_bounds>::make();
+			auto const post_chat = [&](std::string_view b) {
+				return drive_request(*server, peer, std::format("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", b.size(), b));
+			};
+			auto const parse_chat = [&](std::string_view b) {
+				auto const res = post_chat(b);
+				return reader && res && res->status == 200 ? engine::json_model::read_model(*reader, res->body) : std::unexpected(json::ReadError{});
+			};
+			auto const log_z = 4.0 + std::log(1.0 + std::exp(-1.0) + std::exp(-2.0));
+			auto const lp_doc = parse_chat(R"({"model":"Qwen4-35B-A3B","messages":[{"role":"user","content":"Hi"}],"max_completion_tokens":32,"temperature":0.0,"logprobs":true,"top_logprobs":2})");
+			auto const lp_arr = lp_doc ? lp_doc->array_at({"choices", 0UZ, "logprobs", "content"}) : std::nullopt;
+			if (ctx.expect(lp_arr && lp_arr->size() == ans.size(), "whole verify_teacher logprobs excludes reasoning")) {
+				ctx.expect_near(lp_doc->real_at({"choices", 0UZ, "logprobs", "content", 0UZ, "logprob"}).value_or(0.0), 4.0 - log_z, 1e-12);
+				ctx.expect_eq(lp_doc->int_at({"choices", 0UZ, "logprobs", "content", 0UZ, "top_logprobs", 0UZ, "token_id"}), std::optional{std::int64_t{ans[0]}});
+			}
+			auto const lp_st = post_chat(R"({"model":"Qwen4-35B-A3B","messages":[{"role":"user","content":"Hi"}],"stream":true,"max_completion_tokens":32,"temperature":0.0,"logprobs":true,"top_logprobs":2})");
+			auto const saw_stream_lp = reader && lp_st && lp_st->status == 200 && std::ranges::any_of(client::decode_events(lp_st->body), [&](std::string_view ev) {
+				if (ev == json::chat_stream_done) { return false; }
+				auto const d = engine::json_model::read_model(*reader, ev);
+				return d && d->int_at({"choices", 0UZ, "logprobs", "content", 0UZ, "top_logprobs", 0UZ, "token_id"}) == std::int64_t{ans[0]};
+			});
+			ctx.expect(saw_stream_lp, "stream loopback emitted verify_teacher token_id");
+			auto const off_doc = parse_chat(R"({"model":"Qwen4-35B-A3B","messages":[{"role":"user","content":"Hi"}],"max_completion_tokens":32,"temperature":0.0,"logprobs":false})");
+			ctx.expect(off_doc && off_doc->is_null_at({"choices", 0UZ, "logprobs"}), "logprobs=false emits null");
 		}
 		ctx.expect(fake.nothing_live() && fake.violations().empty(), "clean teardown after Inline HTTP test");
 	}
@@ -1232,6 +1300,27 @@ auto live_http_inline_and_dedicated_worker(t::Context& ctx) -> void {
 	}
 }
 
+auto logprobs_fp64_softmax_oracle(t::Context& ctx) -> void {
+	auto tok_loaded = tok::load();
+	if (!ctx.expect(tok_loaded.has_value(), "tokenizer loaded")) { return; }
+	auto const log_z = 4.0 + std::log(1.0 + std::exp(-1.0) + std::exp(-2.0));
+	auto const hi_tok = encode_utf8(*tok_loaded, "Hi").front();
+	auto cands = DoubleBackend::synthetic_top64(hi_tok);
+	cands[3] = {.logit = -1.0e30F, .id = 0x7fffffff};
+	cands[4] = cands[0];
+	auto const lp2 = eng::build_token_logprob(*tok_loaded, hi_tok, cands, 2);
+	ctx.expect(lp2.token == "Hi" && lp2.bytes == (std::vector<std::uint8_t>{'H', 'i'}) && lp2.top_logprobs.size() == 2 &&
+	           lp2.top_logprobs[0].token_id == std::optional{hi_tok} && lp2.top_logprobs[1].token_id == std::optional{std::uint32_t{hi_tok == 10U ? 11U : 10U}}, "lp2 metadata");
+	ctx.expect_near(lp2.logprob, 4.0 - log_z, 1e-12);
+	ctx.expect_near(lp2.top_logprobs[1].logprob, 3.0 - log_z, 1e-12);
+	ctx.expect(eng::build_token_logprob(*tok_loaded, hi_tok, cands, 0).top_logprobs.empty(), "top_k=0");
+	ctx.expect_near(eng::build_token_logprob(*tok_loaded, tok::Id{99}, cands, 1).logprob, 2.0 - log_z, 1e-12);
+	auto raw_tok = tok::Id{0};
+	for (auto id = tok::Id{0}; id < tok::bpe_vocabulary; ++id) { if (tok_loaded->token(id) == std::string_view{"\xe6", 1}) { raw_tok = id; break; } }
+	auto const bad_lp = eng::build_token_logprob(*tok_loaded, raw_tok, DoubleBackend::synthetic_top64(raw_tok), 1);
+	ctx.expect(bad_lp.token == core::utf8::replacement && bad_lp.bytes == (std::vector<std::uint8_t>{0xe6U}), "invalid UTF-8 replaced");
+}
+
 }
 
 auto main(int argc, char** argv) -> int {
@@ -1244,5 +1333,6 @@ auto main(int argc, char** argv) -> int {
 	                  t::test("runtime_speculation_ple_grammar_presence_and_cancel", runtime_speculation_ple_grammar_presence_and_cancel),
 	                  t::test("host_slab_park_restore_and_divergence", host_slab_park_restore_and_divergence),
 	                  t::test("live_http_inline_and_dedicated_worker", live_http_inline_and_dedicated_worker),
+	                  t::test("logprobs_fp64_softmax_oracle", logprobs_fp64_softmax_oracle),
 	              });
 }

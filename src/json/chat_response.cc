@@ -24,6 +24,22 @@ export struct ChatCompletionToolCall {
 	[[nodiscard]] auto operator==(ChatCompletionToolCall const&) const -> bool = default;
 };
 
+export struct TopLogprob {
+	std::string token;
+	double logprob;
+	std::vector<std::uint8_t> bytes;
+	std::optional<std::uint32_t> token_id = std::nullopt;
+	[[nodiscard]] auto operator==(TopLogprob const&) const -> bool = default;
+};
+
+export struct TokenLogprob {
+	std::string token;
+	double logprob;
+	std::vector<std::uint8_t> bytes;
+	std::vector<TopLogprob> top_logprobs;
+	[[nodiscard]] auto operator==(TokenLogprob const&) const -> bool = default;
+};
+
 export struct ChatCompletion {
 	std::string id;
 	std::int64_t created;
@@ -33,6 +49,7 @@ export struct ChatCompletion {
 	std::vector<ChatCompletionToolCall> tool_calls;
 	FinishReason finish_reason;
 	Usage usage;
+	std::optional<std::vector<TokenLogprob>> logprobs = std::nullopt;
 	[[nodiscard]] auto operator==(ChatCompletion const&) const -> bool = default;
 };
 
@@ -52,6 +69,7 @@ export struct ChatCompletionChunk {
 	std::int64_t created;
 	std::string_view model;
 	ChatChunkDelta delta;
+	std::optional<std::span<TokenLogprob const>> logprobs = std::nullopt;
 };
 
 template<Sink O>
@@ -71,6 +89,44 @@ auto put_chat_usage(Members<O>& members, Usage const& usage) -> void {
 		inner.integer("total_tokens", usage.input_tokens + usage.output_tokens);
 		inner.object("prompt_tokens_details", [&usage](Members<O>& d) { d.integer("cached_tokens", usage.cached_tokens); });
 		inner.object("completion_tokens_details", [&usage](Members<O>& d) { d.integer("reasoning_tokens", usage.reasoning_tokens); });
+	});
+}
+
+template<Sink O>
+auto put_logprob_fields(Members<O>& obj, std::string_view token, double logprob, std::span<std::uint8_t const> bytes) -> void {
+	obj.string("token", token);
+	obj.real("logprob", logprob);
+	obj.array("bytes", [bytes](Elements<O>& out) {
+		for (auto const byte : bytes) {
+			out.integer(byte);
+		}
+	});
+}
+
+template<Sink O>
+auto put_chat_logprobs(Members<O>& choice, std::optional<std::span<TokenLogprob const>> logprobs) -> void {
+	if (!logprobs) {
+		choice.null("logprobs");
+		return;
+	}
+	choice.object("logprobs", [items = *logprobs](Members<O>& lp) {
+		lp.array("content", [items](Elements<O>& content) {
+			for (auto const& item : items) {
+				content.object([&item](Members<O>& entry) {
+					put_logprob_fields(entry, item.token, item.logprob, item.bytes);
+					entry.array("top_logprobs", [&item](Elements<O>& tops) {
+						for (auto const& top : item.top_logprobs) {
+							tops.object([&top](Members<O>& cand) {
+								put_logprob_fields(cand, top.token, top.logprob, top.bytes);
+								if (top.token_id) {
+									cand.integer("token_id", *top.token_id);
+								}
+							});
+						}
+					});
+				});
+			}
+		});
 	});
 }
 
@@ -98,7 +154,8 @@ auto put_chat_completion(Members<O>& members, ChatCompletion const& completion) 
 					});
 				}
 			});
-			choice.null("logprobs");
+			auto const lp = completion.logprobs ? std::optional<std::span<TokenLogprob const>>{*completion.logprobs} : std::nullopt;
+			put_chat_logprobs(choice, lp);
 			choice.string("finish_reason", finish_reason_names.name(completion.finish_reason));
 		});
 	});
@@ -109,6 +166,7 @@ template<Sink O>
 auto put_chat_chunk(Members<O>& members, ChatCompletionChunk const& chunk) -> void {
 	put_chat_header(members, chunk.id, "chat.completion.chunk", chunk.created, chunk.model);
 	if (auto const usage = core::alternative<ChatUsageDelta>(chunk.delta)) {
+		core::invariant(!chunk.logprobs);
 		members.array("choices", [](Elements<O>&) {});
 		put_chat_usage(members, usage->usage);
 		return;
@@ -142,7 +200,7 @@ auto put_chat_chunk(Members<O>& members, ChatCompletionChunk const& chunk) -> vo
 				    [](ChatFinishDelta const&) {},
 				    [](ChatUsageDelta const&) {});
 			});
-			choice.null("logprobs");
+			put_chat_logprobs(choice, chunk.logprobs);
 			auto const finish = core::alternative<ChatFinishDelta>(chunk.delta);
 			choice.nullable("finish_reason", finish ? std::optional{finish_reason_names.name(finish->finish_reason)} : std::nullopt);
 		});

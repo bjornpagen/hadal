@@ -12,13 +12,12 @@ namespace engine::json {
 
 inline constexpr auto chat_unsupported_parts = std::to_array<std::string_view>({"image_url", "input_audio", "file", "refusal"});
 inline constexpr auto chat_tolerated = std::to_array<Tolerated>({
-    {.name = "frequency_penalty", .neutral = Neutral::Zero},  {.name = "presence_penalty", .neutral = Neutral::Zero},
-    {.name = "logprobs", .neutral = Neutral::False},          {.name = "top_logprobs", .neutral = Neutral::Zero},
+    {.name = "frequency_penalty", .neutral = Neutral::Zero},   {.name = "presence_penalty", .neutral = Neutral::Zero},
     {.name = "parallel_tool_calls", .neutral = Neutral::True}, {.name = "service_tier", .neutral = Neutral::OrdinaryTier},
-    {.name = "store", .neutral = Neutral::False},             {.name = "user", .neutral = Neutral::AnyString},
-    {.name = "logit_bias", .neutral = Neutral::Null},         {.name = "prediction", .neutral = Neutral::Null},
-    {.name = "audio", .neutral = Neutral::Null},              {.name = "web_search_options", .neutral = Neutral::Null},
-    {.name = "metadata", .neutral = Neutral::Null},           {.name = "n", .neutral = Neutral::One},
+    {.name = "store", .neutral = Neutral::False},              {.name = "user", .neutral = Neutral::AnyString},
+    {.name = "logit_bias", .neutral = Neutral::Null},          {.name = "prediction", .neutral = Neutral::Null},
+    {.name = "audio", .neutral = Neutral::Null},               {.name = "web_search_options", .neutral = Neutral::Null},
+    {.name = "metadata", .neutral = Neutral::Null},            {.name = "n", .neutral = Neutral::One},
 });
 
 [[nodiscard]] auto chat_content(Body& value) -> Decoded<std::string> {
@@ -188,6 +187,8 @@ inline constexpr auto chat_tolerated = std::to_array<Tolerated>({
 	auto stream = std::optional<bool>{};
 	auto stream_opts = std::optional<IncludeUsage>{};
 	auto stop_sequences = std::optional<std::vector<std::string>>{};
+	auto logprobs = std::optional<bool>{};
+	auto top_logprobs = std::optional<std::int64_t>{};
 	auto const read_choice = [](Body& v) { return decode_tool_choice(v, ApiDialect::Chat); };
 	auto const read_format = [](Body& v) { return decode_text_format(v, ApiDialect::Chat); };
 	auto const read_effort = [](Body& v) { return decode_effort(v, ApiDialect::Chat); };
@@ -199,7 +200,8 @@ inline constexpr auto chat_tolerated = std::to_array<Tolerated>({
 	        opt_field("max_tokens", max_tokens, read_int), opt_field("max_completion_tokens", max_completion_tokens, read_int),
 	        opt_field("temperature", temperature, read_real), opt_field("top_p", top_p, read_real), opt_field("seed", seed, read_int),
 	        opt_field("stop", stop_sequences, chat_stop), opt_field("stream", stream, read_bool),
-	        opt_field("stream_options", stream_opts, chat_stream_options));
+	        opt_field("stream_options", stream_opts, chat_stream_options), opt_field("logprobs", logprobs, read_bool),
+	        opt_field("top_logprobs", top_logprobs, read_int));
 	    !ok) {
 		return std::unexpected(ok.error());
 	}
@@ -209,6 +211,9 @@ inline constexpr auto chat_tolerated = std::to_array<Tolerated>({
 		}
 		if (!stream.value_or(false) && stream_opts) {
 			return refuse_at("stream_options", Conflict{.other = "stream"});
+		}
+		if (!logprobs.value_or(false) && top_logprobs) {
+			return refuse_at("top_logprobs", Conflict{.other = "logprobs"});
 		}
 		auto const delivery = stream.value_or(false) ? Delivery::Stream : Delivery::Whole;
 		return ChatCompletionRequest{
@@ -226,6 +231,8 @@ inline constexpr auto chat_tolerated = std::to_array<Tolerated>({
 		    .stop = std::move(stop_sequences).value_or(std::vector<std::string>{}),
 		    .delivery = delivery,
 		    .include_usage = delivery == Delivery::Stream ? stream_opts.value_or(IncludeUsage::No) : IncludeUsage::No,
+		    .logprobs = logprobs.value_or(false) ? Logprobs::On : Logprobs::Off,
+		    .top_logprobs = top_logprobs,
 		};
 	});
 }

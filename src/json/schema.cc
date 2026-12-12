@@ -17,6 +17,7 @@ export enum class Delivery : std::uint8_t { Whole, Stream };
 export enum class Storage : std::uint8_t { Stored, Unstored };
 export enum class IncludeUsage : std::uint8_t { No, Yes };
 export enum class TokenLimitField : std::uint8_t { MaxCompletionTokens, MaxTokens };
+export enum class Logprobs : std::uint8_t { Off, On };
 
 export struct MessageItem { Role role; std::string text; [[nodiscard]] auto operator==(MessageItem const&) const -> bool = default; };
 export struct FunctionCallItem { std::string call_id; std::string name; JsonText arguments; [[nodiscard]] auto operator==(FunctionCallItem const&) const -> bool = default; };
@@ -51,11 +52,12 @@ export struct JsonSchemaFormat {
 };
 export using TextFormat = std::variant<TextFormatMode, JsonSchemaFormat>;
 
-/** OpenAI published limits on metadata and stop sequences. */
+/** OpenAI published limits on metadata, stop sequences, and top_logprobs. */
 export inline constexpr std::size_t max_metadata_pairs = 16;
 export inline constexpr std::size_t max_metadata_key_bytes = 64;
 export inline constexpr std::size_t max_metadata_value_bytes = 512;
 export inline constexpr std::size_t max_stop_sequences = 4;
+export inline constexpr std::uint8_t max_top_logprobs = 20;
 
 export struct MetadataPair { std::string key; std::string value; [[nodiscard]] auto operator==(MetadataPair const&) const -> bool = default; };
 
@@ -101,6 +103,8 @@ export struct ChatCompletionRequest {
 	std::vector<std::string> stop;
 	Delivery delivery;
 	IncludeUsage include_usage;
+	Logprobs logprobs = Logprobs::Off;
+	std::optional<std::int64_t> top_logprobs = std::nullopt;
 	[[nodiscard]] auto operator==(ChatCompletionRequest const&) const -> bool = default;
 };
 

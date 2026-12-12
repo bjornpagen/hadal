@@ -534,7 +534,7 @@ struct Refusal { std::string body; json::DecodeError error; };
 	                                   R"("tools":[{"type":"function","function":{"name":"get_weather","description":"weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}},"strict":true}}],)"
 	                                   R"("tool_choice":{"type":"function","function":{"name":"get_weather"}},)"
 	                                   R"("response_format":{"type":"json_schema","json_schema":{"name":"ans","description":"structured","schema":{"type":"object","properties":{"ok":{"type":"boolean"}}},"strict":true}},)"
-	                                   R"("reasoning_effort":"high","max_completion_tokens":128,"temperature":0.5,"top_p":0.9,"seed":42,"stop":["END","\n\n"],"stream":true,"stream_options":{"include_usage":true}})"};
+	                                   R"("reasoning_effort":"high","max_completion_tokens":128,"temperature":0.5,"top_p":0.9,"seed":42,"stop":["END","\n\n"],"stream":true,"stream_options":{"include_usage":true},"logprobs":true,"top_logprobs":5})"};
 	auto const d = decoder->decode_copy(body);
 	auto const off = decoder->decode_copy(R"({"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"off","max_tokens":16,"stop":"STOP"})");
 	if (!d || !off) {
@@ -543,15 +543,35 @@ struct Refusal { std::string body; json::DecodeError error; };
 	auto const forced = core::alternative<json::ForcedFunction>(d->tool_choice);
 	auto const schema = core::alternative<json::JsonSchemaFormat>(d->format);
 	auto const asst = d->messages.size() == 4 ? core::alternative<json::ChatAssistantMessage>(d->messages[2]) : std::nullopt;
-	return d->model == "Qwen4-35B-A3B" && d->messages.size() == 4 && std::get<json::ChatUserMessage>(d->messages[1]).text == "hello world" &&
-	       asst && asst->reasoning == "hmm" && asst->content.empty() && asst->tool_calls.size() == 1 && asst->tool_calls[0].name == "get_weather" &&
+	auto const lp_ok = [&] {
+		struct Case { std::string_view extra; json::Logprobs lp; std::optional<std::int64_t> top; };
+		auto constexpr cases = std::array{
+		    Case{.extra = R"("logprobs":false,"top_logprobs":null)", .lp = json::Logprobs::Off, .top = std::nullopt},
+		    Case{.extra = R"("logprobs":null,"top_logprobs":null)", .lp = json::Logprobs::Off, .top = std::nullopt},
+		    Case{.extra = R"("logprobs":true)", .lp = json::Logprobs::On, .top = std::nullopt},
+		    Case{.extra = R"("logprobs":true,"top_logprobs":null)", .lp = json::Logprobs::On, .top = std::nullopt},
+		    Case{.extra = R"("logprobs":true,"top_logprobs":0)", .lp = json::Logprobs::On, .top = 0},
+		    Case{.extra = R"("logprobs":true,"top_logprobs":20)", .lp = json::Logprobs::On, .top = 20},
+		    Case{.extra = R"("logprobs":true,"top_logprobs":21)", .lp = json::Logprobs::On, .top = 21},
+		    Case{.extra = R"("logprobs":true,"top_logprobs":-1)", .lp = json::Logprobs::On, .top = -1},
+		};
+		return std::ranges::all_of(cases, [&](Case const& c) {
+			auto const got = decoder->decode_copy(std::format(R"({{"messages":[{{"role":"user","content":"hi"}}],{}}})", c.extra));
+			return got && got->logprobs == c.lp && got->top_logprobs == c.top;
+		});
+	}();
+	return json::max_top_logprobs == 20 && lp_ok && d->model == "Qwen4-35B-A3B" && d->messages.size() == 4 &&
+	       std::get<json::ChatUserMessage>(d->messages[1]).text == "hello world" && asst && asst->reasoning == "hmm" &&
+	       asst->content.empty() && asst->tool_calls.size() == 1 && asst->tool_calls[0].name == "get_weather" &&
 	       std::get<json::ChatToolMessage>(d->messages[3]).tool_call_id == "call_1" && d->tools.size() == 1 && d->tools[0].name == "get_weather" &&
 	       forced && forced->name == "get_weather" && schema && schema->name == "ans" && d->effort == json::Effort::High &&
 	       d->max_completion_tokens == 128 && d->limit_field == json::TokenLimitField::MaxCompletionTokens && d->temperature == 0.5 &&
 	       d->top_p == 0.9 && d->seed == 42 && d->stop == std::vector<std::string>{"END", "\n\n"} && d->delivery == json::Delivery::Stream &&
-	       d->include_usage == json::IncludeUsage::Yes && off->effort == json::Effort::None && off->max_completion_tokens == 16 &&
+	       d->include_usage == json::IncludeUsage::Yes && d->logprobs == json::Logprobs::On && d->top_logprobs == 5 &&
+	       off->effort == json::Effort::None && off->max_completion_tokens == 16 &&
 	       off->limit_field == json::TokenLimitField::MaxTokens && off->stop == std::vector<std::string>{"STOP"} &&
-	       off->delivery == json::Delivery::Whole && off->include_usage == json::IncludeUsage::No;
+	       off->delivery == json::Delivery::Whole && off->include_usage == json::IncludeUsage::No &&
+	       off->logprobs == json::Logprobs::Off && !off->top_logprobs;
 }
 
 [[nodiscard]] auto chat_refusals_name_the_member() -> bool {
@@ -563,6 +583,12 @@ struct Refusal { std::string body; json::DecodeError error; };
 	    {.body = chat(R"("frobnicate":1)"), .error = err(Violation::UnknownField, "frobnicate")},
 	    {.body = chat(R"("max_tokens":10,"max_completion_tokens":20)"), .error = err(json::Conflict{.other = "max_tokens"}, "max_completion_tokens")},
 	    {.body = chat(R"("stream_options":{"include_usage":true})"), .error = err(json::Conflict{.other = "stream"}, "stream_options")},
+	    {.body = chat(R"("top_logprobs":5)"), .error = err(json::Conflict{.other = "logprobs"}, "top_logprobs")},
+	    {.body = chat(R"("logprobs":false,"top_logprobs":0)"), .error = err(json::Conflict{.other = "logprobs"}, "top_logprobs")},
+	    {.body = chat(R"("logprobs":"yes")"), .error = err(json::WrongShape{.expected = Expected::Boolean, .found = Kind::String}, "logprobs")},
+	    {.body = chat(R"("logprobs":true,"top_logprobs":1.5)"), .error = err(json::WrongShape{.expected = Expected::Integer, .found = Kind::Real}, "top_logprobs")},
+	    {.body = chat(R"("logprobs":true,"top_logprobs":"5")"), .error = err(json::WrongShape{.expected = Expected::Integer, .found = Kind::String}, "top_logprobs")},
+	    {.body = chat(R"("logprobs":true,"top_logprobs":true)"), .error = err(json::WrongShape{.expected = Expected::Integer, .found = Kind::Boolean}, "top_logprobs")},
 	    {.body = chat(R"("stop":["a","b","c","d","e"])"), .error = err(json::TooMany{.limit = json::max_stop_sequences}, "stop")},
 	    {.body = chat(R"("stop":42)"), .error = err(json::WrongShape{.expected = Expected::Stop, .found = Kind::Integer}, "stop")},
 	    {.body = chat(R"("reasoning_effort":"minimal")"), .error = err(served, "reasoning_effort")},

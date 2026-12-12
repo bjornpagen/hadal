@@ -405,6 +405,7 @@ struct PrefillLmHeadParams {
 	sampling::Candidate* merged_top64;
 	sampling::Rule rule;
 	int* settled_out;
+	sampling::Candidate* top64_out;
 };
 
 template<class... T>

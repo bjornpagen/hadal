@@ -123,6 +123,8 @@ struct AdapterCore {
 		}
 		auto const reply_mode =
 		    openai::thinking_of(submission.prompt) == chat::Thinking::Enabled ? sampling::ReplyMode::Thinking : sampling::ReplyMode::NonThinking;
+		auto const logprobs = submission.logprobs;
+		auto const top_logprobs = submission.top_logprobs;
 		auto prepared = front.prepare(runtime->tokenizer(), std::move(submission));
 		auto submitted = runtime->submit_request(RuntimeRequest{
 		    .tag = std::move(prepared.tag),
@@ -131,6 +133,8 @@ struct AdapterCore {
 		    .reply = std::move(prepared.reply),
 		    .reply_mode = reply_mode,
 		    .regime = spec::RegimeHint::Adaptive,
+		    .logprobs = logprobs,
+		    .top_logprobs = top_logprobs,
 		});
 		if (!submitted) {
 			if (auto const too_long = core::alternative<sched::PromptTooLong>(submitted.error().cause)) {

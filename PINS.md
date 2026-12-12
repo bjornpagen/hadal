@@ -11,10 +11,10 @@ fixed, and update the facts below in the same commit as the bump.
 
 | part | in use | where the requirement lives |
 |---|---|---|
-| compiler | LLVM clang 23.1.5 (MacPorts `clang-23` on the development mac: `/opt/local/libexec/llvm-23/bin`, also `clang++-mp-23` in `/opt/local/bin`) | configure gate: clang ≥ 23.1, not Apple clang |
-| standard library | libc++ 23.1.5, with `std.cppm` (`share/libc++/v1`) and `libc++.modules.json` (`lib/libc++/`), linked dynamically with an rpath to its directory | configure gate: `libc++.modules.json` beside the compiler, `import std` for C++26 |
+| compiler | LLVM clang 23.1.6 (MacPorts `clang-23` on the development mac: `/opt/local/libexec/llvm-23/bin`, also `clang++-mp-23` in `/opt/local/bin`) | configure gate: clang ≥ 23.1, not Apple clang |
+| standard library | libc++ 23.1.6, with `std.cppm` (`share/libc++/v1`) and `libc++.modules.json` (`lib/libc++/`), linked dynamically with an rpath to its directory | configure gate: `libc++.modules.json` beside the compiler, `import std` for C++26 |
 | linker | lld (`ld64.lld` on darwin) via `CMAKE_LINKER_TYPE LLD` | top-level `CMakeLists.txt` |
-| lint | clang-tidy 23.1.5 from the compiler's own `bin/` | top-level `CMakeLists.txt` (`lint`) |
+| lint | clang-tidy 23.1.6 from the compiler's own `bin/` | top-level `CMakeLists.txt` (`lint`) |
 | build | CMake 4.5.1 (MacPorts `cmake-devel`), Ninja 1.13.2 | configure gate: CMake ≥ 4.5, Ninja ≥ 1.13 |
 | device target | `.target sm_86`, ptx isa 9.3 (`+ptx93`) | `cmake/engine.cmake` (`ENGINE_PTX_ISA`) |
 | ptxas gate | the system CUDA toolkit's `ptxas` on linux; absent on darwin | `cmake/engine.cmake` |

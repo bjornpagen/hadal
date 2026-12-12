@@ -414,12 +414,19 @@ private:
 		auto const emit = [&](ChatPiece piece) {
 			if (auto const stream = core::alternative<ChatStream>(chat.phase)) { stream->push(std::move(piece)); }
 		};
-		auto const flush_stop_buffer = [&] {
-			if (!chat.stop_buffer.empty()) {
-				chat.content.append(chat.stop_buffer);
-				chat.text_bytes += chat.stop_buffer.size();
-				emit(ChatContentPiece{.text = std::exchange(chat.stop_buffer, {})});
+		auto const accept_content = [&](FilteredContent piece) {
+			if (piece.text.empty() && piece.logprobs.empty()) { return; }
+			chat.content.append(piece.text);
+			chat.text_bytes += piece.text.size() + logprob_cost(piece.logprobs);
+			if (auto const stream = core::alternative<ChatStream>(chat.phase)) {
+				stream->push(ChatContentPiece{.text = std::move(piece.text), .logprobs = std::move(piece.logprobs)});
+			} else if (chat.logprobs == json::Logprobs::On) {
+				chat.content_logprobs.insert(chat.content_logprobs.end(), std::make_move_iterator(piece.logprobs.begin()),
+				                             std::make_move_iterator(piece.logprobs.end()));
 			}
+		};
+		auto const flush_stop_buffer = [&] {
+			if (!chat.stop_buffer.empty() || !chat.stop_logprobs.empty()) { accept_content(chat.flush_stop()); }
 		};
 
 		// After a stop-sequence match cancels the engine, discard any late tokens and finalize with the engine's exact usage.
@@ -445,12 +452,7 @@ private:
 		    output,
 		    [&](Reasoning const& r) { chat.reasoning.append(r.text); chat.text_bytes += r.text.size(); emit(ChatReasoningPiece{.text = r.text}); },
 		    [&](Content const& c) {
-			    auto emitted = chat.filter_content(c.text);
-			    if (!emitted.empty()) {
-				    chat.content.append(emitted);
-				    chat.text_bytes += emitted.size();
-				    emit(ChatContentPiece{.text = std::move(emitted)});
-			    }
+			    accept_content(chat.filter_content(c.text, c.logprobs ? std::span<json::TokenLogprob const>{*c.logprobs} : std::span<json::TokenLogprob const>{}));
 			    if (chat.stop_state == StopState::Matched) {
 				    live.producer = Producer::Cancelling;
 				    engine_.cancel(live.exchange);
@@ -497,7 +499,9 @@ private:
 			auto const result = core::match(
 			    live.session,
 			    [&](ResponseLive& r) { return std::get<ResponseStream>(r.phase).pump(ResponsesWire{.assembly = r.assembly}, port, live.exchange); },
-			    [&](ChatSession& c) { return std::get<ChatStream>(c.phase).pump(ChatWire{.id = c.id, .created = c.created}, port, live.exchange); });
+			    [&](ChatSession& c) {
+				    return std::get<ChatStream>(c.phase).pump(ChatWire{.id = c.id, .created = c.created, .logprobs = c.logprobs}, port, live.exchange);
+			    });
 			switch (result) {
 			case Pumped::Idle:
 			case Pumped::Blocked: return;

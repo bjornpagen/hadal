@@ -73,7 +73,7 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 	};
 
 	unsigned const total_warps = static_cast<unsigned>(persistent_ctas) * 8U, global_warp = exec.cta * 8U + exec.warp;
-	bool const use_screened_fast = params.lm_head_mode == LmHeadMode::ScreenedFast && params.grammar_mask == nullptr && params.logprobs_out == nullptr;
+	bool const use_screened_fast = params.lm_head_mode == LmHeadMode::ScreenedFast && params.grammar_mask == nullptr;
 
 	for (unsigned cursor = 0U; cursor < params.active_rows;) {
 		unsigned nb = 0U;
@@ -183,20 +183,15 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 			for (unsigned b = 0U; b < nb; ++b) {
 				unsigned const row = sh.tile_rows[b], slot = params.row_slots[row];
 				unsigned const* const mask_row = params.grammar_mask != nullptr ? params.grammar_mask + static_cast<model::Count>(row) * lm_head_mask_words_u32 : nullptr;
-				float* const lp_row = params.logprobs_out != nullptr ? params.logprobs_out + static_cast<model::Count>(row) * model::vocab_per_card : nullptr;
 				for (unsigned g = global_warp; g < static_cast<unsigned>(lm_head_mask_words_u32); g += total_warps) {
 					unsigned const mask_word = mask_row != nullptr ? prims::broadcast(exec.lane == 0U ? prims::load_word(mask_row + g, once) : 0U, 0U) : 0xffffffffU;
-					if (mask_word == 0U && lp_row == nullptr) { continue; }
+					if (mask_word == 0U) { continue; }
 					for (unsigned bit = 0U; bit < 32U; ++bit) {
 						unsigned const local_r = g * 32U + bit, global_tok = card_vocab_base + local_r;
-						if (((mask_word >> bit) & 1U) == 0U || global_tok >= static_cast<unsigned>(model::sampled_vocabulary)) {
-							if (lp_row != nullptr && exec.lane == 0U) { lp_row[local_r] = -__builtin_inff(); }
-							continue;
-						}
+						if (((mask_word >> bit) & 1U) == 0U || global_tok >= static_cast<unsigned>(model::sampled_vocabulary)) { continue; }
 						float const exact_logit = qwen4::exact_row_dot_warp(planes, sh.h[b], local_r, exec.lane) -
 						                          token_presence_penalty(params, row, slot, local_r, global_tok);
 						if (exec.lane == 0U) {
-							if (lp_row != nullptr) { lp_row[local_r] = exact_logit; }
 							qwen4::insert_topk_sorted<top_k>(sh.warp_top64[b][exec.warp], {.logit = exact_logit, .id = static_cast<int>(global_tok)}, ranks_before);
 						}
 					}
@@ -263,14 +258,22 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 				    sh.rule_smem, merged_top64_buf + static_cast<model::Count>(depth) * lm_head_top_k, base_pos + depth, depth, sh.target_surv);
 			}
 			params.settled_out[slot] = {.accepted = settled_accepted, .token = settled_token};
+			if (params.top64_out != nullptr) {
+				model::Count const emitted_cands = static_cast<model::Count>(static_cast<unsigned>(settled_accepted) + 1U) * lm_head_top_k;
+				for (model::Count i = 0; i < emitted_cands; ++i) { params.top64_out[i] = merged_top64_buf[i]; }
+			}
 		} else {
 			for (unsigned row = 0U; row < params.active_rows; ++row) {
 				if (!row_is_active(params.active_row_mask, row)) { continue; }
 				unsigned const slot = params.row_slots[row];
 				sh.rule_smem = params.sampling_rules[slot];
+				model::Count const r_off = static_cast<model::Count>(row) * lm_head_top_k;
 				params.settled_out[slot] = {.accepted = 0,
-				                            .token = qwen4::sample_top64_from_rule(sh.rule_smem, merged_top64_buf + static_cast<model::Count>(row) * lm_head_top_k,
+				                            .token = qwen4::sample_top64_from_rule(sh.rule_smem, merged_top64_buf + r_off,
 				                                                                   params.row_positions[row], 0U, sh.target_surv)};
+				if (params.top64_out != nullptr) {
+					for (model::Count i = 0; i < lm_head_top_k; ++i) { params.top64_out[r_off + i] = merged_top64_buf[r_off + i]; }
+				}
 			}
 		}
 	}
