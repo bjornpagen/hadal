@@ -43,6 +43,7 @@ struct alignas(128) Dflash2InjectShared {
 	unsigned char weight_stage[3][4096];
 	unsigned char act_stage[3][Df2ActSwizzle::bytes];
 	prims::Bf16 tap_smem[model::hidden];
+	prims::Bf16 kv_row[df2_kv_dim];
 	float acc_merge[32 * 8], rms_partials[16];
 	Df2GemmRing::Storage gemm_barriers;
 };
@@ -61,27 +62,29 @@ struct alignas(128) Dflash2DraftShared {
 	Df2AttnRing::Storage attn_barriers;
 };
 
-struct Dflash2InjectSchedule {
-	static constexpr prims::Budget budget = df2_inject_budget;
-	static constexpr int smem_bytes = static_cast<int>(sizeof(Dflash2InjectShared));
+template<prims::Budget Budget, class Shared>
+struct Dflash2GemmSchedule {
+	static constexpr prims::Budget budget = Budget;
+	static constexpr int smem_bytes = static_cast<int>(sizeof(Shared));
 	static constexpr int named_barriers_used = 1;
-	static constexpr int stages = 3;
+	static constexpr int stages = Df2GemmRing::stages;
 	using Producers = Df2Producers;
 	using Consumers = Df2Consumers;
 	using ActSwizzle = Df2ActSwizzle;
 };
-struct Dflash2DraftSchedule {
-	static constexpr prims::Budget budget = df2_draft_budget;
-	static constexpr int smem_bytes = static_cast<int>(sizeof(Dflash2DraftShared));
-	static constexpr int named_barriers_used = 1;
-	static constexpr int stages = 3;
-	using Producers = Df2Producers;
-	using Consumers = Df2Consumers;
-	using ActSwizzle = Df2ActSwizzle;
-};
-static_assert(prims::WarpSpecializedSchedule<Dflash2InjectSchedule> && prims::WarpSpecializedSchedule<Dflash2DraftSchedule>);
+static_assert(prims::WarpSpecializedSchedule<Dflash2GemmSchedule<df2_inject_budget, Dflash2InjectShared>> &&
+              prims::WarpSpecializedSchedule<Dflash2GemmSchedule<df2_draft_budget, Dflash2DraftShared>>);
+static_assert(df2_kv_dim == df2_inject_budget.threads && model::df2_head_dim == 128U);
 
 #if defined(__CUDA_ARCH__)
+
+template<Count Heads>
+__attribute__((device, always_inline)) inline void df2_norm_heads(prims::Bf16* row, prims::Bf16 const* norm, unsigned pos) {
+	for (unsigned h = prims::warp_in_block(); h < Heads; h += Df2Producers::count + Df2Consumers::count) {
+		qwen4::head_rmsnorm_rope_in_place<128U, 64U, model::NormScale::Weight, qwen4::RopeLayout::StridedInReg>(
+		    row + h * model::df2_head_dim, norm, pos, prims::lane());
+	}
+}
 
 /** Warp-specialized strictly-BF16 block-8 GEMM (`[32 rows, K] @ [K, 8] -> [32, 8]`) over hoisted linear `Df2GemmRing` cursors. */
 template<unsigned KDim, unsigned OutStride, TapInputMode InputMode, Df2Epilogue Epilogue>
@@ -379,15 +382,15 @@ __attribute__((device, always_inline)) inline void hadal_dflash2_inject_taps_imp
 					unsigned const rt = warp * 2U + pass;
 					qwen4::emit_m16_vec(
 					    qwen4::matvec_m16_tile<static_cast<unsigned>(model::hidden)>(wm, smem.tap_smem, rt, ln), ln,
-					    [&] __attribute__((always_inline)) (unsigned r, float v) { smem.acc_merge[rt * 16U + r] = v; });
+					    [&] __attribute__((always_inline)) (unsigned r, float v) { smem.kv_row[rt * 16U + r] = prims::round_to_bf16(v); });
 				}
 				prims::sync_block();
-				dst[tid] = prims::round_to_bf16(smem.acc_merge[tid]);
-				prims::sync_block();
-				if (proj == 0U && warp < static_cast<unsigned>(model::df2_kv_heads)) {
-					qwen4::head_rmsnorm_rope_in_place<128U, 64U, model::NormScale::Weight, qwen4::RopeLayout::StridedInReg>(
-					    dst + static_cast<Count>(warp) * model::df2_head_dim, lw.k_norm, abs_pos, ln);
+				// Normalize the rounded key before publishing it. Values already have their final precision.
+				if (proj == 0U) {
+					df2_norm_heads<model::df2_kv_heads>(smem.kv_row, lw.k_norm, abs_pos);
+					prims::sync_block();
 				}
+				dst[tid] = smem.kv_row[tid];
 				prims::sync_block();
 			}
 		}
@@ -478,14 +481,8 @@ __attribute__((device, always_inline)) inline void hadal_dflash2_draft_block8_im
 
 		if (cta < static_cast<unsigned>(model::df2_block_size)) {
 			unsigned const abs_pos = params.anchor_pos + cta;
-			for (unsigned pass = 0U; pass < 2U; ++pass) {
-				qwen4::head_rmsnorm_rope_in_place<128U, 64U, model::NormScale::Weight, qwen4::RopeLayout::StridedInReg>(
-				    block_q + (static_cast<Count>(cta) * model::df2_q_heads + warp + static_cast<Count>(pass) * 8U) * model::df2_head_dim, lw.q_norm, abs_pos, ln);
-			}
-			if (warp < static_cast<unsigned>(model::df2_kv_heads)) {
-				qwen4::head_rmsnorm_rope_in_place<128U, 64U, model::NormScale::Weight, qwen4::RopeLayout::StridedInReg>(
-				    block_k + (static_cast<Count>(cta) * model::df2_kv_heads + warp) * model::df2_head_dim, lw.k_norm, abs_pos, ln);
-			}
+			df2_norm_heads<model::df2_q_heads>(block_q + static_cast<Count>(cta) * H, lw.q_norm, abs_pos);
+			df2_norm_heads<model::df2_kv_heads>(block_k + static_cast<Count>(cta) * KvD, lw.k_norm, abs_pos);
 		}
 		handoff();
 
