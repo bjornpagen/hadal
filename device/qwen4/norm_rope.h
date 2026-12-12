@@ -119,18 +119,15 @@ __attribute__((device, always_inline)) inline void head_rmsnorm_rope_in_place(pr
 	}
 }
 
-/** 128-bit `Chunk`-vectorized elementwise SwiGLU: `out[i] = fast_silu(gate[i]) * up[i]` across `total_chunks` 8-BF16 chunks. */
-__attribute__((device, always_inline)) inline void swiglu_range(prims::Bf16 const* gate, prims::Bf16 const* up, prims::Bf16* out,
-                                                                Count total_chunks, Count start_chunk, Count stride) {
-	auto const reused = prims::policy<prims::Eviction::Last>();
-	for (Count idx = start_chunk; idx < total_chunks; idx += stride) {
-		float gv[8], uv[8];
-		unpack_chunk_only(prims::load(vector_at<prims::Chunk>(gate, idx), reused), gv);
-		unpack_chunk_only(prims::load(vector_at<prims::Chunk>(up, idx), reused), uv);
+__attribute__((device, always_inline)) inline void swiglu_chunk(prims::Bf16* gate, prims::Bf16 const* up, Count idx,
+                                                               prims::Policy<prims::Eviction::Last> reused) {
+	auto* const dst = vector_at<prims::Chunk>(gate, idx);
+	float gv[8], uv[8];
+	unpack_chunk_only(prims::load(dst, reused), gv);
+	unpack_chunk_only(prims::load(vector_at<prims::Chunk>(up, idx), reused), uv);
 #pragma unroll
-		for (int i = 0; i < 8; ++i) { gv[i] = prims::sfu::fast_silu(gv[i]) * uv[i]; }
-		prims::store(vector_at<prims::Chunk>(out, idx), pack_chunk_bf16(gv), reused);
-	}
+	for (int i = 0; i < 8; ++i) { gv[i] = prims::sfu::fast_silu(gv[i]) * uv[i]; }
+	prims::store(dst, pack_chunk_bf16(gv), reused);
 }
 
 #endif

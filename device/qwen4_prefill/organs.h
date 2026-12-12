@@ -18,7 +18,8 @@ namespace engine::device::qwen4_prefill {
 inline constexpr prims::Budget organ_light_budget = {.threads = 256, .registers_per_thread = 48, .shared_bytes = 0, .blocks_per_sm = 2};
 struct MoeRouteShared {
 	alignas(128) uint8_t routes[model::prefill_max_chunk_tokens * model::top_k_experts];
-	uint32_t cursor[model::num_experts / prims::sm86.warp_threads][model::num_experts];
+	uint16_t cursor[qwen4::RouteWarps::count][model::num_experts];
+	uint32_t totals[qwen4::RouteWarps::count];
 };
 inline constexpr prims::Budget organ_moe_route_budget = {.threads = model::num_experts, .registers_per_thread = 64, .shared_bytes = sizeof(MoeRouteShared), .blocks_per_sm = 1};
 
@@ -209,18 +210,17 @@ __attribute__((device, always_inline)) inline void run_gdn_ab(PrefillGdnAbParams
 
 __attribute__((device, always_inline)) inline void run_moe_route_csr(PrefillMoeRouteParams const& params) {
 	auto& sh = prims::shared_layout<organ_moe_route_budget, MoeRouteShared>();
-	constexpr uint32_t warps = prims::warps(organ_moe_route_budget), k = model::top_k_experts;
+	constexpr uint32_t warps = qwen4::RouteWarps::count, k = model::top_k_experts;
 	static_assert(model::num_experts == 256 && k <= prims::sm86.warp_threads && warps <= model::max_verify_rows);
 	uint32_t const tid = prims::thread_in_block(), warp = prims::warp_in_block(), ln = prims::lane();
-	for (auto& counts : sh.cursor) { counts[tid] = 0U; }
-	prims::sync_block();
+	for (unsigned e = 0U; e < model::num_experts; e += prims::sm86.warp_threads) { sh.cursor[warp][e + ln] = 0U; }
+	prims::sync_warp();
 
 	// Contiguous warp intervals concatenate in token order. Each expert wins at most once per token.
 	uint32_t const first = params.sub_tokens * warp / warps, end = params.sub_tokens * (warp + 1U) / warps;
 	for (uint32_t tok = first; tok < end; ++tok) {
-		qwen4::moe_router_top8_softmax_warp(params.router_logits + static_cast<model::Count>(tok) * model::num_experts, ln, params.results->routes[static_cast<model::Count>(params.card)][warp],
-		    [&] __attribute__((always_inline)) (unsigned slot, unsigned eid, float w) {
-			    uint32_t const i = tok * k + slot;
+		qwen4::moe_router_top8_softmax_warp(params.router_logits + static_cast<model::Count>(tok) * model::num_experts, tok, params.results->routes[static_cast<model::Count>(params.card)][warp],
+		    [&] __attribute__((always_inline)) (unsigned i, unsigned eid, float w) {
 			    ++sh.cursor[warp][eid];
 			    sh.routes[i] = static_cast<uint8_t>(eid);
 			    params.top8_weights[i] = w;
@@ -229,20 +229,19 @@ __attribute__((device, always_inline)) inline void run_moe_route_csr(PrefillMoeR
 	}
 	prims::sync_block();
 
-	if (tid == 0U) {
-		uint32_t off = 0U, t_off = 0U;
-		for (uint32_t e = 0U;; ++e) {
-			params.csr_offsets[e] = off;
-			params.csr_tile_prefix[e] = t_off;
-			if (e == model::num_experts) { break; }
-			uint32_t const start = off;
-			for (auto& counts : sh.cursor) {
-				off += counts[e];
-				counts[e] = off - counts[e];
-			}
-			t_off += (off - start + moe_grouped_m_tile - 1U) / moe_grouped_m_tile;
-		}
+	uint32_t count = 0U, prior[warps];
+	for (unsigned w = 0U; w < warps; ++w) {
+		prior[w] = count;
+		count += sh.cursor[w][tid];
 	}
+	auto const [off, t_off, tiles] = qwen4::route_prefix<moe_grouped_m_tile>(count, sh.totals);
+	params.csr_offsets[tid] = off;
+	params.csr_tile_prefix[tid] = t_off;
+	if (tid == model::num_experts - 1) {
+		params.csr_offsets[model::num_experts] = off + count;
+		params.csr_tile_prefix[model::num_experts] = t_off + tiles;
+	}
+	for (unsigned w = 0U; w < warps; ++w) { sh.cursor[w][tid] = static_cast<uint16_t>(off + prior[w]); }
 	prims::sync_block();
 
 	for (uint32_t tok = first; tok < end; ++tok) {
@@ -253,9 +252,11 @@ __attribute__((device, always_inline)) inline void run_moe_route_csr(PrefillMoeR
 }
 
 __attribute__((device, always_inline)) inline void run_swiglu(PrefillSwigluParams const& params) {
-	qwen4::swiglu_range(params.gate_in_out, params.up_in, params.gate_in_out, params.total_elems / 8ULL,
-	                    static_cast<uint64_t>(prims::block()) * 256ULL + prims::thread_in_block(),
-	                    static_cast<uint64_t>(prims::grid_blocks()) * 256ULL);
+	constexpr model::Count threads = organ_light_budget.threads;
+	auto const reused = prims::policy<prims::Eviction::Last>();
+	for (auto i = prims::block() * threads + prims::thread_in_block(); i < params.total_elems / 8; i += prims::grid_blocks() * threads) {
+		qwen4::swiglu_chunk(params.gate_in_out, params.up_in, i, reused);
+	}
 }
 
 __attribute__((device, always_inline)) inline void run_moe_combine(PrefillMoeCombineParams const& params) {
