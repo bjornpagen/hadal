@@ -14,7 +14,7 @@ static_assert(radix_top_k == 512U && model::idx_q_heads == 4 && model::idx_head_
 
 struct alignas(128) RadixTop512Shared {
 	unsigned warp_hist[8][radix_bins], hist[radix_bins], warp_eq[8], warp_sel[8];
-	unsigned prefix, remaining, strict_above;
+	unsigned prefix, remaining;
 };
 
 #if defined(__CUDA_ARCH__)
@@ -48,7 +48,7 @@ select_top512_radix(RadixTop512Shared& sh, unsigned const* score_u32, unsigned t
 		for (unsigned g = tid; g < total_blocks; g += 256U) { emit(g, g); }
 		return total_blocks;
 	}
-	if (tid == 0U) { sh.prefix = 0U; sh.remaining = radix_top_k; sh.strict_above = 0U; }
+	if (tid == 0U) { sh.prefix = 0U; sh.remaining = radix_top_k; }
 	sync.sync();
 
 	unsigned const aligned_end = ((total_blocks + 255U) / 256U) * 256U;
@@ -86,14 +86,13 @@ select_top512_radix(RadixTop512Shared& sh, unsigned const* score_u32, unsigned t
 				if (acc_above + c >= sh.remaining) { chosen_bin = static_cast<unsigned>(b); break; }
 				acc_above += c;
 			}
-			sh.strict_above += acc_above;
 			sh.remaining -= acc_above;
 			sh.prefix = cur_prefix | (chosen_bin << shift);
 		}
 		sync.sync();
 	}
 
-	unsigned const tau = sh.prefix, tie_quota = radix_top_k - sh.strict_above;
+	unsigned const tau = sh.prefix, tie_quota = sh.remaining;
 	auto prefix_rank = [&] __attribute__((always_inline)) (bool flag, unsigned (&warp_counts)[8], unsigned base_offset,
 	                                                       unsigned& out_total) -> unsigned {
 		unsigned const mask = prims::ballot(flag), in_warp = static_cast<unsigned>(__builtin_popcount(mask & prims::lanes_below()));

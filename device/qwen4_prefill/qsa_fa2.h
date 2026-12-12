@@ -20,7 +20,6 @@ inline constexpr int q_rows = fa2_q_rows, kv_tile = fa2_kv_tile, head_dim = stat
 inline constexpr int q_heads = static_cast<int>(model::qsa_q_heads_per_card), total_warps = 8, p_stride = kv_tile + 8;
 inline constexpr uint32_t u_qr = static_cast<uint32_t>(q_rows), u_kvt = static_cast<uint32_t>(kv_tile), u_qh = static_cast<uint32_t>(q_heads),
                           u_tw = static_cast<uint32_t>(total_warps), u_ic = static_cast<uint32_t>(model::idx_compress_ratio);
-inline constexpr float qsa_scale_log2 = 0.0625F * prims::sfu::log2_e, neg_inf_score = -1.0e30F;
 
 static_assert(q_rows == 64 && kv_tile == 32 && head_dim == 256 && q_heads == 8 && u_ic == 4);
 
@@ -269,7 +268,7 @@ __attribute__((device, always_inline)) inline void run_dense_fa2(QsaFa2Params co
 
 		prims::Accumulator o_acc[16];
 		qwen4::zero_accs(o_acc);
-		float m_row[2] = {neg_inf_score, neg_inf_score}, l_row[2] = {0.0F, 0.0F};
+		float m_row[2] = {-prims::math::infinity, -prims::math::infinity}, l_row[2] = {0.0F, 0.0F};
 		if (prims::thread_in_block() == 0U) {
 			unsigned const nt = static_cast<unsigned>(qsa_fa2_budget.threads);
 			mbar(smem.k_barriers[0]).init(nt); mbar(smem.k_barriers[1]).init(nt); mbar(smem.v_barrier).init(nt);
@@ -315,24 +314,24 @@ __attribute__((device, always_inline)) inline void run_dense_fa2(QsaFa2Params co
 			for (int ri = 0; ri < 2; ++ri) {
 				int const row = ri == 0 ? r0 : (r0 + 8);
 				uint32_t const q_pos = params.pos0 + tok_base + static_cast<uint32_t>(row);
-				float vals[8], local_max = neg_inf_score, local_sum = 0.0F;
+				float vals[8], local_max = -prims::math::infinity, local_sum = 0.0F;
 #pragma unroll
 				for (model::Count tb = 0; tb < 4; ++tb) {
 					int const c0 = static_cast<int>(tb) * 8 + static_cast<int>(lane_t) * 2;
 					uint32_t const kp0 = kv_start + static_cast<uint32_t>(c0);
-					vals[2 * tb] = (kp0 <= q_pos && kp0 < params.kv_len) ? smem.dense.s_scores[row][c0] * qsa_scale_log2 : neg_inf_score;
-					vals[2 * tb + 1] = (kp0 + 1U <= q_pos && kp0 + 1U < params.kv_len) ? smem.dense.s_scores[row][c0 + 1] * qsa_scale_log2 : neg_inf_score;
+					vals[2 * tb] = (kp0 <= q_pos && kp0 < params.kv_len) ? smem.dense.s_scores[row][c0] * TrunkPool::qk_scale_log2 : -prims::math::infinity;
+					vals[2 * tb + 1] = (kp0 + 1U <= q_pos && kp0 + 1U < params.kv_len) ? smem.dense.s_scores[row][c0 + 1] * TrunkPool::qk_scale_log2 : -prims::math::infinity;
 					local_max = __builtin_fmaxf(local_max, __builtin_fmaxf(vals[2 * tb], vals[2 * tb + 1]));
 				}
-				float const m_new = __builtin_fmaxf(m_row[ri], qwen4::quad_max(local_max)), rescale = prims::sfu::ex2_approx(m_row[ri] - m_new);
+				float const m_new = __builtin_fmaxf(m_row[ri], qwen4::quad_max(local_max)), rescale = prims::sfu::attention_mass(m_row[ri], m_new);
 				l_row[ri] *= rescale;
 #pragma unroll
 				for (int db = 0; db < 16; ++db) { o_acc[db].reg[ri == 0 ? 0 : 2] *= rescale; o_acc[db].reg[ri == 0 ? 1 : 3] *= rescale; }
 #pragma unroll
 				for (model::Count tb = 0; tb < 4; ++tb) {
 					int const c0 = static_cast<int>(tb) * 8 + static_cast<int>(lane_t) * 2;
-					float const p0 = vals[2 * tb] > (neg_inf_score * 0.5F) ? prims::sfu::ex2_approx(vals[2 * tb] - m_new) : 0.0F;
-					float const p1 = vals[2 * tb + 1] > (neg_inf_score * 0.5F) ? prims::sfu::ex2_approx(vals[2 * tb + 1] - m_new) : 0.0F;
+					float const p0 = prims::sfu::attention_mass(vals[2 * tb], m_new);
+					float const p1 = prims::sfu::attention_mass(vals[2 * tb + 1], m_new);
 					local_sum += p0 + p1;
 					if (d_half == 0U) { smem.dense.p_bf16[row][c0] = prims::round_to_bf16(p0); smem.dense.p_bf16[row][c0 + 1] = prims::round_to_bf16(p1); }
 				}
@@ -395,7 +394,7 @@ __attribute__((device, always_inline)) inline void run_sparse_fa2(QsaFa2Params c
 		uint32_t const tail_start = num_complete * u_ic, blk_tokens = n_blks * u_ic, total_sel = blk_tokens + (q_pos - tail_start) + 1U;
 		uint32_t const num_tiles = (total_sel + u_kvt - 1U) / u_kvt;
 		load_norm_rope_q_to_swiz<QRowPad::ZeroPlus8>(params, smem.sparse.q_rows_buf, tok, warp, static_cast<int>(warp), lane_id);
-		if (lane_id == 0U) { smem.sparse.row_m[warp] = neg_inf_score; smem.sparse.row_l[warp] = 0.0F; }
+		if (lane_id == 0U) { smem.sparse.row_m[warp] = -prims::math::infinity; smem.sparse.row_l[warp] = 0.0F; }
 		prims::Accumulator o_acc[4];
 		qwen4::zero_accs(o_acc);
 		all_sync.sync();
@@ -423,9 +422,9 @@ __attribute__((device, always_inline)) inline void run_sparse_fa2(QsaFa2Params c
 #pragma unroll
 			for (int p = 0; p < total_warps; ++p) { score_sum += smem.sparse.s_partials[p][warp][lane_id]; }
 			bool const tok_valid = (tile_tok_base + lane_id) < total_sel;
-			float const s_scaled = tok_valid ? (score_sum * qsa_scale_log2) : neg_inf_score;
+			float const s_scaled = tok_valid ? (score_sum * TrunkPool::qk_scale_log2) : -prims::math::infinity;
 			float const m_old = smem.sparse.row_m[warp], m_new = __builtin_fmaxf(m_old, prims::warp_max(s_scaled));
-			float const rescale = prims::sfu::ex2_approx(m_old - m_new), p_val = tok_valid ? prims::sfu::ex2_approx(s_scaled - m_new) : 0.0F;
+			float const rescale = prims::sfu::attention_mass(m_old, m_new), p_val = prims::sfu::attention_mass(s_scaled, m_new);
 			float const tile_sum = prims::warp_sum(p_val);
 			smem.sparse.p_row[warp][lane_id] = prims::round_to_bf16(p_val);
 			smem.sparse.p_row[warp + 8U][lane_id] = {.bits = 0U};

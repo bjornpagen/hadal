@@ -129,12 +129,12 @@ __attribute__((device, always_inline)) inline void run_qsa_layer(MegaExec& exec,
 	{
 		struct FlashDecodeShared {
 			alignas(128) unsigned char q_tile[4][QsaTile16x64::bytes], k_tile[4][QsaTile16x64::bytes], v_tile[4][QsaTile16x64::bytes];
-			alignas(128) unsigned char p_tile[QsaTile16x64::bytes];
+			// The extra chunk separates the two half-row stores by four banks. Each plane reads as one warp.
+			prims::Chunk p[2][model::qsa_q_heads_per_card + 1];
 			float s_logits[8][16], m_state[8], l_state[8], alpha[8];
 			unsigned token_pos[16];
 		};
 		auto& sh = arena_as<FlashDecodeShared>(*exec.smem);
-		constexpr float qk_scale_log2 = 0.0625F * prims::sfu::log2_e;
 		unsigned const total_splits = params.active_rows * static_cast<unsigned>(qsa_kv_splits);
 
 		for (unsigned work = exec.cta; work < total_splits; work += static_cast<unsigned>(persistent_ctas)) {
@@ -147,7 +147,7 @@ __attribute__((device, always_inline)) inline void run_qsa_layer(MegaExec& exec,
 			unsigned const split_chunk = (total_sel_tokens + static_cast<unsigned>(qsa_kv_splits) - 1U) / static_cast<unsigned>(qsa_kv_splits);
 			unsigned const tok_begin = split * split_chunk, tok_end = tok_begin + split_chunk < total_sel_tokens ? tok_begin + split_chunk : total_sel_tokens;
 
-			if (exec.tid < static_cast<unsigned>(model::qsa_q_heads_per_card)) { sh.m_state[exec.tid] = -__builtin_inff(); sh.l_state[exec.tid] = 0.0F; }
+			if (exec.tid < static_cast<unsigned>(model::qsa_q_heads_per_card)) { sh.m_state[exec.tid] = -prims::math::infinity; sh.l_state[exec.tid] = 0.0F; }
 			prims::Accumulator o_reg[4];
 			qwen4::zero_accs(o_reg);
 			model::Count const q_row_base = static_cast<model::Count>(row) * (2 * model::qsa_q_heads_per_card * model::qsa_head_dim);
@@ -197,39 +197,31 @@ __attribute__((device, always_inline)) inline void run_qsa_layer(MegaExec& exec,
 						}
 					}
 					unsigned const g = exec.lane / 4U, t = exec.lane % 4U;
-					sh.s_logits[g][2U * t] = (2U * t) < tile_len ? s0.reg[0] * qk_scale_log2 : -__builtin_inff();
-					sh.s_logits[g][2U * t + 1U] = (2U * t + 1U) < tile_len ? s0.reg[1] * qk_scale_log2 : -__builtin_inff();
-					sh.s_logits[g][8U + 2U * t] = (8U + 2U * t) < tile_len ? s1.reg[0] * qk_scale_log2 : -__builtin_inff();
-					sh.s_logits[g][8U + 2U * t + 1U] = (8U + 2U * t + 1U) < tile_len ? s1.reg[1] * qk_scale_log2 : -__builtin_inff();
+					sh.s_logits[g][2U * t] = s0.reg[0];
+					sh.s_logits[g][2U * t + 1U] = s0.reg[1];
+					sh.s_logits[g][8U + 2U * t] = s1.reg[0];
+					sh.s_logits[g][8U + 2U * t + 1U] = s1.reg[1];
 				}
 				exec.sync_cta();
 
 				{
 					unsigned const qh = exec.warp;
-					float const s_val = exec.lane < 16U ? sh.s_logits[qh][exec.lane] : -__builtin_inff();
+					float const s_val = exec.lane < tile_len ? sh.s_logits[qh][exec.lane] * TrunkPool::qk_scale_log2 : -prims::math::infinity;
 					float const m_old = sh.m_state[qh], m_new = __builtin_fmaxf(m_old, prims::warp_max(s_val));
-					float const alpha = m_old == -__builtin_inff() ? 0.0F : prims::sfu::ex2_approx(m_old - m_new);
-					float const p_val = exec.lane < tile_len ? prims::sfu::ex2_approx(s_val - m_new) : 0.0F;
+					float const alpha = prims::sfu::attention_mass(m_old, m_new);
+					float const p_val = prims::sfu::attention_mass(s_val, m_new);
 					float const tile_sum = prims::warp_sum(p_val);
 					if (exec.lane == 0U) { sh.alpha[qh] = alpha; sh.m_state[qh] = m_new; sh.l_state[qh] = __builtin_fmaf(sh.l_state[qh], alpha, tile_sum); }
 					unsigned const p_odd = prims::exchange(__builtin_bit_cast(unsigned, p_val), 1U);
 					if (exec.lane < 16U && (exec.lane & 1U) == 0U) {
-						sh.s_logits[qh][exec.lane / 2U] = __builtin_bit_cast(float, prims::pack_bf16x2(p_val, __builtin_bit_cast(float, p_odd)).bits);
-					}
-					prims::sync_warp();
-					if (exec.lane < 2U) {
-						prims::Chunk p_chunk{};
-#pragma unroll
-						for (unsigned wi = 0U; wi < 4U; ++wi) { p_chunk.word[wi] = __builtin_bit_cast(unsigned, sh.s_logits[qh][exec.lane * 4U + wi]); }
-						prims::store_shared(prims::shared_address(sh.p_tile + QsaTile16x64::offset(static_cast<int>(qh), static_cast<int>(exec.lane))), p_chunk);
-						prims::store_shared(prims::shared_address(sh.p_tile + QsaTile16x64::offset(static_cast<int>(qh + 8U), static_cast<int>(exec.lane))), prims::Chunk{.word = {0U, 0U, 0U, 0U}});
+						sh.p[exec.lane / 8U][qh].word[(exec.lane % 8U) / 2U] = prims::pack_bf16x2(p_val, __builtin_bit_cast(float, p_odd)).bits;
 					}
 				}
 				exec.sync_cta();
 
 				{
-					prims::AFragment const p_frag = prims::ldmatrix_a<QsaTile16x64, prims::fragment::Transpose::Plain>(prims::shared_address(sh.p_tile), 0, 0, exec.lane);
-					unsigned const g = exec.lane / 4U;
+					unsigned const g = exec.lane / 4U, t = exec.lane % 4U;
+					prims::AFragment const p_frag = {.reg = {sh.p[0][g].word[t], 0U, sh.p[1][g].word[t], 0U}};
 					float const alpha_g = sh.alpha[g];
 #pragma unroll
 					for (unsigned local_nt = 0U; local_nt < 4U; ++local_nt) {

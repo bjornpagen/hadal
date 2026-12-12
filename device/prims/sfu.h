@@ -107,6 +107,18 @@ static_assert(available(isa::sfu), "SFU primitives require isa::sfu");
 }
 #endif
 
+// An empty tile shifts by zero so every masked score stays at negative infinity.
+[[nodiscard]] ENGINE_SFU_QUAL auto attention_mass(float score, float maximum) -> float {
+	float const origin = maximum == -math::infinity ? 0.0F : maximum;
+#if defined(__CUDA_ARCH__)
+	// PTX 7.0+, sm_80+. Fusing the scale into this subtraction would shift the rounded peak away from zero.
+	asm("sub.rn.f32 %0, %0, %1;" : "+f"(score) : "f"(origin));
+#else
+	score -= origin;
+#endif
+	return ex2_approx(score);
+}
+
 /** Fast e^x via hardware SFU `ex2_approx(x * log2_e)`. */
 [[nodiscard]] ENGINE_SFU_QUAL auto fast_exp(float x) -> float {
 	return ex2_approx(x * log2_e);

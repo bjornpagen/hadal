@@ -27,7 +27,6 @@ inline constexpr Count df2_sel_topk = model::df2_sel_topk;
 inline constexpr Count df2_tap_dim = model::df2_layers * model::hidden;
 inline constexpr Count df2_split_k_splits = 32U;
 inline constexpr Count df2_keys_per_split = model::df2_window / df2_split_k_splits;
-inline constexpr float neg_inf_score = -1.0e30F;
 
 static_assert(model::df2_layers == 5U && model::df2_block_size == 8U && df2_mask_slots == 7U && model::df2_taps_are_valid());
 static_assert((model::df2_window & (model::df2_window - 1U)) == 0U && model::df2_window == 2048U && df2_keys_per_split == 64U);

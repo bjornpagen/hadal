@@ -90,14 +90,13 @@ moe_combine_token_chunk(prims::Bf16 const* sub_in_row, prims::Chunk sg_w, prims:
 template<unsigned NumSplits, class GetMaxFn, class GetSumFn, class GetAccFn>
 [[nodiscard]] __attribute__((device, always_inline)) inline auto
 split_kv_online_merge(GetMaxFn&& get_max, GetSumFn&& get_sum, GetAccFn&& get_acc) -> float {
-	float m_global = -__builtin_inff(), l_global = 0.0F, o_merged = 0.0F;
+	float m_global = -prims::math::infinity, l_global = 0.0F, o_merged = 0.0F;
 #pragma unroll
 	for (unsigned s = 0U; s < NumSplits; ++s) { m_global = __builtin_fmaxf(m_global, get_max(s)); }
 #pragma unroll
 	for (unsigned s = 0U; s < NumSplits; ++s) {
-		float const sum_e = get_sum(s);
-		float const w_s = sum_e > 0.0F ? prims::sfu::ex2_approx(get_max(s) - m_global) : 0.0F;
-		l_global = __builtin_fmaf(sum_e, w_s, l_global);
+		float const w_s = prims::sfu::attention_mass(get_max(s), m_global);
+		l_global = __builtin_fmaf(get_sum(s), w_s, l_global);
 		o_merged = __builtin_fmaf(get_acc(s), w_s, o_merged);
 	}
 	return l_global > 0.0F ? o_merged * prims::sfu::rcp_approx(l_global) : 0.0F;

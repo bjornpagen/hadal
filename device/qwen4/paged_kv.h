@@ -13,6 +13,7 @@ struct alignas(prims::Chunk) IndexerQuery {
 
 struct TrunkPool {
 	static constexpr Count num_layers = model::qsa_layers, head_dim = model::qsa_head_dim, idx_head_dim = model::idx_head_dim;
+	static constexpr float qk_scale_log2 = 0.0625F * prims::sfu::log2_e;
 	static constexpr Count idx_compress = model::idx_compress_ratio, block_tokens = model::kv_block_tokens, sub_blocks_per_page = block_tokens / idx_compress;
 
 	// Full prefill tiles need a valid tail address for padding. Decode excludes padding before expanding a split.

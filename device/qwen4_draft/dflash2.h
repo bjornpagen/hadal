@@ -217,7 +217,7 @@ df2_splitk_block_attention(Dflash2DraftShared& smem, prims::Bf16 const* q_global
 		unsigned const q_row_base = Df2Consumers::rank(warp) * 16U, g = ln >> 2U, t = ln & 3U;
 		prims::Accumulator o_acc[16];
 		qwen4::zero_accs(o_acc);
-		float row_max_top = neg_inf_score, row_max_bot = neg_inf_score, row_sum_top = 0.0F, row_sum_bot = 0.0F;
+		float row_max_top = -prims::math::infinity, row_max_bot = -prims::math::infinity, row_sum_top = 0.0F, row_sum_bot = 0.0F;
 		for (unsigned tile = 0U; tile < num_tiles; ++tile) {
 			auto rt = ring.acquire_read(prims::move(ac_cur), prims::block_backoff);
 			prims::SharedAddress const k_base = prims::shared_address(smem.k_stage[rt.stage()]), v_base = prims::shared_address(smem.v_stage[rt.stage()]);
@@ -231,26 +231,24 @@ df2_splitk_block_attention(Dflash2DraftShared& smem, prims::Bf16 const* q_global
 				    k_base, 0, static_cast<int>(ds * 16U), ln);
 				prims::mma(s_acc, qf, km);
 			}
-			auto mask_score = [&] __attribute__((always_inline)) (float raw, unsigned q_tok, unsigned k_col) -> float {
-				if (is_block_tile) { return (k_col <= q_tok) ? (raw * attn_scale_log2) : neg_inf_score; }
-				return (split_key_start + tile * 8U + k_col) < valid_ring ? (raw * attn_scale_log2) : neg_inf_score;
+			// The two MMA rows belong to adjacent heads at the same token in the eight-token causal block.
+			auto score = [&] __attribute__((always_inline)) (unsigned i) {
+				unsigned const key = 2U * t + (i & 1U);
+				bool const live = is_block_tile ? key <= g : split_key_start + tile * 8U + key < valid_ring;
+				return live ? s_acc.reg[i] * attn_scale_log2 : -prims::math::infinity;
 			};
-			unsigned const tok_top = (q_row_base + g) & 7U, tok_bot = (q_row_base + g + 8U) & 7U;
-			float const s0 = mask_score(s_acc.reg[0], tok_top, 2U * t), s1 = mask_score(s_acc.reg[1], tok_top, 2U * t + 1U);
-			float const s2 = mask_score(s_acc.reg[2], tok_bot, 2U * t), s3 = mask_score(s_acc.reg[3], tok_bot, 2U * t + 1U);
+			float const s0 = score(0), s1 = score(1), s2 = score(2), s3 = score(3);
 			float const new_max_top = __builtin_fmaxf(row_max_top, qwen4::quad_max(__builtin_fmaxf(s0, s1)));
 			float const new_max_bot = __builtin_fmaxf(row_max_bot, qwen4::quad_max(__builtin_fmaxf(s2, s3)));
-			float const alpha_top = row_max_top > neg_inf_score * 0.5F ? prims::sfu::ex2_approx(row_max_top - new_max_top) : 0.0F;
-			float const alpha_bot = row_max_bot > neg_inf_score * 0.5F ? prims::sfu::ex2_approx(row_max_bot - new_max_bot) : 0.0F;
+			float const alpha_top = prims::sfu::attention_mass(row_max_top, new_max_top);
+			float const alpha_bot = prims::sfu::attention_mass(row_max_bot, new_max_bot);
 #pragma unroll
 			for (int d = 0; d < 16; ++d) {
 				o_acc[d].reg[0] *= alpha_top; o_acc[d].reg[1] *= alpha_top;
 				o_acc[d].reg[2] *= alpha_bot; o_acc[d].reg[3] *= alpha_bot;
 			}
-			auto exp_if = [&] __attribute__((always_inline)) (float s, float m) -> float {
-				return s > neg_inf_score * 0.5F ? prims::sfu::ex2_approx(s - m) : 0.0F;
-			};
-			float const p0 = exp_if(s0, new_max_top), p1 = exp_if(s1, new_max_top), p2 = exp_if(s2, new_max_bot), p3 = exp_if(s3, new_max_bot);
+			float const p0 = prims::sfu::attention_mass(s0, new_max_top), p1 = prims::sfu::attention_mass(s1, new_max_top);
+			float const p2 = prims::sfu::attention_mass(s2, new_max_bot), p3 = prims::sfu::attention_mass(s3, new_max_bot);
 			row_sum_top = row_sum_top * alpha_top + qwen4::quad_sum(p0 + p1); row_max_top = new_max_top;
 			row_sum_bot = row_sum_bot * alpha_bot + qwen4::quad_sum(p2 + p3); row_max_bot = new_max_bot;
 
@@ -264,10 +262,9 @@ df2_splitk_block_attention(Dflash2DraftShared& smem, prims::Bf16 const* q_global
 			ac_cur = ring.release_drained_warp(prims::move(rt), ln);
 		}
 
-		Count const out_top = (static_cast<Count>(split) * model::df2_block_size + ((q_row_base + g) & 7U)) * model::df2_q_heads +
-		                      static_cast<Count>(kv_h) * df2_gqa_group + ((q_row_base + g) >> 3U);
-		Count const out_bot = (static_cast<Count>(split) * model::df2_block_size + ((q_row_base + g + 8U) & 7U)) * model::df2_q_heads +
-		                      static_cast<Count>(kv_h) * df2_gqa_group + ((q_row_base + g + 8U) >> 3U);
+		Count const out_top = (static_cast<Count>(split) * model::df2_block_size + g) * model::df2_q_heads +
+		                      static_cast<Count>(kv_h) * df2_gqa_group + (q_row_base >> 3U);
+		Count const out_bot = out_top + 1U;
 		if (t == 0U) {
 			split_lse[out_top * 2U] = row_max_top; split_lse[out_top * 2U + 1U] = row_sum_top;
 			split_lse[out_bot * 2U] = row_max_bot; split_lse[out_bot * 2U + 1U] = row_sum_bot;
