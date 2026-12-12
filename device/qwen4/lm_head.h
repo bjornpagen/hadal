@@ -199,7 +199,7 @@ warp_token_allowed(unsigned const* grammar_mask, unsigned local_row, unsigned gl
 	return ((prims::broadcast(raw, 0U) >> (local_row & 31U)) & 1U) != 0U;
 }
 
-/** Exact FP64 activation L1 and L2 norms over `h_smem[0..2047]` across 8 warps (deterministic warp order). */
+/** FP64 activation norms over the hidden row in deterministic warp order. */
 template<class ActElem, SyncPolicy Sync>
 __attribute__((device, always_inline)) inline void
 compute_act_norms_f64(ActElem const* h_smem, double* warp_l1, double* warp_l2, unsigned tid, unsigned warp, unsigned lane, Sync& sync,
@@ -213,19 +213,11 @@ compute_act_norms_f64(ActElem const* h_smem, double* warp_l1, double* warp_l2, u
 	double const wl1 = warp_sum_f64(l1_part), wl2 = warp_sum_f64(l2_part);
 	if (lane == 0U) { warp_l1[warp] = wl1; warp_l2[warp] = wl2; }
 	sync.sync();
-	double l1_tot = 0.0, l2_tot = 0.0;
+	out_l1 = out_l2 = 0.0;
 #pragma unroll
-	for (unsigned w = 0U; w < 8U; ++w) { l1_tot += warp_l1[w]; l2_tot += warp_l2[w]; }
+	for (unsigned w = 0U; w < 8U; ++w) { out_l1 += warp_l1[w]; out_l2 += warp_l2[w]; }
 	sync.sync();
-	out_l1 = l1_tot;
-	double l2 = 0.0;
-	if (l2_tot > 0.0) {
-		double r = static_cast<double>(prims::sfu::rsqrt_approx(static_cast<float>(l2_tot)));
-		r *= 1.5 - 0.5 * l2_tot * r * r;
-		r *= 1.5 - 0.5 * l2_tot * r * r;
-		l2 = l2_tot * r;
-	}
-	out_l2 = l2;
+	out_l2 = __builtin_sqrt(out_l2);
 }
 
 /** Sound FP64 Higham + Cauchy-Schwarz/Holder upper bound from Plane-0 `hi4` dot `total_qsum` and row metadata. */
@@ -235,10 +227,12 @@ compute_sound_screen_bounds(float total_qsum, LmHeadRowMeta const& meta, double 
 	constexpr double f32_u = 0x1p-24, n_u = static_cast<double>(model::hidden + 4) * f32_u, gamma_n = n_u / (1.0 - n_u);
 	double const raw = static_cast<double>(total_qsum) * static_cast<double>(meta.scale);
 	double const l2_b = norm_l2 * static_cast<double>(meta.l2_err), l1_b = norm_l1 * static_cast<double>(meta.max_err);
-	double const fp_slack = (2.0 * gamma_n * norm_l2 * (static_cast<double>(meta.row_l2) + static_cast<double>(meta.l2_err))) +
-	                        (4.0 * f32_u * (raw < 0.0 ? -raw : raw));
+	double const fp_slack = 2.0 * gamma_n * norm_l2 * (static_cast<double>(meta.row_l2) + static_cast<double>(meta.l2_err)) +
+	                        4.0 * f32_u * __builtin_fabs(raw) + model::hidden * 0x1p-149;
 	out_approx = static_cast<float>(raw) - penalty;
-	out_upper = static_cast<float>((raw + (l2_b < l1_b ? l2_b : l1_b) + fp_slack) * (1.0 + 2.0 * f32_u) + 1e-6) - penalty;
+	out_upper = prims::sfu::narrow_up(raw + (l2_b < l1_b ? l2_b : l1_b) + fp_slack) - penalty;
+	// An overflowing hi4 dot can hide a finite exact score. Keep such a row eligible even in a partial seed list.
+	if (!__builtin_isfinite(out_approx) || !__builtin_isfinite(out_upper)) { out_approx = out_upper = __builtin_inff(); }
 }
 
 template<unsigned TopK, class Cand, class RanksBefore>

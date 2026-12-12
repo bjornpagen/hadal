@@ -24,6 +24,13 @@ static_assert(ptx_isa >= 70, "SFU primitives require PTX ISA >= 7.0");
 static_assert(sm >= 80, "SFU primitives require sm_80 or newer");
 static_assert(available(isa::sfu), "SFU primitives require isa::sfu");
 
+// PTX 7.0+, sm_80+. A plain cast can round a negative or positive screening bound below its exact value.
+[[nodiscard]] __attribute__((device)) inline auto narrow_up(double value) -> float {
+	float out;
+	asm("cvt.rp.f32.f64 %0, %1;" : "=f"(out) : "d"(value));
+	return out;
+}
+
 /** Hardware SFU 2^x with subnormal flush-to-zero (`ex2.approx.ftz.f32`). */
 [[nodiscard]] __attribute__((device)) inline auto ex2_approx(float x) -> float {
 	float out = 0.0F;

@@ -46,7 +46,6 @@ select_top512_radix(RadixTop512Shared& sh, unsigned const* score_u32, unsigned t
 	auto const once = prims::policy<prims::Eviction::First>();
 	if (total_blocks <= radix_top_k) {
 		for (unsigned g = tid; g < total_blocks; g += 256U) { emit(g, g); }
-		sync.sync();
 		return total_blocks;
 	}
 	if (tid == 0U) { sh.prefix = 0U; sh.remaining = radix_top_k; sh.strict_above = 0U; }
@@ -69,7 +68,8 @@ select_top512_radix(RadixTop512Shared& sh, unsigned const* score_u32, unsigned t
 			for (unsigned pending = prims::ballot(valid); pending != 0U; pending = prims::ballot(valid)) {
 				unsigned const leader = static_cast<unsigned>(__builtin_ctz(pending));
 				unsigned const leader_bin = prims::broadcast(bin, leader), same = prims::ballot(valid && bin == leader_bin);
-				if (lane == leader) { sh.warp_hist[warp][leader_bin] += static_cast<unsigned>(__builtin_popcount(same)); }
+				// A bin's leader can change between batches. Its initializing lane owns every update, even in a partial batch.
+				if (lane == (leader_bin & 31U)) { sh.warp_hist[warp][leader_bin] += static_cast<unsigned>(__builtin_popcount(same)); }
 				if (valid && bin == leader_bin) { valid = false; }
 			}
 		}

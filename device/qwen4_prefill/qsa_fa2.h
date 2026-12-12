@@ -61,7 +61,6 @@ struct SparseShared {
 	alignas(128) float s_partials[total_warps][q_heads][kv_tile];
 	alignas(128) prims::Bf16 p_row[16][p_stride];
 	alignas(16) float row_m[q_heads], row_l[q_heads], row_rescale[q_heads];
-	alignas(16) uint32_t num_selected;
 };
 
 struct QsaFa2Shared {
@@ -443,20 +442,19 @@ __attribute__((device, always_inline)) inline void run_sparse_fa2(QsaFa2Params c
 	                           v_addr = prims::shared_address(smem.sparse.attn.v_tile.bytes);
 
 	for (uint32_t tok = cta; tok < params.chunk_tokens; tok += n_ctas) {
-		uint32_t const q_pos = params.pos0 + tok;
-		if (warp < static_cast<uint32_t>(idx_q_heads)) {
-			uint64_t const q_idx_base = (static_cast<uint64_t>(tok) * 5U + warp) * u_id;
-			float qv[4];
-#pragma unroll
-			for (int e = 0; e < 4; ++e) { qv[e] = prims::widen(params.idx_qk_in[q_idx_base + lane_id + static_cast<uint64_t>(e) * 32ULL]); }
-			qwen4::head_rmsnorm_rope_warp<128U, 32U, model::NormScale::OnePlusWeight, qwen4::RopeLayout::StridedInReg>(qv, params.idx_q_norm_weight, q_pos, lane_id);
-#pragma unroll
-			for (int e = 0; e < 4; ++e) { smem.sparse.radix.q_idx[warp][lane_id + static_cast<uint32_t>(e) * 32U] = qv[e]; }
-		}
-		all_sync.sync();
-
-		uint32_t const num_complete = q_pos / u_ic;
+		uint32_t const q_pos = params.pos0 + tok, num_complete = q_pos / u_ic;
+		// Short prefixes of a sparse chunk keep every completed group, so they need no indexer scores.
 		if (num_complete > u_ib) {
+			if (warp < static_cast<uint32_t>(idx_q_heads)) {
+				uint64_t const q_idx_base = (static_cast<uint64_t>(tok) * 5U + warp) * u_id;
+				float qv[4];
+#pragma unroll
+				for (int e = 0; e < 4; ++e) { qv[e] = prims::widen(params.idx_qk_in[q_idx_base + lane_id + static_cast<uint64_t>(e) * 32ULL]); }
+				qwen4::head_rmsnorm_rope_warp<128U, 32U, model::NormScale::OnePlusWeight, qwen4::RopeLayout::StridedInReg>(qv, params.idx_q_norm_weight, q_pos, lane_id);
+#pragma unroll
+				for (int e = 0; e < 4; ++e) { smem.sparse.radix.q_idx[warp][lane_id + static_cast<uint32_t>(e) * 32U] = qv[e]; }
+			}
+			all_sync.sync();
 			for (uint32_t blk = warp; blk < num_complete; blk += u_tw) {
 				uint32_t const phys_blk = params.block_tables[static_cast<model::Count>(params.slot) * model::kv_table_blocks + (blk >> 4U)];
 				uint32_t const sb = qwen4::score_indexer_block_warp(
@@ -468,7 +466,6 @@ __attribute__((device, always_inline)) inline void run_sparse_fa2(QsaFa2Params c
 		uint32_t const n_blks = qwen4::select_top512_radix(
 		    smem.sparse.radix.radix, cta_scores, num_complete, tid, warp, lane_id, all_sync,
 		    [&] __attribute__((always_inline)) (unsigned out_idx, unsigned blk_id) { smem.sparse.selected_blocks[out_idx] = blk_id; });
-		if (tid == 0U) { smem.sparse.num_selected = n_blks; }
 		all_sync.sync();
 
 		uint32_t const tail_start = num_complete * u_ic, blk_tokens = n_blks * u_ic, total_sel = blk_tokens + (q_pos - tail_start) + 1U;
