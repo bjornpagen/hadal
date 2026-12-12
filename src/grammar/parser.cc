@@ -229,11 +229,12 @@ private:
 	Exhaustion exhaustion_ = Exhaustion::Within;
 };
 
-/** Generation-stamped flat open-addressed uint64 set: O(1) clear and zero steady-state allocations. */
+/** Earley item and failed-suffix sets reuse their slots without clearing a previous path's high-water mark. */
+template<std::regular K, std::invocable<K> auto Hash>
 class SeenSet {
-public:
-	SeenSet() : slots_(64, {.key = 0, .stamp = 0}) {}
+	struct Slot { K key; std::uint32_t stamp; };
 
+public:
 	auto clear() noexcept -> void {
 		if (++generation_ == 0) {
 			for (auto& slot : slots_) { slot.stamp = 0; }
@@ -242,10 +243,21 @@ public:
 		count_ = 0;
 	}
 
-	[[nodiscard]] auto insert(std::uint64_t key) -> bool {
-		if ((count_ + 1) * 2 >= slots_.size()) { grow(); }
+	[[nodiscard]] auto insert(K key) -> bool {
+		if ((count_ + 1) * 2 >= slots_.size()) {
+			auto const old = std::exchange(slots_, std::vector<Slot>(std::max(64UZ, slots_.size() * 2)));
+			count_ = 0;
+			for (auto const& slot : old) {
+				if (slot.stamp == generation_) { std::ignore = place(slot.key); }
+			}
+		}
+		return place(key);
+	}
+
+private:
+	[[nodiscard]] auto place(K key) -> bool {
 		auto const mask = slots_.size() - 1;
-		auto idx = static_cast<std::size_t>(core::splitmix64(key)) & mask;
+		auto idx = Hash(key) & mask;
 		while (slots_[idx].stamp == generation_) {
 			if (slots_[idx].key == key) { return false; }
 			idx = (idx + 1) & mask;
@@ -255,23 +267,8 @@ public:
 		return true;
 	}
 
-private:
-	struct Slot { std::uint64_t key; std::uint64_t stamp; };
-
-	auto grow() -> void {
-		auto next = std::vector<Slot>(slots_.size() * 2, {.key = 0, .stamp = 0});
-		auto const mask = next.size() - 1;
-		for (auto const& slot : slots_) {
-			if (slot.stamp != generation_) { continue; }
-			auto idx = static_cast<std::size_t>(core::splitmix64(slot.key)) & mask;
-			while (next[idx].stamp == generation_) { idx = (idx + 1) & mask; }
-			next[idx] = slot;
-		}
-		slots_ = std::move(next);
-	}
-
 	std::vector<Slot> slots_;
-	std::uint64_t generation_ = 1;
+	std::uint32_t generation_ = 1;
 	std::size_t count_ = 0;
 };
 
@@ -300,16 +297,18 @@ struct Row {
 	ScanKey key;
 };
 
-export inline constexpr std::size_t max_rollback_bytes = 64;
 export inline constexpr std::size_t max_row_items = std::size_t{1} << 16U;
 
-struct AcceptPoint { LexerState lexer; std::uint32_t units; [[nodiscard]] constexpr auto operator==(AcceptPoint const&) const -> bool = default; };
-
-struct RollbackTail {
-	std::optional<AcceptPoint> accept;
-	std::uint8_t length;
-	[[nodiscard]] constexpr auto operator==(RollbackTail const&) const -> bool = default;
+struct LexerPoint {
+	LexerState lexer;
+	std::uint32_t units;
+	std::uint32_t end;
+	[[nodiscard]] constexpr auto operator==(LexerPoint const&) const -> bool = default;
 };
+
+[[nodiscard]] constexpr auto point_hash(LexerPoint p) -> std::size_t {
+	return core::splitmix64((std::uint64_t{p.lexer} << 32U) | p.end) ^ core::splitmix64(p.units);
+}
 
 export struct Position {
 	LexerState lexer;
@@ -317,44 +316,44 @@ export struct Position {
 	Boundary boundary;
 	std::uint32_t units;
 	std::uint32_t byte_offset;
-	RollbackTail rollback;
+	std::optional<LexerPoint> accept;
 	[[nodiscard]] constexpr auto operator==(Position const&) const -> bool = default;
 };
 
 static_assert(std::is_trivially_copyable_v<Position>, "Position stays trivially copyable for trie walks and rollback");
 
-/** Incremental byte-by-byte Earley parser with Leo right-recursion compression and bounded lexer rollback. */
+/** Incremental byte-by-byte Earley parser with Leo right-recursion compression and iterative longest-match replay. */
 class Parser {
 public:
 	explicit Parser(Grammar const& grammar) : predicted_(grammar.nonterminal_count(), 0), scanned_(grammar.lexeme_count(), 0) {}
 
 	[[nodiscard]] auto begin(Grammar const& grammar) -> Position {
-		rows_.clear(); items_.clear(); waits_.clear(); leos_.clear(); scanned_lexemes_.clear();
+		truncate(0);
 		peak_row_items_ = 0;
 		return between(compute(grammar, std::nullopt, {.lexer = dead_lexer, .scan = Scan::Greedy}, {}, std::nullopt, 0), 0);
 	}
 
 	[[nodiscard]] auto advance(Grammar const& grammar, Position const& from, std::uint8_t byte,
 	                           std::ranges::random_access_range auto const& input) -> std::optional<Position> {
-		auto [next, tick] = lexer_.step_tick(grammar, from.lexer, byte);
-		if (next == dead_lexer && from.boundary == Boundary::Between) { return std::nullopt; }
+		auto const step = lexer_.step_tick(grammar, from.lexer, byte);
+		if (step.state != dead_lexer) { return consume(grammar, from, step); }
+		// Any shorter split must consume this byte from a lexer reached at the committed end.
+		if (frontier_.origin == from && std::ranges::none_of(frontier_.states, [&](LexerState state) {
+			    return lexer_.step(grammar, state, byte) != dead_lexer;
+		    })) { return std::nullopt; }
+		return replay(grammar, from, byte, input);
+	}
+
+	[[nodiscard]] auto inside(Grammar const& grammar, Position const& from, LexerState next, std::uint32_t units) const -> Position {
+		auto const end = from.byte_offset + 1;
+		auto accept = from.accept;
+		if (greedy_accepts(grammar, next, units)) { accept = {.lexer = next, .units = units, .end = end}; }
+		return {.lexer = next, .top = from.top, .boundary = Boundary::Inside, .units = units, .byte_offset = end, .accept = accept};
+	}
+
+	[[nodiscard]] auto consume(Grammar const& grammar, Position from, LexerStep step) -> std::optional<Position> {
+		auto const next = step.state, units = from.units + step.tick;
 		auto top = from.top;
-		auto units = from.units;
-		auto source = from.boundary;
-		if (next == dead_lexer) {
-			auto const& info = lexer_.info(from.lexer);
-			auto const ending = greedy_ending(grammar, from.lexer, from.units);
-			if (ending.empty()) { return from.rollback.accept ? rollback_and_replay(grammar, from, *from.rollback.accept, byte, input) : std::nullopt; }
-			top = push(grammar, top, {.lexer = from.lexer, .scan = Scan::Greedy}, ending, info.guard, from.byte_offset) + 1;
-			auto const start = rows_[top - 1].lexer_start;
-			auto const stepped = lexer_.step_tick(grammar, start, byte);
-			if (stepped.state == dead_lexer) { return std::nullopt; }
-			next = stepped.state;
-			units = stepped.tick;
-			source = Boundary::Between;
-		} else {
-			units += tick;
-		}
 		auto const next_offset = from.byte_offset + 1;
 		auto const f = lexer_.flags(next);
 		if ((f & (Lexer::flag_lazy | Lexer::flag_all_counted)) != 0) [[unlikely]] {
@@ -383,28 +382,14 @@ public:
 				}
 			}
 		}
-		auto rollback = RollbackTail{};
-		if (greedy_accepts(grammar, next, units)) {
-			rollback.accept = {.lexer = next, .units = units};
-		} else if (source == Boundary::Inside && from.rollback.accept && from.rollback.length < max_rollback_bytes) {
-			rollback = from.rollback;
-			++rollback.length;
-		}
-		return Position{.lexer = next, .top = top, .boundary = Boundary::Inside, .units = units, .byte_offset = next_offset, .rollback = rollback};
+		return inside(grammar, from, next, units);
 	}
 
 	[[nodiscard]] auto finalize(Grammar const& grammar, Position const& at, std::string_view input) -> std::optional<std::uint32_t> {
-		if (at.boundary == Boundary::Between) {
-			return rows_[at.top - 1].completion == Completion::Complete ? std::optional{at.top - 1} : std::nullopt;
-		}
-		auto const& info = lexer_.info(at.lexer);
-		auto const ending = greedy_ending(grammar, at.lexer, at.units);
-		if (ending.empty()) {
-			auto const replayed = at.rollback.accept ? rollback_and_replay(grammar, at, *at.rollback.accept, std::nullopt, input) : std::nullopt;
-			return replayed ? finalize(grammar, *replayed, input) : std::nullopt;
-		}
-		auto const index = push(grammar, at.top, {.lexer = at.lexer, .scan = Scan::Greedy}, ending, info.guard, at.byte_offset);
-		return rows_[index].completion == Completion::Complete ? std::optional{index} : std::nullopt;
+		frontier_.origin.reset();
+		auto const closed = at.boundary == Boundary::Between ? std::optional{at} : replay(grammar, at, std::nullopt, input);
+		if (!closed || rows_[closed->top - 1].completion != Completion::Complete) { return std::nullopt; }
+		return closed->top - 1;
 	}
 
 	[[nodiscard]] auto accepting(Grammar const& grammar, Position const& at, std::string_view input) -> bool {
@@ -435,12 +420,9 @@ public:
 	}
 
 	auto truncate(std::uint32_t top) -> void {
-		if (rows_.size() <= top) { return; }
-		items_.resize(rows_[top].items.begin);
-		waits_.resize(rows_[top].waits.begin);
-		leos_.resize(rows_[top].leos.begin);
-		scanned_lexemes_.resize(rows_[top].scanned.begin);
-		rows_.resize(top);
+		frontier_.origin.reset();
+		run_.reset();
+		trim(top);
 	}
 
 	[[nodiscard]] auto find_leo(std::uint32_t row_idx, Nonterminal nt) const -> std::optional<Item> {
@@ -463,6 +445,15 @@ public:
 	[[nodiscard]] auto row_scanned(std::uint32_t i) const -> std::span<Lexeme const> { return slice(scanned_lexemes_, rows_[i].scanned); }
 
 private:
+	auto trim(std::uint32_t top) -> void {
+		if (rows_.size() <= top) { return; }
+		items_.resize(rows_[top].items.begin);
+		waits_.resize(rows_[top].waits.begin);
+		leos_.resize(rows_[top].leos.begin);
+		scanned_lexemes_.resize(rows_[top].scanned.begin);
+		rows_.resize(top);
+	}
+
 	[[nodiscard]] static auto accepts(Grammar const& grammar, Lexeme lex, std::uint32_t units) -> bool {
 		auto const& count = grammar.lexeme(lex).counting;
 		return !count || count->accepts(units);
@@ -476,29 +467,45 @@ private:
 
 	[[nodiscard]] auto between(std::uint32_t row_idx, std::uint32_t byte_offset) const -> Position {
 		return {.lexer = rows_[row_idx].lexer_start, .top = row_idx + 1, .boundary = Boundary::Between, .units = 0,
-		        .byte_offset = byte_offset, .rollback = RollbackTail{}};
+		        .byte_offset = byte_offset, .accept = std::nullopt};
 	}
 
-	[[nodiscard]] auto rollback_and_replay(Grammar const& grammar, Position const& from, AcceptPoint accept,
-	                                       std::optional<std::uint8_t> extra_byte, std::ranges::random_access_range auto const& input)
-	    -> std::optional<Position> {
-		auto const tail_length = from.rollback.length;
-		core::invariant(tail_length > 0 && tail_length <= max_rollback_bytes && tail_length <= from.byte_offset && from.byte_offset <= std::ranges::size(input));
-		// Each successful step consumes exactly one input byte, even when an earlier delimiter is replayed.
-		auto const accept_end = from.byte_offset - std::uint32_t{tail_length};
-		auto const& accept_info = lexer_.info(accept.lexer);
-		auto const accept_ending = greedy_ending(grammar, accept.lexer, accept.units);
-		core::invariant(!accept_ending.empty());
-		auto const pushed = push(grammar, from.top, {.lexer = accept.lexer, .scan = Scan::Greedy},
-		                         accept_ending, accept_info.guard, accept_end);
-		if (empty(pushed)) { return std::nullopt; }
-		auto pos = between(pushed, accept_end);
-		for (auto const b : input | std::views::drop(accept_end) | std::views::take(tail_length)) {
-			auto const replayed = advance(grammar, pos, std::bit_cast<std::uint8_t>(b), input);
-			if (!replayed) { return std::nullopt; }
-			pos = *replayed;
+	[[nodiscard]] auto replay(Grammar const& grammar, Position at, std::optional<std::uint8_t> delimiter,
+	                          std::ranges::random_access_range auto const& input) -> std::optional<Position> {
+		auto const end = at.byte_offset;
+		core::invariant(end <= std::ranges::size(input));
+		visited_.clear();
+		if (!delimiter && at.accept && at.accept->end < end) { frontier_.origin = at; frontier_.states.clear(); }
+		while (at.accept) {
+			auto const point = *at.accept;
+			core::invariant(point.end > rows_[at.top - 1].byte_offset && point.end <= at.byte_offset);
+			auto const ending = greedy_ending(grammar, point.lexer, point.units);
+			auto const row = push(grammar, at.top, {.lexer = point.lexer, .scan = Scan::Greedy}, ending, lexer_.info(point.lexer).guard, point.end);
+			if (empty(row)) { return std::nullopt; }
+			auto const start = between(row, point.end);
+			// Only uninterrupted lexer steps over committed bytes survive a sibling replacing rows.
+			at = run_ && run_->start == start && run_->finish.byte_offset <= end ? run_->finish : start;
+			for (auto const ch : input | std::views::drop(at.byte_offset) | std::views::take(end - at.byte_offset)) {
+				// Revisiting a suffix proves that it reached no later endpoint on this path. A sibling or append has its own input.
+				if (at.accept && at.accept->end < at.byte_offset &&
+				    !visited_.insert({.lexer = at.lexer, .units = at.units, .end = at.byte_offset})) { break; }
+				auto const step = lexer_.step_tick(grammar, at.lexer, std::bit_cast<std::uint8_t>(ch));
+				if (step.state == dead_lexer) { break; }
+				auto const next = consume(grammar, at, step);
+				if (!next) { return std::nullopt; }
+				at = *next;
+			}
+			if (at.byte_offset != end) { continue; }
+			if (delimiter) {
+				auto const step = lexer_.step_tick(grammar, at.lexer, *delimiter);
+				if (step.state != dead_lexer) { return consume(grammar, at, step); }
+			} else {
+				if (point.end < end && at.top == start.top) { run_ = {.start = start, .finish = at}; }
+				if (frontier_.origin) { frontier_.states.push_back(at.lexer); }
+				if (at.boundary == Boundary::Between) { return at; }
+			}
 		}
-		return extra_byte ? advance(grammar, pos, *extra_byte, input) : std::optional{pos};
+		return std::nullopt;
 	}
 
 	[[nodiscard]] auto push(Grammar const& grammar, std::uint32_t top, ScanKey key, std::span<Lexeme const> lexemes,
@@ -510,7 +517,7 @@ private:
 			return top;
 		}
 		// Replacing a row drops every descendant, so a cached row always belongs to its immediate predecessor.
-		truncate(top);
+		trim(top);
 		return compute(grammar, top - 1, key, lexemes, guard, end_byte);
 	}
 
@@ -664,11 +671,16 @@ private:
 
 	Lexer lexer_;
 	std::vector<Row> rows_;
+	struct LexicalRun { Position start; Position finish; };
+	std::optional<LexicalRun> run_;
+	struct Frontier { std::optional<Position> origin; std::vector<LexerState> states; };
+	Frontier frontier_;
 	std::vector<Item> items_;
 	std::vector<Wait> waits_;
 	std::vector<Leo> leos_;
 	std::vector<Lexeme> scanned_lexemes_;
-	SeenSet seen_;
+	SeenSet<std::uint64_t, core::splitmix64> seen_;
+	SeenSet<LexerPoint, point_hash> visited_;
 	std::vector<std::uint64_t> predicted_;
 	std::vector<std::uint64_t> scanned_;
 	std::vector<Lexeme> ending_;

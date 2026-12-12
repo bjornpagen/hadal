@@ -226,7 +226,7 @@ private:
 		slot.gen = mask_gen_;
 		if (!next) {
 			slot.kind = FirstByteKind::Refused;
-		} else if (next->boundary == Boundary::Inside && next->top == committed_.top) {
+		} else if (next->boundary == Boundary::Inside) {
 			slot.kind = FirstByteKind::Inside;
 			slot.lexer = next->lexer;
 			slot.units = next->units;
@@ -239,13 +239,13 @@ private:
 	auto walk(Trie const& trie, std::uint32_t begin, std::uint32_t end) -> void {
 		auto& lexer = parser_.lexer();
 		frames_.clear();
-		frames_.push_back(frame_of(end, committed_, {}));
+		frames_.push_back({.end = end, .position = committed_, .byte = {}});
 		// A traversed spelling contributes one byte per non-root frame, including partial UTF-8 sequences.
 		auto const path = frames_ | std::views::drop(1) | std::views::transform(&Frame::byte);
 		auto const input = std::views::concat(std::string_view{committed_bytes_}, path);
 		for (auto at = begin; at < end;) {
 			while (at >= frames_.back().end) { frames_.pop_back(); }
-			auto const& f = frames_.back();
+			auto const& f = frames_.back().position;
 			auto const& node = trie.nodes[at];
 			auto const [next, tick] = lexer.step_tick(grammar_, f.lexer, node.byte);
 			if (next == dead_lexer && f.boundary == Boundary::Between) { at += node.subtree; continue; }
@@ -259,30 +259,16 @@ private:
 					}
 					for (auto leaf = node.leaves_begin; leaf < node.leaves_end; ++leaf) { bits_.set(trie.leaves[leaf]); }
 					if (node.subtree == 1) { ++at; continue; }
-					auto const top = f.top;
-					auto const next_offset = f.byte_offset + 1;
-					auto const byte = std::bit_cast<char>(node.byte);
-					if (parser_.greedy_accepts(grammar_, next, units)) {
-						frames_.push_back({.end = at + node.subtree, .lexer = next, .top = top, .units = units, .byte_offset = next_offset,
-						                   .accept = AcceptPoint{.lexer = next, .units = units}, .boundary = Boundary::Inside, .tail_len = 0, .byte = byte});
-					} else if (f.boundary == Boundary::Between || !f.accept || f.tail_len >= max_rollback_bytes) {
-						frames_.push_back({.end = at + node.subtree, .lexer = next, .top = top, .units = units, .byte_offset = next_offset,
-						                   .accept = std::nullopt, .boundary = Boundary::Inside, .tail_len = 0, .byte = byte});
-					} else {
-						frames_.push_back({.end = at + node.subtree, .lexer = next, .top = top, .units = units, .byte_offset = next_offset,
-						                   .accept = f.accept, .boundary = Boundary::Inside,
-						                   .tail_len = static_cast<std::uint8_t>(std::uint32_t{f.tail_len} + 1U), .byte = byte});
-					}
+					frames_.push_back({.end = at + node.subtree, .position = parser_.inside(grammar_, f, next, units),
+					                   .byte = std::bit_cast<char>(node.byte)});
 					++at;
 					continue;
 				}
 			}
-			auto const pos = Position{.lexer = f.lexer, .top = f.top, .boundary = f.boundary, .units = f.units, .byte_offset = f.byte_offset,
-			                    .rollback = {.accept = f.accept, .length = f.tail_len}};
-			auto const advanced = parser_.advance(grammar_, pos, node.byte, input);
+			auto const advanced = parser_.advance(grammar_, f, node.byte, input);
 			if (!advanced) { at += node.subtree; continue; }
 			for (auto leaf = node.leaves_begin; leaf < node.leaves_end; ++leaf) { bits_.set(trie.leaves[leaf]); }
-			if (node.subtree > 1) { frames_.push_back(frame_of(at + node.subtree, *advanced, std::bit_cast<char>(node.byte))); }
+			if (node.subtree > 1) { frames_.push_back({.end = at + node.subtree, .position = *advanced, .byte = std::bit_cast<char>(node.byte)}); }
 			++at;
 		}
 	}
@@ -381,19 +367,9 @@ private:
 
 	struct Frame {
 		std::uint32_t end;
-		LexerState lexer;
-		std::uint32_t top;
-		std::uint32_t units;
-		std::uint32_t byte_offset;
-		std::optional<AcceptPoint> accept;
-		Boundary boundary;
-		std::uint8_t tail_len;
+		Position position;
 		char byte;
 	};
-	[[nodiscard]] static constexpr auto frame_of(std::uint32_t end, Position const& pos, char byte) noexcept -> Frame {
-		return {.end = end, .lexer = pos.lexer, .top = pos.top, .units = pos.units, .byte_offset = pos.byte_offset,
-		        .accept = pos.rollback.accept, .boundary = pos.boundary, .tail_len = pos.rollback.length, .byte = byte};
-	}
 
 	Grammar grammar_;
 	Parser parser_;
