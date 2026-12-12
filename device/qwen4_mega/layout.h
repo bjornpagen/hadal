@@ -98,7 +98,6 @@ using ActTile8x64 = prims::fragment::XorSwizzle<128, 8>;
 using ActTile64x64 = prims::fragment::XorSwizzle<128, 64>;
 static_assert(prims::fragment::conflict_free<ActTile8x64>() && prims::fragment::conflict_free<ActTile64x64>());
 
-enum class LmHeadMode : unsigned char { ScreenedFast = 0, ConstrainedOrLogprobs = 1 };
 enum class DFlash2Tap : unsigned char { None = 0, Capture = 1 };
 
 [[nodiscard]] constexpr auto df2_tap_slot(unsigned layer) -> int { return model::df2_tap_slot(static_cast<model::Count>(layer)); }
@@ -226,7 +225,7 @@ struct MegaWorkspaceLayout {
 	model::Count moe_router_topk, moe_csr_offsets, moe_csr_active_experts, moe_csr_active_count, moe_csr_pairs;
 	model::Count moe_gate_buf, moe_up_buf, moe_hidden_buf;
 	model::Count moe_shared_gate, moe_shared_up, moe_shared_hidden, moe_shared_out, moe_slot_out, moe_work_counter;
-	model::Count lm_head_row_approx, lm_head_row_upper, lm_head_cta_top64;
+	model::Count lm_head_row_upper, lm_head_cta_top64;
 	model::Count lm_head_local_top64, lm_head_peer_top64, lm_head_peer_flag, lm_head_merged_top64, lm_head_threshold, total_bytes;
 };
 
@@ -265,7 +264,7 @@ struct MegaWorkspaceLayout {
 	l.moe_shared_gate = b.reserve(M * model::shared_inter_per_card * bf);         l.moe_shared_up = b.reserve(M * model::shared_inter_per_card * bf);
 	l.moe_shared_hidden = b.reserve(M * model::shared_inter_per_card * bf);       l.moe_shared_out = b.reserve(M * H * bf);
 	l.moe_slot_out = b.reserve(M * model::top_k_experts * H * bf);                l.moe_work_counter = b.reserve(l2_line_bytes);
-	l.lm_head_row_approx = b.reserve(M * model::vocab_per_card * f32);            l.lm_head_row_upper = b.reserve(M * model::vocab_per_card * f32);
+	l.lm_head_row_upper = b.reserve(M * model::vocab_per_card * f32);
 	l.lm_head_cta_top64 = b.reserve(persistent_ctas * M * lm_head_top_k * sizeof(sampling::Candidate));
 	l.lm_head_local_top64 = b.reserve(M * lm_head_top_k * sizeof(sampling::Candidate));
 	l.lm_head_peer_top64 = b.reserve(M * lm_head_top_k * sizeof(sampling::Candidate));
@@ -305,7 +304,6 @@ struct MegaParams {
 	unsigned long long* completion_flag;
 	model::Card card;
 	PleStorageFormat ple_format;
-	LmHeadMode lm_head_mode;
 	model::GdnStateFormat gdn_state_format;
 };
 

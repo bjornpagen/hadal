@@ -14,7 +14,7 @@ namespace engine::qwen4_mega {
 namespace dm = engine::device::qwen4_mega;
 
 export using dm::AscendingBlockWriter, dm::DFlash2Tap, dm::GdnCommitParams, dm::GdnLayerWeights, dm::GdnReplayEntry, dm::HcWeights,
-    dm::LmHeadException, dm::LmHeadMode, dm::LmHeadRowMeta, dm::LmHeadWeights, dm::MegaParams, dm::MegaWeights, dm::MegaWorkspaceLayout,
+    dm::LmHeadException, dm::LmHeadRowMeta, dm::LmHeadWeights, dm::MegaParams, dm::MegaWeights, dm::MegaWorkspaceLayout,
     dm::MoeLayerWeights, dm::MoeRoutePair, dm::PleStorageFormat, dm::PleWeights, dm::QsaLayerWeights, dm::QsaSplitPartial, dm::RouterChoice,
     dm::SelectedBlocks, dm::df2_tap_slot, dm::gdn_commit_budget, dm::gdn_layer_index, dm::l2_line_bytes, dm::lm_head_mask_words_u32,
     dm::lm_head_top_k, dm::mega_budget, dm::mega_workspace, dm::nvlink_prefetch_ctas, dm::nvlink_slots, dm::nvlink_tile_bytes_m1,

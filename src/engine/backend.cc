@@ -1053,7 +1053,6 @@ export [[nodiscard]] auto launch_card_decode(DeviceHardware& hw, model::Card car
 	bind_device(mega.completion_flag, hw.completion_flag.device_address());
 	mega.card = card;
 	mega.ple_format = hw.ple_format;
-	mega.lm_head_mode = any_constrained ? qwen4_mega::LmHeadMode::ConstrainedOrLogprobs : qwen4_mega::LmHeadMode::ScreenedFast;
 	mega.gdn_state_format = model::GdnStateFormat::Fp32;
 
 	auto const bf16_dense = input.profile.dense_format == model::DenseFormat::Bf16;
