@@ -78,14 +78,29 @@ public:
 		if (std::ranges::any_of(batch, [](Token tok) { return std::size_t{tok} >= model::vocab; })) {
 			return std::unexpected(SamError{.fault = SamFault::TokenOutOfRange});
 		}
-		for (auto const tok : batch) {
-			if (tokens_.size() == config_.max_tokens) {
-				compact();
+		auto first = tokens_.size();
+		auto const room = config_.max_tokens - first;
+		// A continuation may borrow this window. Append in place only while the original elements stay put.
+		if (batch.size() <= room && batch.size() <= tokens_.capacity() - first) {
+			for (auto const tok : batch) { tokens_.push_back(tok); }
+		} else {
+			auto keep = first;
+			if (batch.size() > room) {
+				// Each reset drops one stride. Only the suffix after the final reset contributes to the graph.
+				auto const stride = config_.max_tokens - config_.retain_tokens;
+				auto const length = config_.retain_tokens + 1 + (batch.size() - room - 1) % stride;
+				batch = batch.last(std::min(length, batch.size()));
+				keep = length - batch.size();
+				reset_graph();
+				first = 0;
 			}
-			auto const pos = core::narrow<std::uint32_t>(tokens_.size());
-			tokens_.push_back(tok);
-			extend_state(pos, tok);
+			auto next = std::vector<Token>{};
+			next.reserve(config_.max_tokens);
+			next.append_range(std::span{tokens_}.last(keep));
+			next.append_range(batch);
+			tokens_ = std::move(next);
 		}
+		for (auto i = first; i < tokens_.size(); ++i) { extend_state(core::narrow<std::uint32_t>(i), tokens_[i]); }
 		return {};
 	}
 
@@ -173,8 +188,7 @@ private:
 	}
 
 	[[nodiscard]] auto find_edge(std::uint32_t state, Token token) const -> std::optional<std::uint32_t> {
-		auto const found = edge_index_.find(edge_key(state, token));
-		return found ? std::optional{*found} : std::nullopt;
+		return edge_index_.find(edge_key(state, token));
 	}
 
 	auto add_edge(std::uint32_t state, Token token, std::uint32_t target) -> void {
@@ -255,19 +269,6 @@ private:
 			last_child = current;
 		}
 		lct_splay(x);
-	}
-
-	auto compact() -> void {
-		auto const retain = config_.retain_tokens;
-		if (retain > 0) {
-			auto const drop = core::narrow<std::ptrdiff_t>(tokens_.size() - retain);
-			std::move(tokens_.begin() + drop, tokens_.end(), tokens_.begin());
-		}
-		tokens_.resize(retain);
-		reset_graph();
-		for (auto idx = std::size_t{0}; idx < retain; ++idx) {
-			extend_state(core::narrow<std::uint32_t>(idx), tokens_[idx]);
-		}
 	}
 
 	auto extend_state(std::uint32_t pos, Token token) -> void {

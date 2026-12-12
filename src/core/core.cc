@@ -107,72 +107,43 @@ constexpr auto match(Variant&& variant, Arms&&... arms) -> decltype(auto) {
 	return std::visit(ArmDispatcher<std::decay_t<Arms>...>{.arms = {std::forward<Arms>(arms)...}}, std::forward<Variant>(variant));
 }
 
-/** Unsigned integer type matching the exact bit width of `T` for little-endian wire codecs. */
+// Both supported hosts share the wire byte order. A bool cannot represent every possible input byte.
+static_assert(std::endian::native == std::endian::little);
 template<class T>
-concept WireScalar =
-    (std::unsigned_integral<T> || std::signed_integral<T> || std::floating_point<T>) && (sizeof(T) == 1 || sizeof(T) == 2 ||
-                                                                                          sizeof(T) == 4 || sizeof(T) == 8);
+concept WireScalar = (std::integral<T> || std::floating_point<T>) && !std::same_as<std::remove_cv_t<T>, bool> &&
+                     (sizeof(T) == 1 || sizeof(T) == 2 || sizeof(T) == 4 || sizeof(T) == 8);
 
-template<std::size_t Bytes>
-struct UintOfSize;
-template<>
-struct UintOfSize<1> {
-	using type = std::uint8_t;
-};
-template<>
-struct UintOfSize<2> {
-	using type = std::uint16_t;
-};
-template<>
-struct UintOfSize<4> {
-	using type = std::uint32_t;
-};
-template<>
-struct UintOfSize<8> {
-	using type = std::uint64_t;
-};
+template<WireScalar T>
+using WireBytes = std::array<std::byte, sizeof(T)>;
 
-/** Reads one little-endian scalar `T` from `bytes` starting at `offset` (invariant: in bounds). */
+/** Reads one little-endian scalar from a possibly unaligned offset. */
 export template<WireScalar T>
 [[nodiscard]] constexpr auto read_le(std::span<std::byte const> bytes, std::size_t offset) -> T {
 	invariant(offset <= bytes.size() && bytes.size() - offset >= sizeof(T));
-	using U = UintOfSize<sizeof(T)>::type;
-	auto raw = U{0};
-	for (auto idx = std::size_t{0}; idx < sizeof(T); ++idx) {
-		raw |= static_cast<U>(std::to_integer<U>(bytes[offset + idx]) << (std::size_t{8} * idx));
-	}
+	auto raw = WireBytes<T>{};
+	std::ranges::copy(bytes.subspan(offset, sizeof(T)), raw.begin());
 	return std::bit_cast<T>(raw);
 }
 
-/** Writes one little-endian scalar `T` into `bytes` starting at `offset` (invariant: in bounds). */
+/** Writes one little-endian scalar at a possibly unaligned offset. */
 export template<WireScalar T>
 constexpr auto write_le(std::span<std::byte> bytes, std::size_t offset, T value) -> void {
 	invariant(offset <= bytes.size() && bytes.size() - offset >= sizeof(T));
-	using U = UintOfSize<sizeof(T)>::type;
-	auto const raw = std::bit_cast<U>(value);
-	for (auto idx = std::size_t{0}; idx < sizeof(T); ++idx) {
-		bytes[offset + idx] = static_cast<std::byte>((raw >> (std::size_t{8} * idx)) & U{0xffU});
-	}
+	std::ranges::copy(std::bit_cast<WireBytes<T>>(value), bytes.subspan(offset).begin());
 }
 
-/** Appends one little-endian scalar `T` to `out`. */
+/** Appends one little-endian scalar to the output. */
 export template<WireScalar T>
 auto append_le(std::vector<std::byte>& out, T value) -> void {
-	auto buf = std::array<std::byte, sizeof(T)>{};
-	write_le<T>(buf, 0, value);
-	out.insert(out.end(), buf.begin(), buf.end());
+	out.append_range(std::bit_cast<WireBytes<T>>(value));
 }
 
-/** Decodes a contiguous sequence of little-endian `T` values (invariant: byte size is a multiple of `sizeof(T)`). */
+/** Decodes a contiguous sequence of little-endian scalars. */
 export template<WireScalar T>
 [[nodiscard]] auto decode_le_vec(std::span<std::byte const> bytes) -> std::vector<T> {
 	invariant(bytes.size() % sizeof(T) == 0);
-	auto const count = bytes.size() / sizeof(T);
-	auto out = std::vector<T>{};
-	out.reserve(count);
-	for (auto idx = std::size_t{0}; idx < count; ++idx) {
-		out.push_back(read_le<T>(bytes, idx * sizeof(T)));
-	}
+	auto out = std::vector<T>(bytes.size() / sizeof(T));
+	std::ranges::copy(bytes, std::as_writable_bytes(std::span{out}).begin());
 	return out;
 }
 
@@ -308,12 +279,9 @@ export template<std::regular K, std::movable V, class Hash>
 	    { h(k) } -> std::convertible_to<std::size_t>;
     }
 class FlatMap {
-	enum class SlotState : std::uint8_t { Empty, Occupied };
-
-	struct Slot {
-		SlotState state = SlotState::Empty;
-		K key{};
-		V value{};
+	struct Entry {
+		K key;
+		V value;
 	};
 
 public:
@@ -331,97 +299,84 @@ public:
 	}
 
 	auto reserve(std::size_t count) -> void {
-		auto needed = std::size_t{8};
-		while (needed * 7 < count * 10) {
-			needed *= 2;
+		if (count <= max_load(slots_.size())) {
+			return;
 		}
-		if (needed > slots_.size()) {
-			rehash(needed);
+		// The largest representable table also bounds bit_ceil and the one possible doubling.
+		invariant(count <= max_load(std::bit_floor(slots_.max_size())));
+		auto const base = std::max(std::size_t{8}, std::bit_ceil(count));
+		auto old = std::vector<std::optional<Entry>>(count > max_load(base) ? base * 2 : base);
+		std::swap(old, slots_);
+		for (auto& slot : old) {
+			if (slot) {
+				slots_[probe(slot->key)] = std::move(slot);
+			}
 		}
 	}
 
 	auto clear() -> void {
 		for (auto& slot : slots_) {
-			slot.state = SlotState::Empty;
+			slot.reset();
 		}
 		size_ = 0;
 	}
 
-	[[nodiscard]] auto find(K const& key) -> std::optional<V&> {
-		if (slots_.empty()) {
-			return std::nullopt;
-		}
-		auto const idx = probe(key);
-		if (slots_[idx].state == SlotState::Occupied) {
-			return slots_[idx].value;
-		}
-		return std::nullopt;
-	}
-
-	[[nodiscard]] auto find(K const& key) const -> std::optional<V const&> {
-		if (slots_.empty()) {
-			return std::nullopt;
-		}
-		auto const idx = probe(key);
-		if (slots_[idx].state == SlotState::Occupied) {
-			return slots_[idx].value;
+	template<class Self>
+	    requires std::is_lvalue_reference_v<Self&&>
+	[[nodiscard]] auto find(this Self&& self, K const& key)
+	    -> std::optional<std::conditional_t<std::is_const_v<std::remove_reference_t<Self>>, V const&, V&>> {
+		if (!self.slots_.empty()) {
+			auto const idx = self.probe(key);
+			if (auto& slot = std::forward<Self>(self).slots_[idx]; slot) {
+				return slot->value;
+			}
 		}
 		return std::nullopt;
 	}
 
-	/** Inserts `(key, value)` if absent; returns reference to the stored value and whether insertion occurred. */
+	/** Inserts (key, value) if absent and returns the stored value and insertion result. */
 	[[nodiscard]] auto try_emplace(K key, V value) -> std::pair<std::reference_wrapper<V>, bool> {
-		if (slots_.empty() || (size_ + 1) * 10 >= slots_.size() * 7) {
-			rehash(slots_.empty() ? std::size_t{8} : slots_.size() * 2);
-		}
-		auto const idx = probe(key);
-		if (slots_[idx].state == SlotState::Occupied) {
-			return {std::ref(slots_[idx].value), false};
-		}
-		slots_[idx] = Slot{.state = SlotState::Occupied, .key = std::move(key), .value = std::move(value)};
-		++size_;
-		return {std::ref(slots_[idx].value), true};
+		return emplace_if_absent(std::move(key), value);
 	}
 
-	/** Inserts or overwrites `key` with `value`. */
+	/** Inserts or overwrites the value while preserving the stored key. */
 	auto insert_or_assign(K key, V value) -> void {
-		if (slots_.empty() || (size_ + 1) * 10 >= slots_.size() * 7) {
-			rehash(slots_.empty() ? std::size_t{8} : slots_.size() * 2);
+		auto const [stored, inserted] = emplace_if_absent(std::move(key), value);
+		if (!inserted) {
+			stored.get() = std::move(value);
 		}
-		auto const idx = probe(key);
-		if (slots_[idx].state == SlotState::Occupied) {
-			slots_[idx].value = std::move(value);
-			return;
-		}
-		slots_[idx] = Slot{.state = SlotState::Occupied, .key = std::move(key), .value = std::move(value)};
-		++size_;
 	}
 
 private:
+	// Truncate 70% without ever multiplying a full-size capacity by seven.
+	[[nodiscard]] static constexpr auto max_load(std::size_t capacity) -> std::size_t {
+		return (capacity / 10) * 7 + ((capacity % 10) * 7) / 10;
+	}
+
 	[[nodiscard]] auto probe(K const& key) const -> std::size_t {
 		auto const mask = slots_.size() - 1;
 		auto idx = static_cast<std::size_t>(hash_(key)) & mask;
-		while (slots_[idx].state == SlotState::Occupied && !(slots_[idx].key == key)) {
+		while (true) {
+			if (auto const& slot = slots_[idx]; !slot || slot->key == key) {
+				return idx;
+			}
 			idx = (idx + 1) & mask;
 		}
-		return idx;
 	}
 
-	auto rehash(std::size_t capacity) -> void {
-		auto old = std::vector<Slot>(capacity);
-		std::swap(old, slots_);
-		size_ = 0;
-		for (auto& slot : old) {
-			if (slot.state == SlotState::Occupied) {
-				auto const idx = probe(slot.key);
-				slots_[idx] = std::move(slot);
-				++size_;
-			}
+	// A hit must leave the incoming value available to the assigning caller.
+	[[nodiscard]] auto emplace_if_absent(K&& key, V& value) -> std::pair<std::reference_wrapper<V>, bool> {
+		reserve(size_ + 1);
+		auto& slot = slots_[probe(key)];
+		if (slot) {
+			return {std::ref(slot->value), false};
 		}
+		++size_;
+		return {std::ref(slot.emplace(std::move(key), std::move(value)).value), true};
 	}
 
 	Hash hash_;
-	std::vector<Slot> slots_;
+	std::vector<std::optional<Entry>> slots_;
 	std::size_t size_ = 0;
 };
 
