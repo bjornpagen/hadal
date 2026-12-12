@@ -769,10 +769,9 @@ static_assert(workspace_bytes == Count{430} * 1024 * 1024, "shared scratch and p
 	Count const dense = dense_body_bytes_per_card(config.dense_format);
 	Count const head = lm_head_bytes_per_card();
 	Count const df2 = dflash2_bytes_per_card();
-	// Replay lives once in decode scratch. The typed state layout proves that descriptors and control rows fit the last page.
 	Count const snapshot = snapshot_state_bytes_per_slot(config.gdn_state_format);
 	Count const per_slot = snapshot + kv_table_blocks * sizeof(unsigned);
-	Count const state = allocated(config.slot_count * per_slot + df2_window * hidden * 2 + max_verify_rows * card_mask_words * 8);
+	Count const state = allocated(config.slot_count * per_slot + max_verify_rows * card_mask_words * 8);
 	Count const fixed = routed + dense + head + df2 + state + workspace_bytes + driver_reserve_bytes;
 	Count const free_kv = fixed < card_memory_bytes ? card_memory_bytes - fixed : Count{0};
 

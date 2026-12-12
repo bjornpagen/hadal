@@ -313,8 +313,9 @@ template<kv::Geometry G>
 
 	// The weight upload fences both transfer streams before either card can poll an epoch.
 	constexpr auto flags = model::prefill_workspace.reduction_flags.offset;
+	constexpr auto end = qwen4_draft::Dflash2WorkspaceLayout::scratch.offset + qwen4_draft::df2_workspace.total_bytes;
 	for (auto c = std::size_t{0}; c < model::cards; ++c) {
-		if (auto const ok = contexts[c].memset_vmm((*transfer_streams)[c], (*workspace_slabs)[c], flags, 0, model::decode_flags.end - flags); !ok) {
+		if (auto const ok = contexts[c].memset_vmm((*transfer_streams)[c], (*workspace_slabs)[c], flags, 0, end - flags); !ok) {
 			return std::unexpected(from_device_error(ok.error()));
 		}
 	}

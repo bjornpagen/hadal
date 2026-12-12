@@ -342,7 +342,7 @@ __attribute__((device, always_inline)) inline void hadal_dflash2_inject_taps_imp
 	unsigned const cta = prims::block(), tid = prims::thread_in_block(), warp = prims::warp_in_block(), ln = prims::lane();
 	qwen4::BlockSync sync{};
 	Dflash2Weights const* const w = params.weights;
-	auto* const tap_proj = ws_ptr<prims::Bf16>(params.workspace, df2_workspace.tap_proj_scratch);
+	auto* const tap_proj = ws_ptr<prims::Bf16>(params.workspace, df2_workspace.hidden_rows);
 	auto* const cta_epochs = ws_ptr<unsigned long long>(params.workspace, df2_workspace.cta_epochs);
 	// Both launches publish once per CTA at every handoff. The previous stream-ordered launch supplies the next base.
 	auto epoch = prims::load_acquire<prims::Scope::Gpu>(cta_epochs + cta);
@@ -403,7 +403,7 @@ __attribute__((device, always_inline)) inline void hadal_dflash2_draft_block8_im
 
 	Dflash2Weights const* const w = params.weights;
 	auto ws = [&] __attribute__((always_inline)) <class T>(Count off) -> T* { return ws_ptr<T>(params.workspace, off); };
-	auto* const block_hidden = ws.template operator()<prims::Bf16>(df2_workspace.block_hidden);
+	auto* const block_hidden = ws.template operator()<prims::Bf16>(df2_workspace.hidden_rows);
 	auto* const block_norm = ws.template operator()<prims::Bf16>(df2_workspace.block_norm);
 	auto* const block_delta = ws.template operator()<prims::Bf16>(df2_workspace.block_delta);
 	auto* const block_sub_out = ws.template operator()<prims::Bf16>(df2_workspace.block_sub_out);

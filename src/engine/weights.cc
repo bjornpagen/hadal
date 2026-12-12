@@ -40,7 +40,6 @@ export struct DeviceStateLayout {
 	std::size_t gdn_conv_states;
 	std::size_t ple_conv_states;
 	std::size_t dflash2_rings;
-	std::size_t dflash2_ws;
 	std::size_t idx_k_tail;
 	std::size_t block_tables;
 	std::size_t token_ids;
@@ -64,7 +63,6 @@ export struct DeviceStateLayout {
 	l.gdn_conv_states = bump.reserve(model::slots * model::gdn_conv_bytes_per_slot());
 	l.ple_conv_states = bump.reserve(model::slots * model::ple_conv_bytes_per_slot());
 	l.dflash2_rings = bump.reserve(model::slots * model::df2_ring_bytes_per_slot());
-	l.dflash2_ws = bump.reserve(qwen4_draft::df2_workspace.total_bytes);
 	l.idx_k_tail = bump.reserve(model::slots * model::idx_k_tail_bytes_per_slot());
 	l.block_tables = bump.reserve(model::slots * model::kv_table_blocks * u32);
 	l.token_ids = bump.reserve(qwen4_prefill::default_max_chunk_tokens * u32);
@@ -82,10 +80,9 @@ export struct DeviceStateLayout {
 }
 
 export inline constexpr DeviceStateLayout device_state_layout = make_device_state_layout();
-static_assert(model::allocated(device_state_layout.total_bytes) == model::tier_a_budget.slot_state,
-              "every persistent slot state, DFlash2 workspace, table, mask, and weight table fits in slot_state");
-static_assert(device_state_layout.dflash2_ws % model::l2_line_bytes == 0 &&
-              device_state_layout.mega_weights % model::l2_line_bytes == 0);
+static_assert(model::allocated(device_state_layout.total_bytes) == model::tier_a_budget.slot_state);
+static_assert(qwen4_mega::mega_workspace.total_bytes <= qwen4_draft::Dflash2WorkspaceLayout::scratch.offset);
+static_assert(device_state_layout.mega_weights % model::l2_line_bytes == 0);
 
 /** Resolved host-cached weight tables for one GPU card (mirrored into device `state_slabs[c]` for kernel reads). */
 export struct CardWeightTables {

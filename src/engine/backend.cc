@@ -330,7 +330,7 @@ struct TapRows { std::size_t first, count, position; };
 
 template<std::size_t Base, std::size_t Rows>
 struct TapPlanes {
-	static_assert(Rows <= model::df2_window && Base + model::df2_layers * Rows * model::hidden * 2 <= model::workspace_bytes);
+	static_assert(Rows <= model::df2_window && Base + model::df2_layers * Rows * model::hidden * 2 <= qwen4_draft::Dflash2WorkspaceLayout::scratch.offset);
 	[[nodiscard]] static constexpr auto offset(std::size_t plane, std::size_t first, std::size_t count) -> std::size_t {
 		core::invariant(plane < model::df2_layers && first < Rows && count > 0 && count <= Rows - first);
 		return Base + (plane * Rows + first) * model::hidden * 2;
@@ -339,7 +339,7 @@ struct TapPlanes {
 		auto const st = hw.state_slabs[c].address();
 		auto df2 = qwen4_draft::Dflash2InjectParams{};
 		bind_device(df2.weights, st + device_state_layout.dflash2_weights);
-		bind_device(df2.workspace, st + device_state_layout.dflash2_ws);
+		bind_device(df2.workspace, hw.workspace_slabs[c].address() + qwen4_draft::Dflash2WorkspaceLayout::scratch.offset);
 		bind_device(df2.ring, st + device_state_layout.dflash2_rings + slot.index() * model::df2_ring_bytes_per_slot());
 		bind_device(df2.target_taps.mix_hidden, hw.workspace_slabs[c].address() + offset(0, taps.first, taps.count));
 		df2.target_taps.tap_stride_rows = core::narrow<unsigned>(Rows);
@@ -762,8 +762,8 @@ export [[nodiscard]] auto draft_tokens(DeviceHardware& hw, sched::Row const& row
 		auto const st = hw.state_slabs[idx].address();
 		auto df2 = qwen4_draft::Dflash2DraftParams{};
 		bind_device(df2.weights, st + device_state_layout.dflash2_weights);
-		bind_device(df2.workspace, st + device_state_layout.dflash2_ws);
-		bind_device(df2.peer_workspace, hw.state_slabs[1 - idx].address() + device_state_layout.dflash2_ws);
+		bind_device(df2.workspace, hw.workspace_slabs[idx].address() + qwen4_draft::Dflash2WorkspaceLayout::scratch.offset);
+		bind_device(df2.peer_workspace, hw.workspace_slabs[1 - idx].address() + qwen4_draft::Dflash2WorkspaceLayout::scratch.offset);
 		bind_device(df2.ring, st + device_state_layout.dflash2_rings + row.slot.index() * model::df2_ring_bytes_per_slot());
 		if (!masks[idx].empty()) {
 			core::invariant(count == 1 && masks[idx].size() == presence_card_words);

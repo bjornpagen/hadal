@@ -89,11 +89,12 @@ static_assert(__is_trivially_copyable(Dflash2InjectParams) && __is_standard_layo
               __is_trivially_copyable(Dflash2DraftParams) && __is_standard_layout(Dflash2DraftParams) && sizeof(Dflash2DraftParams) <= 256U);
 
 struct Dflash2WorkspaceLayout {
-	Count tap_proj_scratch;
-	Count block_hidden, block_norm, block_delta, block_q, block_k, block_v;
+	// Tap injection follows the last MoE read. Final HC regenerates the LM row afterward.
+	static constexpr auto scratch = model::prefill_workspace.hidden_rows;
+	Count hidden_rows, block_norm, block_delta, block_q, block_k, block_v;
 	Count attn_split_out, attn_split_lse, block_sub_out, mlp_gate_up;
 	Count screen_approx, screen_upper, cta_top16, local_top16, peer_top16, global_top16;
-	Count selector_g, local_bilinear, peer_bilinear, peer_flag, cta_epochs, total_bytes;
+	Count selector_g, local_bilinear, draft_bytes, peer_bilinear, peer_flag, cta_epochs, total_bytes;
 };
 
 [[nodiscard]] consteval auto make_dflash2_workspace_layout() -> Dflash2WorkspaceLayout {
@@ -101,9 +102,7 @@ struct Dflash2WorkspaceLayout {
 	constexpr Count bf = sizeof(prims::Bf16), f32 = sizeof(float), blk = model::df2_block_size, H = model::hidden;
 	constexpr Count top16_b = df2_mask_slots * df2_sel_topk * sizeof(sampling::Candidate);
 	Dflash2WorkspaceLayout l{};
-	model::BumpCursor inject{};
-	l.tap_proj_scratch = inject.reserve(model::df2_window * H * bf);
-	l.block_hidden = b.reserve(blk * H * bf);                                     l.block_norm = b.reserve(blk * H * bf);
+	l.hidden_rows = b.reserve(blk * H * bf);                                      l.block_norm = b.reserve(blk * H * bf);
 	l.block_delta = b.reserve(blk * model::df2_conv_proj_rows * bf);              l.block_q = b.reserve(blk * model::df2_q_heads * model::df2_head_dim * bf);
 	l.block_k = b.reserve(blk * df2_kv_dim * bf);                                 l.block_v = b.reserve(blk * df2_kv_dim * bf);
 	l.attn_split_out = b.reserve(df2_split_k_splits * blk * model::df2_q_heads * model::df2_head_dim * f32);
@@ -118,8 +117,9 @@ struct Dflash2WorkspaceLayout {
 	l.selector_g = b.reserve(df2_mask_slots * model::df2_sel_rank * f32);
 	l.local_bilinear = b.reserve(df2_sel_topk * f32);
 
-	// Injection and drafting share one stream. The peer can write while either phase is active.
-	if (inject.total_bytes() > b.total_bytes()) { b = inject; }
+	l.draft_bytes = b.total_bytes();
+	// The peer and CTA generations survive all three schedules.
+	b.offset = model::decode_flags.end - Dflash2WorkspaceLayout::scratch.offset;
 	l.peer_top16 = b.reserve(top16_b);
 	// The next slot can arrive while this card is still reading the current slot.
 	l.peer_bilinear = b.reserve(df2_mask_slots * df2_sel_topk * f32);
@@ -130,8 +130,10 @@ struct Dflash2WorkspaceLayout {
 }
 
 inline constexpr Dflash2WorkspaceLayout df2_workspace = make_dflash2_workspace_layout();
-static_assert(df2_workspace.peer_top16 >= model::df2_window * model::hidden * sizeof(prims::Bf16) &&
-              df2_workspace.total_bytes % model::l2_line_bytes == 0U);
+static_assert(df2_workspace.hidden_rows + model::df2_window * model::hidden * sizeof(prims::Bf16) <= Dflash2WorkspaceLayout::scratch.bytes &&
+              df2_workspace.draft_bytes <= Dflash2WorkspaceLayout::scratch.bytes && Dflash2WorkspaceLayout::scratch.bytes <= df2_workspace.peer_top16 &&
+              Dflash2WorkspaceLayout::scratch.offset % model::l2_line_bytes == 0U && df2_workspace.total_bytes % model::l2_line_bytes == 0U &&
+              Dflash2WorkspaceLayout::scratch.offset + df2_workspace.total_bytes <= model::workspace_bytes);
 
 inline constexpr prims::Budget df2_inject_budget = {.threads = 256, .registers_per_thread = 128, .shared_bytes = 32 * 1024, .blocks_per_sm = 1};
 inline constexpr prims::Budget df2_draft_budget = {.threads = 256, .registers_per_thread = 168, .shared_bytes = 48 * 1024, .blocks_per_sm = 1};
