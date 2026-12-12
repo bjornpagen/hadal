@@ -198,7 +198,7 @@ public:
 		for (auto const& each : host_entries_) {
 			auto const info = host_slab_.try_get(each.handle);
 			core::invariant(info.has_value());
-			views.push_back({.tokens = each.tokens, .snapshot = each.handle, .state = each.state, .mark = each.mark, .stamp = info->stamp});
+			views.push_back({.tokens = each.tokens, .snapshot = each.handle, .state = info->state, .mark = each.mark, .stamp = info->stamp});
 		}
 		return views;
 	}
@@ -216,7 +216,6 @@ private:
 	struct ParkedRecord {
 		std::vector<Token> tokens;
 		kv::HostSnapshotHandle handle;
-		kv::SnapshotState state;
 		Mark mark;
 	};
 
@@ -257,16 +256,19 @@ private:
 	}
 
 	[[nodiscard]] auto deepest_host(std::span<Token const> tokens, Count above, Count limit) const -> std::optional<HostHit> {
-		auto best = std::optional<HostHit>{};
-		auto best_len = above;
+		auto best = std::optional<ParkedRecord const&>{};
 		for (auto const& each : host_entries_) {
-			if (each.tokens.size() > best_len && each.tokens.size() <= limit &&
+			if (each.tokens.size() > above && each.tokens.size() <= limit &&
 			    std::ranges::equal(each.tokens, tokens.first(each.tokens.size()))) {
-				best_len = each.tokens.size();
-				best = HostHit{.length = each.tokens.size(), .snapshot = each.handle, .state = each.state, .mark = each.mark};
+				above = each.tokens.size();
+				best = each;
 			}
 		}
-		return best;
+		return best.transform([&](ParkedRecord const& entry) {
+			auto const info = host_slab_.try_get(entry.handle);
+			core::invariant(info.has_value());
+			return HostHit{.length = above, .snapshot = entry.handle, .state = info->state, .mark = entry.mark};
+		});
 	}
 
 	auto touch(NodeHandle node) -> void {
@@ -286,8 +288,6 @@ private:
 		recency_.erase(found);
 		auto& snapshot = tree_.get(leaf).snapshot;
 		auto const& [snap_handle, mark, kv_blocks] = *snapshot;
-		auto const state = pool.snapshot_state(snap_handle);
-		core::invariant(state.has_value());
 		auto parked = pool.park_snapshot(device, host_slab_, snap_handle, kv_blocks);
 		// Eviction cannot make room across the host run being restored.
 		auto largest = kv::host_dma_blocks(G);
@@ -306,7 +306,7 @@ private:
 		}
 		auto outcome = EvictOutcome::Discarded;
 		if (parked) {
-			host_entries_.push_back({.tokens = tree_.sequence(leaf), .handle = *parked, .state = *state, .mark = mark});
+			host_entries_.push_back({.tokens = tree_.sequence(leaf), .handle = *parked, .mark = mark});
 			outcome = EvictOutcome::ParkedToHost;
 		} else {
 			pool.drop_snapshot(snap_handle);

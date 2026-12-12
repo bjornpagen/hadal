@@ -70,15 +70,8 @@ export struct RestoredSnapshot {
 	SnapshotState state;
 };
 
-struct KvBlock {
-	References references;
-};
-
-struct SnapshotPart {
-	Count part;
-};
-
-using BlockUse = std::variant<KvBlock, SnapshotPart>;
+// The snapshot record already owns the page order. Only ordinary KV pages carry independent references.
+using BlockUse = std::variant<References, std::monostate>;
 enum class Holder : std::uint8_t { Table, Reference };
 
 template<Geometry G>
@@ -126,8 +119,8 @@ public:
 
 	[[nodiscard]] auto references(BlockHandle block) const -> std::optional<References> {
 		return blocks_.try_get(block).transform([](BlockUse const& use) {
-			core::invariant(std::holds_alternative<KvBlock>(use));
-			return std::get<KvBlock>(use).references;
+			core::invariant(std::holds_alternative<References>(use));
+			return std::get<References>(use);
 		});
 	}
 
@@ -139,31 +132,29 @@ public:
 		return snapshots_.try_get(snapshot).transform([](SnapshotRecord<G> const& rec) { return rec.state; });
 	}
 
-	/**
-	 * Blocks `ensure` would take from the free list for `extends`: tail growth plus CoW copies of shared blocks,
-	 * minus one when every holder of a block is writing it in this batch so the last writer mutates in place.
-	 */
+	/** Count table growth and the copies each writer will still owe after earlier writers detach. */
 	[[nodiscard]] auto need(std::span<Extend const> extends) const -> Count {
-		auto const writes = [&](Extend const& e, BlockHandle b) { return std::ranges::contains(written(e), b); };
+		auto const written = [&](Extend e) { return tables_[e.slot.index()].written(e); };
 		auto needed = Count{0};
 		for (auto const [position, extend] : std::views::enumerate(extends)) {
+			auto const earlier = extends.first(core::narrow<std::size_t>(position));
+			core::invariant(std::ranges::none_of(earlier, [&](Extend other) { return other.slot == extend.slot; }));
 			auto const& blocks = tables_[extend.slot.index()];
 			core::invariant(extend.length <= extend.until && extend.until <= table_positions(G));
 			core::invariant(extend.length <= blocks.size * G.block_tokens);
 			auto const want = model::divide_up(extend.until, G.block_tokens);
 			needed += want - std::min(want, blocks.size);
-			auto const earlier = extends.first(core::narrow<std::size_t>(position));
-			for (auto const block : written(extend)) {
-				auto const holders = kv(block).references;
-				if (holders.tables + holders.held <= 1) {
-					continue;
-				}
-				needed += 1;
-				// Counted once at its first writer: a block every holder writes needs one copy fewer.
-				auto const first = std::ranges::none_of(earlier, [&](Extend const& o) { return writes(o, block); });
-				auto const writers = core::narrow<Count>(std::ranges::count_if(extends, [&](Extend const& o) { return writes(o, block); }));
-				if (first && holders.held == 0 && writers == holders.tables) {
-					needed -= 1;
+			auto const row = blocks.written(extend);
+			for (auto const [index, block] : std::views::enumerate(row)) {
+				auto const [tables, held] = kv(block);
+				// A snapshot never detaches during this reservation. Otherwise the last writer keeps the page.
+				if (held != 0) {
+					++needed;
+				} else if (tables > 1) {
+					// A handle can occur more than once even in a single attached table.
+					auto prior = std::views::concat(
+					    earlier | std::views::transform(written) | std::views::join, row.first(core::narrow<Count>(index)));
+					if (std::cmp_less(std::ranges::count(prior, block), tables - 1)) { ++needed; }
 				}
 			}
 		}
@@ -173,10 +164,6 @@ public:
 	/** Makes `[length, until)` of every listed slot writable, all or nothing (failure-transparent on `Exhausted`). */
 	template<Device D>
 	[[nodiscard]] auto ensure(D& device, std::span<Extend const> extends) -> core::Result<void, Exhausted> {
-		for (auto const [position, extend] : std::views::enumerate(extends)) {
-			core::invariant(std::ranges::none_of(extends.first(core::narrow<std::size_t>(position)),
-			                                     [&](Extend const& other) { return other.slot == extend.slot; }));
-		}
 		auto const needed = need(extends);
 		auto const free = free_blocks();
 		if (needed > free) {
@@ -186,12 +173,12 @@ public:
 			auto& blocks = tables_[extend.slot.index()];
 			auto const want = model::divide_up(extend.until, G.block_tokens);
 			auto first = blocks.size;
-			for (auto idx = extend.length / G.block_tokens; idx < std::min(blocks.size, want); ++idx) {
-				auto const shared = blocks.entries[idx];
-				auto const holders = kv(shared).references;
+			for (auto [offset, shared] : std::views::enumerate(blocks.written(extend))) {
+				auto const holders = kv(shared);
 				if (holders.tables + holders.held <= 1) {
 					continue;
 				}
+				auto const idx = extend.length / G.block_tokens + core::narrow<Count>(offset);
 				auto const copy = allocate_kv({.tables = 1, .held = 0});
 				device.apply(Command{CopyPrefix{
 				    .source = index_of(shared),
@@ -199,7 +186,7 @@ public:
 				    .positions = extend.length - std::min(extend.length, idx * G.block_tokens),
 				}});
 				remove(shared, Holder::Table);
-				blocks.entries[idx] = copy;
+				shared = copy;
 				first = std::min(first, idx);
 			}
 			// Both attention schedules publish every new row before reading it, even on a partial page.
@@ -320,6 +307,12 @@ private:
 	struct SlotBlocks {
 		std::array<BlockHandle, G.table_blocks> entries;
 		Count size;
+
+		[[nodiscard]] auto written(this auto& table, Extend e) {
+			auto const pages = std::span{table.entries}.first(std::min(table.size, model::divide_up(e.until, G.block_tokens)));
+			// An empty interval inside a shared partial page does not write the page.
+			return pages.subspan(e.length == e.until ? pages.size() : e.length / G.block_tokens);
+		}
 	};
 
 	[[nodiscard]] static auto index_of(BlockHandle block) -> BlockIndex { return core::narrow<BlockIndex>(Blocks::index(block)); }
@@ -339,16 +332,8 @@ private:
 	    requires std::is_lvalue_reference_v<Self&&>
 	[[nodiscard]] auto kv(this Self&& self, BlockHandle block) -> auto& {
 		auto& use = std::forward<Self>(self).blocks_.get(block);
-		core::invariant(std::holds_alternative<KvBlock>(use));
-		return std::get<KvBlock>(use);
-	}
-
-	[[nodiscard]] auto written(Extend const& extend) const -> std::span<BlockHandle const> {
-		auto const& blocks = tables_[extend.slot.index()];
-		auto const entries = std::span{blocks.entries}.first(blocks.size);
-		auto const first = std::min(extend.length / G.block_tokens, entries.size());
-		auto const last = std::min(entries.size(), model::divide_up(extend.until, G.block_tokens));
-		return entries.subspan(first, std::max(first, last) - first);
+		core::invariant(std::holds_alternative<References>(use));
+		return std::get<References>(use);
 	}
 
 	[[nodiscard]] auto snapshot_shortage(Count needed) const -> std::optional<SnapshotShortage> {
@@ -359,7 +344,7 @@ private:
 	}
 
 	[[nodiscard]] auto allocate_kv(References refs) -> BlockHandle {
-		auto const block = blocks_.insert(KvBlock{.references = refs});
+		auto const block = blocks_.insert(refs);
 		core::invariant(block.has_value());
 		held_only_ += held_only(refs) ? 1 : 0;
 		return *block;
@@ -368,7 +353,7 @@ private:
 	[[nodiscard]] auto allocate_snapshot(SnapshotState const& state) -> std::pair<SnapshotHandle, std::vector<BlockIndex>> {
 		auto record = SnapshotRecord<G>{.parts = {}, .state = state};
 		for (auto part = Count{0}; part < G.snapshot_blocks; ++part) {
-			auto const taken = blocks_.insert(SnapshotPart{.part = part});
+			auto const taken = blocks_.insert(std::monostate{});
 			core::invariant(taken.has_value());
 			record.parts[part] = *taken;
 		}
@@ -387,7 +372,7 @@ private:
 	}
 
 	auto touch_ref(BlockHandle block, Holder holder, auto mutate) -> void {
-		auto& holders = kv(block).references;
+		auto& holders = kv(block);
 		auto const before = held_only(holders);
 		mutate(holder == Holder::Table ? holders.tables : holders.held);
 		held_only_ = held_only_ - (before ? 1 : 0) + (held_only(holders) ? 1 : 0);
