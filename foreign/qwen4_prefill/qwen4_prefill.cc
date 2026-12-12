@@ -16,8 +16,7 @@ namespace dp = engine::device::qwen4_prefill;
 export using dp::GdnWyParams, dp::GemmOp, dp::HcInjectMode, dp::MoeProjKind, dp::PrefillEmbedParams,
     dp::PrefillGdnAbParams, dp::PrefillHcInjectParams, dp::PrefillHcLaneParams, dp::PrefillHcNormParams, dp::PrefillHcZParams,
     dp::PrefillLmHeadParams, dp::PrefillMoeCombineParams, dp::PrefillMoeGroupedParams, dp::PrefillMoeRouteParams, dp::PrefillParams,
-    dp::PrefillPleParams, dp::PrefillSwigluParams, dp::QsaFa2Params, dp::default_max_chunk_tokens, dp::lm_head_top_k,
-    dp::moe_max_subchunk_tokens, dp::prefill_workspace;
+    dp::PrefillPleParams, dp::PrefillSwigluParams, dp::QsaFa2Params, dp::lm_head_top_k, dp::prefill_workspace;
 
 export inline constexpr std::uint32_t prefill_grid_blocks = static_cast<std::uint32_t>(device::prims::sm86.sms),
                                       prefill_gdn_wy_grid_blocks = static_cast<std::uint32_t>(model::gdn_k_heads_per_card),

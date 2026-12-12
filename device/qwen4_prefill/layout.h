@@ -19,22 +19,19 @@ using uint64_t = unsigned long long;
 static_assert(sizeof(uint8_t) == 1 && sizeof(uint16_t) == 2 && sizeof(uint32_t) == 4 && sizeof(uint64_t) == 8);
 
 using model::prefill_workspace;
-inline constexpr model::Count default_max_chunk_tokens = model::prefill_max_chunk_tokens;
-inline constexpr model::Count moe_max_subchunk_tokens = model::prefill_moe_subchunk_tokens;
 inline constexpr model::Count lm_head_top_k = model::prefill_top_k;
 static_assert(sizeof(sampling::Candidate) == model::prefill_candidate_bytes && lm_head_top_k == sampling::top_k_bound);
 static_assert(sizeof(prims::Bf16) == 2 && sizeof(float) == 4);
-static_assert(prefill_workspace.local_out.bytes == default_max_chunk_tokens * model::hidden * sizeof(prims::Bf16) &&
-              prefill_workspace.peer_rx.bytes == prefill_workspace.local_out.bytes);
+static_assert(prefill_workspace.local_out.bytes == model::prefill_max_chunk_tokens * model::hidden * sizeof(prims::Bf16) &&
+              prefill_workspace.peer_rx.bytes == 2 * prefill_workspace.local_out.bytes);
 
 inline constexpr int gemm_m_tile = 128, gemm_n_tile = 128, gemm_k_tile = 64, gemm_stages = 3, moe_grouped_m_tile = 64;
 inline constexpr int wy_chunk_size = 32, fa2_q_rows = 64, fa2_kv_tile = 32;
 inline constexpr model::Count qsa_max_compressed_blocks = model::max_positions / model::idx_compress_ratio;
 
-static_assert(default_max_chunk_tokens % static_cast<model::Count>(gemm_m_tile) == 0 &&
-              default_max_chunk_tokens % moe_max_subchunk_tokens == 0 &&
-              default_max_chunk_tokens % static_cast<model::Count>(fa2_q_rows) == 0 &&
-              default_max_chunk_tokens % static_cast<model::Count>(wy_chunk_size) == 0 &&
+static_assert(model::prefill_max_chunk_tokens % static_cast<model::Count>(gemm_m_tile) == 0 &&
+              model::prefill_max_chunk_tokens % static_cast<model::Count>(fa2_q_rows) == 0 &&
+              model::prefill_max_chunk_tokens % static_cast<model::Count>(wy_chunk_size) == 0 &&
               fa2_kv_tile % static_cast<int>(model::idx_compress_ratio) == 0);
 
 enum class GemmOp : uint8_t {
@@ -152,9 +149,7 @@ struct PrefillHcLaneParams {
 
 struct PrefillHcInjectParams {
 	// Reuse follows the intervening peer publication, which follows its previous read.
-	static constexpr auto inbox_bytes = moe_max_subchunk_tokens * model::hidden * sizeof(prims::Bf16);
-	static_assert(2 * inbox_bytes <= prefill_workspace.peer_rx.bytes);
-	enum class Inbox : uint32_t { Attention = prefill_workspace.peer_rx.offset, Moe = Attention + inbox_bytes };
+	enum class Inbox : uint32_t { Attention = prefill_workspace.peer_rx.offset, Moe = Attention + prefill_workspace.local_out.bytes };
 
 	uint32_t chunk_tokens, nvlink_generation;
 	prims::Bf16 *local_out, *peer_out_dst;

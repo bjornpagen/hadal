@@ -290,7 +290,7 @@ template<kv::Geometry G>
 	if (!host_df2_pred) { return std::unexpected(from_device_error(host_df2_pred.error())); }
 
 	auto const ple_fmt = bundle.ple_format();
-	auto const ple_stage_bytes = qwen4_prefill::default_max_chunk_tokens * ple::token_bytes(ple_fmt);
+	auto const ple_stage_bytes = model::prefill_max_chunk_tokens * ple::token_bytes(ple_fmt);
 	auto ple_slab = contexts[0].allocate_mapped_slab(ple_stage_bytes, config.ple_policy);
 	if (!ple_slab) { return std::unexpected(from_device_error(ple_slab.error())); }
 

@@ -507,10 +507,8 @@ inline constexpr Share snapshot_share = {.numerator = 1, .denominator = 4};
 inline constexpr Count max_verify_rows = 8 * df2_block_size;
 // @limitKind derived: maximum drafted tokens accompanying 1 committed anchor row in Solo Wide-64 (64 - 1 = 63).
 inline constexpr Count max_draft_tokens = max_verify_rows - 1;
-// @limitKind provisional
-// @guards Maximum tokens processed in one prefill chunk before recycling per-card scratch buffers.
-// @measure Sweep M_max in {1024, 2048, 4096, 8192} on Linux 2x RTX 3090 + Zagitta/gpu-unlock for peak cold prefill tok/s.
-inline constexpr Count prefill_max_chunk_tokens = 8192;
+// @limitKind derived: a chunk injects its taps once, so it must fit the DFlash2 ring.
+inline constexpr Count prefill_max_chunk_tokens = df2_window;
 // @limitKind published: Official Qwen4 FP8 E4M3 weight block-scale granularity (128x128).
 inline constexpr Count fp8_scale_block = 128;
 // @limitKind published: RadixArk NVFP4 E2M1 weight micro-block scale group size (16 elements).
@@ -653,7 +651,6 @@ struct BumpCursor {
 	}
 };
 
-inline constexpr Count prefill_moe_subchunk_tokens = 2048;
 inline constexpr Count prefill_top_k = 64;
 inline constexpr Count prefill_candidate_bytes = 8;
 
@@ -689,7 +686,7 @@ struct PrefillWorkspaceLayout {
 	l.hc_inj = reserve(m * hc_count * f32);
 	l.phase_sync_counter = reserve(l2_line_bytes);
 	// A peer may write before this card finishes any of its earlier, stream-ordered phases.
-	l.peer_rx = reserve(rows);
+	l.peer_rx = reserve(2 * rows);
 	l.lm_head_peer_top64 = reserve(top);
 	// HC overwrites the final lane in place. WY and FA2 may reuse its input only after all projections have consumed it.
 	l.hidden_rows = reserve(rows);
@@ -720,8 +717,8 @@ struct PrefillWorkspaceLayout {
 	// The output projection starts after WY or FA2. MoE combines its own partial into this same TP2 outbox.
 	cursor = phase;
 	l.local_out = reserve(rows);
-	constexpr Count sub = prefill_moe_subchunk_tokens, pairs = sub * top_k_experts;
-	l.moe_router_logits = reserve(sub * num_experts * bf16);
+	constexpr Count pairs = m * top_k_experts;
+	l.moe_router_logits = reserve(m * num_experts * bf16);
 	l.moe_top8_ids = reserve(pairs * u32);
 	l.moe_top8_weights = reserve(pairs * f32);
 	l.moe_csr_offsets = reserve((num_experts + 1) * u32);
@@ -729,9 +726,9 @@ struct PrefillWorkspaceLayout {
 	l.moe_csr_rows = reserve(pairs * u32);
 	l.moe_gate_buf = reserve(pairs * moe_inter_per_card * bf16);
 	l.moe_up_buf = reserve(pairs * moe_inter_per_card * bf16);
-	l.moe_shared_gate = reserve(sub * shared_inter_per_card * bf16);
-	l.moe_shared_up = reserve(sub * shared_inter_per_card * bf16);
-	l.moe_shared_out = reserve(sub * hidden * bf16);
+	l.moe_shared_gate = reserve(m * shared_inter_per_card * bf16);
+	l.moe_shared_up = reserve(m * shared_inter_per_card * bf16);
+	l.moe_shared_out = reserve(m * hidden * bf16);
 	l.moe_slot_out = reserve(pairs * hidden * bf16);
 
 	cursor = phase;
@@ -762,7 +759,7 @@ inline constexpr auto decode_flags = [] consteval {
 	                   .end = flags.total_bytes()};
 }();
 inline constexpr Count workspace_bytes = allocated(decode_flags.end);
-static_assert(workspace_bytes == Count{430} * 1024 * 1024, "shared scratch and persistent generations fit 215 VMM pages");
+static_assert(workspace_bytes == Count{200} * 1024 * 1024, "shared scratch and persistent generations fit 100 VMM pages");
 
 [[nodiscard]] consteval auto vram_budget(VramConfig config) -> VramBudget {
 	Count const routed = routed_expert_bytes_per_card(config.weight_tier);

@@ -65,7 +65,7 @@ export struct DeviceStateLayout {
 	l.dflash2_rings = bump.reserve(model::slots * model::df2_ring_bytes_per_slot());
 	l.idx_k_tail = bump.reserve(model::slots * model::idx_k_tail_bytes_per_slot());
 	l.block_tables = bump.reserve(model::slots * model::kv_table_blocks * u32);
-	l.token_ids = bump.reserve(qwen4_prefill::default_max_chunk_tokens * u32);
+	l.token_ids = bump.reserve(model::prefill_max_chunk_tokens * u32);
 	l.row_slots = bump.reserve(model::max_verify_rows * u32);
 	l.row_positions = bump.reserve(model::max_verify_rows * u32);
 	l.sampling_rules = bump.reserve(model::slots * sizeof(sampling::Rule));

@@ -97,7 +97,7 @@ export inline constexpr std::size_t max_batched_table_entries = 4096;
 	auto bump = model::BumpCursor{};
 	constexpr auto u32 = sizeof(std::uint32_t);
 	auto l = ControlStagingLayout{};
-	l.token_ids = bump.reserve(qwen4_prefill::default_max_chunk_tokens * u32);
+	l.token_ids = bump.reserve(model::prefill_max_chunk_tokens * u32);
 	l.row_slots = bump.reserve(model::max_verify_rows * u32);
 	l.row_positions = bump.reserve(model::max_verify_rows * u32);
 	l.sampling_rules = bump.reserve(model::slots * sizeof(sampling::Rule));
@@ -365,7 +365,7 @@ struct PrefillCardView {
 	driver::CUdeviceptr kv_base = hw.kv_pool_slabs[idx].address();
 	static constexpr auto& pws = qwen4_prefill::prefill_workspace;
 	using Inbox = qwen4_prefill::PrefillHcInjectParams::Inbox;
-	static_assert(sched::tuning.chunk_tokens <= qwen4_prefill::moe_max_subchunk_tokens && sched::tuning.chunk_tokens <= model::df2_window);
+	static_assert(sched::tuning.chunk_tokens <= model::prefill_max_chunk_tokens && model::prefill_max_chunk_tokens <= model::df2_window);
 	std::uint32_t chunk_tokens = core::narrow<std::uint32_t>(input.chunk.tokens.size());
 	std::uint32_t pos0 = core::narrow<std::uint32_t>(input.chunk.from);
 	std::uint32_t prompt_len = pos0 + chunk_tokens;

@@ -49,8 +49,8 @@ static_assert(model::df2_layers == 5 && model::df2_block_size == 8 && model::df2
               model::max_verify_rows == 64 && model::max_draft_tokens == 63 && model::slots == 8);
 
 constexpr Count prefill_ws = model::prefill_workspace.total_bytes;
-static_assert(prefill_ws > 428 * mib && prefill_ws <= model::decode_flags.nvlink_tile_flags &&
-              model::workspace_bytes == model::allocated(model::decode_flags.end) && model::workspace_bytes == 430 * mib &&
+static_assert(prefill_ws > 198 * mib && prefill_ws <= model::decode_flags.nvlink_tile_flags &&
+              model::workspace_bytes == model::allocated(model::decode_flags.end) && model::workspace_bytes == 200 * mib &&
               model::workspace_bytes % model::allocation_granularity == 0 && model::workspace_bytes < 512 * mib);
 
 [[nodiscard]] constexpr auto layer_schedule_exact() -> bool {

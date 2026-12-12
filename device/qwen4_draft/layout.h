@@ -89,8 +89,8 @@ static_assert(__is_trivially_copyable(Dflash2InjectParams) && __is_standard_layo
               __is_trivially_copyable(Dflash2DraftParams) && __is_standard_layout(Dflash2DraftParams) && sizeof(Dflash2DraftParams) <= 256U);
 
 struct Dflash2WorkspaceLayout {
-	// Tap injection follows the last MoE read. Final HC regenerates the LM row afterward.
-	static constexpr auto scratch = model::prefill_workspace.hidden_rows;
+	// Injection follows the final MoE combine on the same stream. The peer writes only to its own inbox.
+	static constexpr auto scratch = model::prefill_workspace.moe_slot_out;
 	Count hidden_rows, block_norm, block_delta, block_q, block_k, block_v;
 	Count attn_split_out, attn_split_lse, block_sub_out, mlp_gate_up;
 	Count screen_approx, screen_upper, cta_top16, local_top16, peer_top16, global_top16;

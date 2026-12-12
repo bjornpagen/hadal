@@ -55,7 +55,7 @@ struct PrefillGemm {
 #if defined(__CUDA_ARCH__)
 	__attribute__((device, always_inline)) static void run_dense(PrefillParams const& params) {
 		static_assert(!Core::with_step_scales && !prims::HasTensorScale2Epilogue<WeightDecoder>);
-		detail::check_invariant(params.chunk_tokens > 0U && params.chunk_tokens <= default_max_chunk_tokens);
+		detail::check_invariant(params.chunk_tokens > 0U && params.chunk_tokens <= model::prefill_max_chunk_tokens);
 		detail::OpSchedule const sched = detail::make_op_schedule<NTile, KTile>(params.gemm_op);
 		auto& layout = prims::shared_layout<budget, SharedLayout>();
 		Ring const ring = Ring::at(layout.barriers);
