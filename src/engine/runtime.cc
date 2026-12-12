@@ -264,6 +264,8 @@ template<kv::Geometry G>
 	if (!compute_streams) { return std::unexpected(compute_streams.error()); }
 	auto transfer_streams = acquire(stream);
 	if (!transfer_streams) { return std::unexpected(transfer_streams.error()); }
+	auto completions = acquire([&](std::size_t c) { return contexts[c].create_event(); });
+	if (!completions) { return std::unexpected(completions.error()); }
 	auto mega = acquire([&](std::size_t c) { return qwen4_mega::load(contexts[c]); });
 	if (!mega) { return std::unexpected(mega.error()); }
 	auto prefill = acquire([&](std::size_t c) { return qwen4_prefill::load(contexts[c]); });
@@ -327,6 +329,7 @@ template<kv::Geometry G>
 	    .contexts = std::move(contexts),
 	    .compute_streams = std::move(*compute_streams),
 	    .transfer_streams = std::move(*transfer_streams),
+	    .completions = std::move(*completions),
 	    .mega_programs = std::move(*mega),
 	    .prefill_programs = std::move(*prefill),
 	    .draft_programs = std::move(*draft),

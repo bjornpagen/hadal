@@ -144,6 +144,8 @@ export struct DeviceHardware {
 	std::array<driver::Context, model::cards> contexts;
 	std::array<driver::Stream, model::cards> compute_streams;
 	std::array<driver::Stream, model::cards> transfer_streams;
+	// The owner completes each pair before recording the next phase, including KV before compute.
+	std::array<driver::Event, model::cards> completions;
 	std::array<qwen4_mega::MegaProgram, model::cards> mega_programs;
 	std::array<qwen4_prefill::PrefillProgram, model::cards> prefill_programs;
 	std::array<qwen4_draft::DraftProgram, model::cards> draft_programs;
@@ -282,32 +284,22 @@ export template<class Fn>
 export [[nodiscard]] auto wait_streams(DeviceHardware const& hw, std::array<driver::Stream, model::cards> const& streams,
                                        std::chrono::steady_clock::time_point deadline, std::string_view phase)
     -> core::Result<void, EngineError> {
-	auto ev0 = hw.contexts[0].create_event();
-	auto ev1 = hw.contexts[1].create_event();
-	if (!ev0 || !ev1) {
-		return std::unexpected(from_device_error(!ev0 ? ev0.error() : ev1.error()));
-	}
-	if (auto const r0 = ev0->record(streams[0]); !r0) {
-		return std::unexpected(from_device_error(r0.error()));
-	}
-	if (auto const r1 = ev1->record(streams[1]); !r1) {
-		return std::unexpected(from_device_error(r1.error()));
-	}
-	auto const w0 = ev0->wait_until(deadline);
-	if (!w0) {
-		return std::unexpected(from_device_error(w0.error()));
-	}
-	if (*w0 != driver::EventState::Complete) {
-		return refuse(EngineFault::RuntimeFailed, std::format("{} timed out on card 0", phase));
-	}
-	auto const w1 = ev1->wait_until(deadline);
-	if (!w1) {
-		return std::unexpected(from_device_error(w1.error()));
-	}
-	if (*w1 != driver::EventState::Complete) {
-		return refuse(EngineFault::RuntimeFailed, std::format("{} timed out on card 1", phase));
-	}
-	return {};
+	auto const& events = hw.completions;
+	auto const records = std::array{events[0].record(streams[0]), events[1].record(streams[1])};
+	// A submission or query can fail on just one card. Still drain the other to the same deadline.
+	auto const finish = [&](std::size_t card) -> core::Result<void, EngineError> {
+		if (!records[card]) { return std::unexpected(from_device_error(records[card].error())); }
+		auto const state = events[card].wait_until(deadline);
+		if (!state) { return std::unexpected(from_device_error(state.error())); }
+		if (*state != driver::EventState::Complete) {
+			return refuse(EngineFault::RuntimeFailed, std::format("{} timed out on card {}", phase, card));
+		}
+		return {};
+	};
+	auto first = finish(0);
+	auto second = finish(1);
+	if (!first) { return first; }
+	return second;
 }
 
 [[nodiscard]] auto stage_and_upload(DeviceHardware& hw, std::size_t card_idx, driver::Stream const& stream,
@@ -1017,6 +1009,8 @@ export struct CudaBackend {
 		auto const idx_sub_bytes = model::idx_head_dim * std::size_t{2};
 		auto const layer_idx_bytes = sub_blocks * idx_sub_bytes;
 
+		auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+		auto const drain = [&] { return wait_streams(hw, hw.transfer_streams, deadline, "apply_kv"); };
 		auto table_cursor = std::size_t{0};
 		// Each card owns disjoint bytes and issues every read and reuse on the same ordered transfer stream.
 		auto const transfer = [&](auto const& cmd, HostBlockDir direction) -> core::Result<void, EngineError> {
@@ -1036,8 +1030,9 @@ export struct CudaBackend {
 			});
 		};
 
+		auto applied = core::Result<void, EngineError>{};
 		for (auto const& op : ops) {
-			auto const applied = core::match(
+			applied = core::match(
 			    op,
 			    [&](kv::ZeroBlock const& cmd) -> core::Result<void, EngineError> {
 				    return both_cards([&](std::size_t c) -> core::Result<void, EngineError> {
@@ -1096,10 +1091,7 @@ export struct CudaBackend {
 			    },
 			    [&](kv::SetTableEntry const& cmd) -> core::Result<void, EngineError> {
 				    if (table_cursor >= max_batched_table_entries) {
-					    if (auto const waited = wait_streams(hw, hw.transfer_streams,
-					                                         std::chrono::steady_clock::now() + std::chrono::seconds{10}, "kv_table"); !waited) {
-						    return waited;
-					    }
+					    if (auto const waited = drain(); !waited) { return waited; }
 					    table_cursor = 0;
 				    }
 				    auto const entry = std::array{cmd.block};
@@ -1126,26 +1118,12 @@ export struct CudaBackend {
 			    },
 			    [&](kv::ParkSnapshot const& cmd) { return transfer(cmd, HostBlockDir::ParkDtoH); },
 			    [&](kv::RestoreSnapshot const& cmd) { return transfer(cmd, HostBlockDir::RestoreHtoD); });
-			if (!applied) {
-				return applied;
-			}
+			if (!applied) { break; }
 		}
 
-		// The CPU must not overwrite table staging while the transfer streams are reading it.
-		auto const ordered = both_cards([&](std::size_t c) -> core::Result<void, EngineError> {
-			auto event = hw.contexts[c].create_event();
-			if (!event) { return std::unexpected(from_device_error(event.error())); }
-			if (auto const rec = event->record(hw.transfer_streams[c]); !rec) { return std::unexpected(from_device_error(rec.error())); }
-			if (auto const w = hw.compute_streams[c].wait(*event); !w) { return std::unexpected(from_device_error(w.error())); }
-			return {};
-		});
-		if (!ordered) {
-			return ordered;
-		}
-		if (table_cursor > 0) {
-			return wait_streams(hw, hw.transfer_streams, std::chrono::steady_clock::now() + std::chrono::seconds{30}, "apply_kv");
-		}
-		return {};
+		// A final snapshot or partially submitted copy can be the last use of a slab, with no later compute to wait on it.
+		if (auto const waited = drain(); !waited) { return waited; }
+		return applied;
 	}
 
 	[[nodiscard]] auto launch_prefill(DeviceHardware& hw, PrefillStepInput const& input) const -> core::Result<void, EngineError> {
