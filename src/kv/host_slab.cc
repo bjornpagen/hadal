@@ -38,7 +38,7 @@ public:
 
 	[[nodiscard]] static constexpr auto capacity() -> Count { return Capacity; }
 	[[nodiscard]] auto live_count() const -> Count { return slots_.live_count(); }
-	[[nodiscard]] auto free_slots() const -> Count { return Capacity - slots_.live_count() - slots_.retired_count(); }
+	[[nodiscard]] auto free_slots() const -> Count { return slots_.free_count(); }
 	[[nodiscard]] auto full() const -> bool { return free_slots() == 0; }
 
 	template<Geometry G>

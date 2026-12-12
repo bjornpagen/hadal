@@ -137,8 +137,8 @@ public:
 			return;
 		}
 		req->wanted = Wanted::End;
-		if (auto const slot = slot_of(handle)) {
-			slots_[slot->index()] = Leaving{.request = handle, .read = read_of(slots_[slot->index()])};
+		if (auto const slot = std::ranges::find(slots_, std::optional{handle}, occupant); slot != slots_.end()) {
+			*slot = Leaving{.request = handle, .read = read_of(*slot)};
 		}
 	}
 
@@ -195,11 +195,11 @@ public:
 			    occ,
 			    [](Idle) -> SlotFacts { return Vacant{}; },
 			    [&](Reading const& r) -> SlotFacts {
-				    auto const& req = look(r.request);
+				    auto const& req = requests_.get(r.request);
 				    return Prefilling{.request = r.request, .prompt_tokens = req.context.size(), .cached_tokens = req.cached.value_or(0), .prefilled_tokens = r.read};
 			    },
 			    [&](Writing const& w) -> SlotFacts {
-				    auto const& req = look(w.request);
+				    auto const& req = requests_.get(w.request);
 				    return Decoding{.request = w.request, .prompt_tokens = req.prompt_tokens, .cached_tokens = req.cached.value_or(0), .generated_tokens = generated(req)};
 			    },
 			    [](Leaving const& l) -> SlotFacts { return Finishing{.request = l.request}; });
@@ -211,7 +211,7 @@ public:
 
 	[[nodiscard]] auto pool() const -> kv::BasicPool<G> const& { return *pool_; }
 	[[nodiscard]] auto cache() const -> prefix::BasicCache<G> const& { return *cache_; }
-	[[nodiscard]] auto context(RequestHandle request) const -> std::span<Token const> { return look(request).context; }
+	[[nodiscard]] auto context(RequestHandle request) const -> std::span<Token const> { return requests_.get(request).context; }
 	[[nodiscard]] auto contains(RequestHandle request) const -> bool { return requests_.try_get(request).has_value(); }
 
 private:
@@ -222,14 +222,6 @@ private:
 		core::invariant(std::holds_alternative<Expect>(done));
 		return std::get<Expect>(done);
 	}
-
-	[[nodiscard]] auto look(RequestHandle handle) const -> Request const& {
-		auto const found = requests_.try_get(handle);
-		core::invariant(found.has_value());
-		return *found;
-	}
-
-	[[nodiscard]] auto look(RequestHandle handle) -> Request& { return requests_.get(handle); }
 
 	template<class Fn>
 	auto for_each_slot(Fn fn) const -> void {
@@ -249,30 +241,18 @@ private:
 		return core::match(
 		    occ,
 		    [](Idle) { return Count{0}; },
-		    [&](Writing const& w) { return look(w.request).context.size() - 1; },
+		    [&](Writing const& w) { return requests_.get(w.request).context.size() - 1; },
 		    [](auto const& state) { return state.read; });
 	}
 
-	[[nodiscard]] auto slot_of(RequestHandle handle) const -> std::optional<kv::Slot> {
-		auto found = std::optional<kv::Slot>{};
-		for_each_slot([&](kv::Slot slot, Occupancy const& occ) {
-			if (occupant(occ) == handle) {
-				found = slot;
-			}
-		});
-		return found;
-	}
-
-	[[nodiscard]] auto live() const -> Count {
-		return core::narrow<Count>(std::ranges::count_if(slots_, [](Occupancy const& o) { return !std::holds_alternative<Idle>(o); }));
-	}
+	[[nodiscard]] auto live() const -> Count { return requests_.live_count() - queue_.size(); }
 
 	[[nodiscard]] auto newest() const -> kv::Slot {
 		auto best = std::optional<kv::Slot>{};
 		auto stamp = std::uint64_t{0};
 		for_each_slot([&](kv::Slot slot, Occupancy const& occ) {
 			if (auto const handle = occupant(occ)) {
-				auto const admitted = look(*handle).admitted;
+				auto const admitted = requests_.get(*handle).admitted;
 				core::invariant(admitted.has_value());
 				if (!best || *admitted > stamp) {
 					best = slot;
@@ -290,7 +270,7 @@ private:
 		auto const read = read_of(occ);
 		auto const handle = occupant(occ);
 		core::invariant(handle.has_value());
-		auto const& req = look(*handle);
+		auto const& req = requests_.get(*handle);
 		slots_[slot.index()] = Idle{};
 		if (read == 0) {
 			cache_->abandon(*pool_, slot);
@@ -319,7 +299,7 @@ private:
 		auto const handle = occupant(slots_[slot.index()]);
 		core::invariant(handle.has_value());
 		auto const cached = vacate(device, slot);
-		auto& req = look(*handle);
+		auto& req = requests_.get(*handle);
 		auto const counts = usage(req);
 		auto ending = [&] -> Ending {
 			switch (reason) {
@@ -344,7 +324,7 @@ private:
 			}
 		});
 		std::erase_if(queue_, [&](RequestHandle handle) {
-			auto const& req = look(handle);
+			auto const& req = requests_.get(handle);
 			if (req.wanted == Wanted::Run) {
 				return false;
 			}
@@ -364,7 +344,7 @@ private:
 		auto needed = model::divide_up(req.context.size(), G.block_tokens) + 1;
 		for_each_slot([&](kv::Slot slot, Occupancy const& occ) {
 			if (auto const handle = occupant(occ)) {
-				auto const blocks = model::divide_up(look(*handle).context.size(), G.block_tokens);
+				auto const blocks = model::divide_up(requests_.get(*handle).context.size(), G.block_tokens);
 				needed += blocks - std::min(blocks, pool_->table_size(slot)) + 1;
 			}
 		});
@@ -375,7 +355,7 @@ private:
 	auto admit(D& device, std::vector<Event>& events) -> void {
 		for (auto pos = Count{0}; pos < queue_.size() && live() < model::slots;) {
 			auto const handle = queue_[pos];
-			auto& req = look(handle);
+			auto& req = requests_.get(handle);
 			auto match = cache_->lookup(req.context);
 			if (match.wait) {
 				pos += 1;
@@ -412,7 +392,7 @@ private:
 	auto pause(D& device, kv::Slot slot, std::vector<Event>& events) -> void {
 		auto const handle = occupant(slots_[slot.index()]);
 		core::invariant(handle.has_value());
-		auto& req = look(*handle);
+		auto& req = requests_.get(*handle);
 		req.parked = vacate(device, slot);
 		queue_.push_front(*handle);
 		counters_.preemptions += 1;
@@ -426,7 +406,7 @@ private:
 		auto best = std::optional<kv::Slot>{};
 		auto const key = [&](kv::Slot slot) {
 			auto const& r = std::get<Reading>(slots_[slot.index()]);
-			auto const& req = look(r.request);
+			auto const& req = requests_.get(r.request);
 			return std::pair{(rounds_ + 1) % 2 == 1 ? (req.context.size() - r.read) : req.arrival, *req.admitted};
 		};
 		for_each_slot([&](kv::Slot slot, Occupancy const& occ) {
@@ -438,7 +418,7 @@ private:
 			return std::nullopt;
 		}
 		auto const& r = std::get<Reading>(slots_[best->index()]);
-		auto const& req = look(r.request);
+		auto const& req = requests_.get(r.request);
 		auto const ahead = req.points.after(r.read);
 		auto end = std::min(req.context.size(), r.read + T.chunk_tokens);
 		if (!ahead.empty()) {
@@ -488,7 +468,7 @@ private:
 					extends.reserve(decoding.size() + 1);
 					for (auto const slot : decoding) {
 						auto const handle = std::get<Writing>(slots_[slot.index()]).request;
-						auto const& req = look(handle);
+						auto const& req = requests_.get(handle);
 						auto const pos = req.context.size() - 1;
 						auto const rem = req.limit - generated(req);
 						core::invariant(rem >= 1);
@@ -531,7 +511,7 @@ private:
 
 	template<kv::Device D>
 	auto commit(D& device, kv::Slot slot, RequestHandle handle, std::span<Token const> tokens, std::vector<Event>& events) -> void {
-		auto const& req = look(handle);
+		auto const& req = requests_.get(handle);
 		core::invariant(generated(req) <= req.limit && std::ranges::none_of(tokens.first(tokens.size() - 1), ends_turn));
 		auto const stops = ends_turn(tokens.back());
 		if (auto reported = std::vector<Token>{tokens.begin(), tokens.end() - (stops ? 1 : 0)}; !reported.empty()) {
@@ -556,7 +536,7 @@ private:
 			// The scheduler reserves headroom. Only the verifier knows the proposal count and whether EOS omitted the bonus.
 			counters_.drafted_tokens += accepted.drafted_count;
 			counters_.accepted_tokens += accepted.accepted_drafts;
-			auto& req = look(row.request);
+			auto& req = requests_.get(row.request);
 			core::invariant(req.context.size() == row.position + 1);
 			req.context.append_range(accepted.tokens);
 			if (auto leaving = core::alternative<Leaving>(slots_[row.slot.index()])) {
@@ -572,7 +552,7 @@ private:
 		counters_.prefill_chunks += 1;
 		counters_.prefill_tokens += chunk.tokens.size();
 		auto const read = chunk.from + chunk.tokens.size();
-		auto& req = look(chunk.request);
+		auto& req = requests_.get(chunk.request);
 		auto leaving = core::alternative<Leaving>(slots_[chunk.slot.index()]);
 		if (leaving) {
 			leaving->read = read;

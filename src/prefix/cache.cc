@@ -108,14 +108,10 @@ public:
 	template<kv::Device D>
 	[[nodiscard]] auto restore(D& device, kv::BasicPool<G>& pool, kv::Slot slot, HostHit const& host_hit)
 	    -> core::Result<Count, kv::RestoreRefused> {
-		core::invariant(host_slab_.try_get(host_hit.snapshot).has_value());
-		auto const needed = host_hit.state.kv_blocks(G.block_tokens) + G.snapshot_blocks;
-		while (pool.free_blocks() < needed || pool.snapshots() == G.snapshot_capacity) {
-			if (!evict_one(device, pool, host_hit.snapshot)) {
-				break;
-			}
-		}
 		auto restored = pool.restore_snapshot(device, host_slab_, host_hit.snapshot);
+		while (!restored && evict_one(device, pool, host_hit.snapshot)) {
+			restored = pool.restore_snapshot(device, host_slab_, host_hit.snapshot);
+		}
 		if (!restored) {
 			return std::unexpected(restored.error());
 		}
@@ -300,11 +296,9 @@ private:
 		auto& snapshot = tree_.get(leaf).snapshot;
 		auto const snap_handle = snapshot->handle;
 		auto const mark = snapshot->mark;
-		auto const tokens = tree_.sequence(leaf);
 		auto const kv_blocks = tree_.path(leaf);
 		auto const state = pool.snapshot_state(snap_handle);
 		core::invariant(state.has_value());
-		erase_host_sequence(tokens);
 		auto parked = pool.park_snapshot(device, host_slab_, snap_handle, kv_blocks);
 		// Eviction cannot make room across the host run being restored.
 		auto largest = kv::host_dma_blocks(G);
@@ -323,7 +317,7 @@ private:
 		}
 		auto outcome = EvictOutcome::Discarded;
 		if (parked) {
-			host_entries_.push_back({.tokens = tokens, .handle = *parked, .state = *state, .mark = mark});
+			host_entries_.push_back({.tokens = tree_.sequence(leaf), .handle = *parked, .state = *state, .mark = mark});
 			outcome = EvictOutcome::ParkedToHost;
 		} else {
 			pool.drop_snapshot(snap_handle);

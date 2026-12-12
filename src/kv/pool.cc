@@ -109,7 +109,7 @@ public:
 	auto operator=(BasicPool&&) noexcept -> BasicPool& = default;
 	~BasicPool() = default;
 
-	[[nodiscard]] auto free_blocks() const -> Count { return G.pool_blocks - blocks_.live_count() - blocks_.retired_count(); }
+	[[nodiscard]] auto free_blocks() const -> Count { return blocks_.free_count(); }
 	[[nodiscard]] auto held_only_blocks() const -> Count { return held_only_; }
 	[[nodiscard]] auto snapshots() const -> Count { return snapshots_.live_count(); }
 	[[nodiscard]] auto table_size(Slot slot) const -> Count { return tables_[slot.index()].size; }
@@ -341,14 +341,10 @@ private:
 		return parts | std::views::transform(index_of) | std::ranges::to<std::vector>();
 	}
 
-	[[nodiscard]] auto kv(BlockHandle block) const -> KvBlock const& {
-		auto const use = blocks_.try_get(block);
-		core::invariant(use.has_value() && std::holds_alternative<KvBlock>(*use));
-		return std::get<KvBlock>(*use);
-	}
-
-	[[nodiscard]] auto kv(BlockHandle block) -> KvBlock& {
-		auto& use = blocks_.get(block);
+	template<class Self>
+	    requires std::is_lvalue_reference_v<Self&&>
+	[[nodiscard]] auto kv(this Self&& self, BlockHandle block) -> auto& {
+		auto& use = std::forward<Self>(self).blocks_.get(block);
 		core::invariant(std::holds_alternative<KvBlock>(use));
 		return std::get<KvBlock>(use);
 	}
@@ -362,7 +358,7 @@ private:
 	}
 
 	[[nodiscard]] auto snapshot_shortage(Count needed) const -> std::optional<SnapshotShortage> {
-		if (snapshots_.live_count() + snapshots_.retired_count() == G.snapshot_capacity) {
+		if (snapshots_.free_count() == 0) {
 			return SnapshotShortage::Capacity;
 		}
 		return free_blocks() < needed ? std::optional{SnapshotShortage::Blocks} : std::nullopt;

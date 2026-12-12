@@ -52,18 +52,19 @@ public:
 		return handle_of(idx);
 	}
 
-	[[nodiscard]] auto try_get(H handle) -> std::optional<T&> {
-		auto const idx = index_of(handle);
-		return idx ? std::optional<T&>{*slots_[*idx].value} : std::nullopt;
+	template<class Self>
+	    requires std::is_lvalue_reference_v<Self&&>
+	[[nodiscard]] auto try_get(this Self&& self, H handle) -> std::optional<decltype(*self.slots_.front().value)> {
+		if (auto const idx = self.index_of(handle)) {
+			return *std::forward<Self>(self).slots_[*idx].value;
+		}
+		return std::nullopt;
 	}
 
-	[[nodiscard]] auto try_get(H handle) const -> std::optional<T const&> {
-		auto const idx = index_of(handle);
-		return idx ? std::optional<T const&>{*slots_[*idx].value} : std::nullopt;
-	}
-
-	[[nodiscard]] auto get(H handle) -> T& {
-		auto found = try_get(handle);
+	template<class Self>
+	    requires std::is_lvalue_reference_v<Self&&>
+	[[nodiscard]] auto get(this Self&& self, H handle) -> auto& {
+		auto const found = std::forward<Self>(self).try_get(handle);
 		core::invariant(found.has_value());
 		return *found;
 	}
@@ -75,6 +76,8 @@ public:
 		slot.value.reset();
 		if (++slot.generation <= generation_limit) {
 			free_[free_count_++] = *idx;
+		} else {
+			++retired_count_;
 		}
 	}
 
@@ -84,14 +87,9 @@ public:
 		       std::views::transform([this](std::size_t idx) { return handle_of(idx); });
 	}
 
-	[[nodiscard]] auto live_count() const -> std::size_t {
-		return core::narrow<std::size_t>(std::ranges::count_if(slots_, [](Slot const& s) { return s.value.has_value(); }));
-	}
-
-	[[nodiscard]] auto retired_count() const -> std::size_t {
-		return core::narrow<std::size_t>(
-		    std::ranges::count_if(slots_, [](Slot const& s) { return s.generation > generation_limit; }));
-	}
+	[[nodiscard]] auto free_count() const -> std::size_t { return free_count_; }
+	[[nodiscard]] auto retired_count() const -> std::size_t { return retired_count_; }
+	[[nodiscard]] auto live_count() const -> std::size_t { return Capacity - free_count_ - retired_count_; }
 
 private:
 	struct Slot {
@@ -114,6 +112,7 @@ private:
 	std::array<Slot, Capacity> slots_{};
 	std::array<std::size_t, Capacity> free_{};
 	std::size_t free_count_ = Capacity;
+	std::size_t retired_count_ = 0;
 };
 
 }
