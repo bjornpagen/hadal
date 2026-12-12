@@ -543,7 +543,7 @@ mega_tile_gemm_step(MegaExec& exec,
 	exec.sync_cta();
 }
 
-/** Scatters one 16x8 consumer MMA accumulator through SMEM in one 16-lane 128-bit `v4.u32` store transaction. */
+/** Each consumer warp owns its transpose scratch until the next warp or CTA barrier. */
 template<class StoreChunkFn>
 __attribute__((device, always_inline)) inline void
 scatter_gemm_tile_chunks(float (&scratch)[4][16][9], unsigned cw, prims::Accumulator acc, unsigned lane, unsigned local_base,
@@ -566,7 +566,6 @@ scatter_gemm_tile_chunks(float (&scratch)[4][16][9], unsigned cw, prims::Accumul
 			store_chunk(local_n, half_c, out_c);
 		}
 	}
-	prims::sync_warp();
 }
 
 template<unsigned OutRows>

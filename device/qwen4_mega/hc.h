@@ -56,7 +56,7 @@ __attribute__((device, always_inline)) inline void mix_from_normalized(MegaExec&
 
 		for (unsigned nt = 0U; nt < n_tiles; ++nt) {
 			unsigned const tok_base = nt * 8U;
-			// All four projections assign each output to the same consumer lane until the final scatter.
+			// All four projections keep each output lane-local and synchronize the CTA before reusing scatter scratch.
 			prims::Accumulator mixed{};
 			for (unsigned lane_c = 0U; lane_c < static_cast<unsigned>(model::hc_count); ++lane_c) {
 				mega_tile_gemm_step<DenseDecoder, static_cast<unsigned>(model::hc_hidden), static_cast<unsigned>(model::hc_lowrank),
@@ -94,7 +94,6 @@ __attribute__((device, always_inline)) inline void mix_from_normalized(MegaExec&
 					    }
 				    });
 			}
-			exec.sync_cta();
 		}
 	} else if constexpr (InjectMode == HcInjectMode::Enabled) {
 		if (exec.cta < up_col_tiles + static_cast<unsigned>(model::hc_count)) {

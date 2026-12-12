@@ -143,6 +143,7 @@ expert_unique_tile_gemm(MegaExec& exec, unsigned expert_id, unsigned rtile, MoeR
 			    };
 			    scatter_gemm_tile_chunks(sh.scratch, cw, acc0, exec.lane, nt_group * 8U, pair_count, store);
 			    if (nt_active == 2U) {
+				    prims::sync_warp();
 				    scatter_gemm_tile_chunks(sh.scratch, cw, acc1, exec.lane, (nt_group + 1U) * 8U, pair_count, store);
 			    }
 		    });

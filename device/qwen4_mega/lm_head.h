@@ -57,6 +57,8 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 	auto* const threshold_buf = ws.template operator()<float>(mega_workspace.lm_head_threshold);
 
 	auto publish_tile_to_grid = [&] __attribute__((always_inline)) (unsigned base, unsigned nb) {
+		// Each warp owns a separate list per row until thread zero reduces the tile.
+		exec.sync_cta();
 		if (exec.tid == 0U) {
 			for (unsigned b = 0U; b < nb; ++b) {
 				qwen4::reduce_cta_topk<top_k>(sh.cta_top64, sh.tmp_top64, sh.warp_top64[b], warps);
@@ -96,14 +98,14 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 #pragma unroll
 			for (unsigned i = 0U; i < 8U; ++i) { sh.h[b][exec.tid * 8U + i] = hv[i]; }
 			for (unsigned i = exec.lane; i < top_k; i += 32U) { sh.warp_top64[b][warp_base + i] = qwen4::padding; }
-			exec.sync_cta();
 			if (use_screened_fast) {
+				exec.sync_cta();
 				double l1 = 0.0, l2 = 0.0;
 				qwen4::compute_act_norms_f64(sh.h[b], sh.norm_l1_warp, sh.norm_l2_warp, exec.tid, exec.warp, exec.lane, exec, l1, l2);
 				if (exec.tid == 0U) { sh.norm_l1[b] = l1; sh.norm_l2[b] = l2; }
-				exec.sync_cta();
 			}
 		}
+		exec.sync_cta();
 
 		if (use_screened_fast) {
 			for (unsigned local_r = global_warp; local_r < static_cast<unsigned>(model::vocab_per_card); local_r += total_warps) {
@@ -130,7 +132,6 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 					}
 				}
 			}
-			exec.sync_cta();
 			publish_tile_to_grid(base, nb);
 
 			if (exec.cta == 0U) {
@@ -152,7 +153,6 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 						for (unsigned wi = 0U; wi < warps; ++wi) { tau = __builtin_fminf(tau, static_cast<float>(sh.norm_l1_warp[wi])); }
 						threshold_buf[b] = tau;
 					}
-					exec.sync_cta();
 				}
 			}
 			exec.broadcast_from_cta0(params.workspace);
@@ -162,14 +162,13 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 				float const* const upper_row = row_upper + b * model::vocab_per_card;
 				float const tau = threshold_buf[b];
 				for (unsigned i = exec.lane; i < top_k; i += 32U) { sh.warp_top64[b][warp_base + i] = qwen4::padding; }
-				exec.sync_cta();
+				prims::sync_warp();
 				for (unsigned local_r = global_warp; local_r < static_cast<unsigned>(model::vocab_per_card); local_r += total_warps) {
 					unsigned const global_tok = card_vocab_base + local_r;
 					if (upper_row[local_r] < tau || global_tok >= static_cast<unsigned>(model::sampled_vocabulary)) { continue; }
 					float const exact_logit = score_exact(b, row, slot, local_r, global_tok);
 					if (exec.lane == 0U) { qwen4::insert_topk_sorted<top_k>(sh.warp_top64[b] + warp_base, {.logit = exact_logit, .id = static_cast<int>(global_tok)}); }
 				}
-				exec.sync_cta();
 			}
 		} else {
 			for (unsigned b = 0U; b < nb; ++b) {
@@ -183,7 +182,6 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 						if (exec.lane == 0U) { qwen4::insert_topk_sorted<top_k>(sh.warp_top64[b] + warp_base, {.logit = exact_logit, .id = static_cast<int>(global_tok)}); }
 					}
 				}
-				exec.sync_cta();
 			}
 		}
 
@@ -201,7 +199,6 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 					                              ws_ptr<sampling::Candidate>(sampler, mega_workspace.lm_head_peer_top64) + off,
 					                              ws_ptr<unsigned>(sampler, model::decode_flags.lm_head_peer_flag), generation, merged_top64_buf + off);
 				}
-				exec.sync_cta();
 			}
 		}
 	}
