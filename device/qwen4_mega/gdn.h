@@ -161,12 +161,12 @@ __attribute__((device, always_inline)) inline void run_gdn_layer(MegaExec& exec,
 	constexpr unsigned qkv_row_tiles = static_cast<unsigned>(model::gdn_conv_channels_per_card / 64);
 	constexpr unsigned z_row_tiles = static_cast<unsigned>(model::gdn_v_heads_per_card * model::gdn_head_dim / 64);
 	constexpr unsigned conv_ctas = static_cast<unsigned>(model::gdn_conv_channels_per_card / static_cast<model::Count>(mega_threads));
-	static_assert(qkv_row_tiles == 64U && z_row_tiles == 32U && conv_ctas == 16U);
+	static_assert(qkv_row_tiles + 2U <= persistent_ctas && z_row_tiles <= persistent_ctas && conv_ctas <= persistent_ctas);
 
 	if (exec.cta < qkv_row_tiles) {
-		warp_specialized_dense_gemm<DenseDecoder, static_cast<unsigned>(model::gdn_conv_channels_per_card),
+		warp_specialized_dense_gemm<GemmOutput::Linear, DenseDecoder, static_cast<unsigned>(model::gdn_conv_channels_per_card),
 		                            static_cast<unsigned>(model::hidden)>(exec, sub_in, w.qkv_proj, w.qkv_scales, qkv_raw,
-		                                                                  params.active_rows, exec.cta, exec.cta + 1U);
+		                                                                  params.active_rows, exec.cta);
 	} else if (exec.cta < qkv_row_tiles + 2U) {
 		struct AbShared { float warp_acc[8][16][8]; };
 		auto& sh = arena_as<AbShared>(*exec.smem);
@@ -190,12 +190,12 @@ __attribute__((device, always_inline)) inline void run_gdn_layer(MegaExec& exec,
 			exec.sync_cta();
 		}
 	}
-	exec.sync_grid(params.workspace);
-
-	if (exec.cta < z_row_tiles) {
-		warp_specialized_dense_gemm<DenseDecoder, static_cast<unsigned>(model::gdn_v_heads_per_card * model::gdn_head_dim),
+	// Z shares only immutable input with QKV and A/B. Idle CTAs can start Z immediately.
+	constexpr unsigned z_begin = static_cast<unsigned>(persistent_ctas) - z_row_tiles;
+	if (exec.cta >= z_begin) {
+		warp_specialized_dense_gemm<GemmOutput::Linear, DenseDecoder, static_cast<unsigned>(model::gdn_v_heads_per_card * model::gdn_head_dim),
 		                            static_cast<unsigned>(model::hidden)>(exec, sub_in, w.z_proj, w.z_scales, z_buf, params.active_rows,
-		                                                                  exec.cta, exec.cta + 1U);
+		                                                                  exec.cta - z_begin);
 	}
 	exec.sync_grid(params.workspace);
 

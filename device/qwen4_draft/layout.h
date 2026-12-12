@@ -324,13 +324,11 @@ __attribute__((device, always_inline)) inline void load_bf16_vec_256(prims::Bf16
 template<unsigned TopK>
 __attribute__((device, always_inline)) inline void
 screen_draft_slot(qwen4::LmHeadPlanes const& planes, prims::Bf16 const* act_vec, unsigned cta, unsigned const* mask, float* approx,
-                  float* upper, DraftCandidate* top_buf, DraftCandidate* cta_out, double* l1_warp, double* l2_warp, float* rms_partials,
+                  float* upper, DraftCandidate* top_buf, DraftCandidate* cta_out, double* l1_warp, double* l2_warp,
                   unsigned tid, unsigned warp, unsigned ln, qwen4::BlockSync& sync) {
 	constexpr unsigned rows_per_cta = static_cast<unsigned>(model::vocab_per_card / 64U);
-	constexpr DraftCandidate sentinel = {.score = neg_inf_score, .token_id = 0xffffffffU};
 	qwen4::screen_and_rescore_cta<TopK>(
-	    planes, act_vec, cta * rows_per_cta, (cta + 1U) * rows_per_cta, approx, upper, top_buf, cta_out, l1_warp, l2_warp, rms_partials,
-	    tid, warp, ln, sync, sentinel, neg_inf_score,
+	    planes, act_vec, cta * rows_per_cta, (cta + 1U) * rows_per_cta, approx, upper, top_buf, cta_out, l1_warp, l2_warp, tid, warp, ln, sync,
 	    [&] __attribute__((always_inline)) (unsigned lr, unsigned gr) -> bool { return qwen4::warp_token_allowed(mask, lr, gr, ln); },
 	    [] __attribute__((always_inline)) (unsigned, unsigned) -> float { return 0.0F; });
 }

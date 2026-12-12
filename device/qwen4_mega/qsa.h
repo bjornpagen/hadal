@@ -51,20 +51,20 @@ __attribute__((device, always_inline)) inline void run_qsa_layer(MegaExec& exec,
 	static_assert(q_gate_tiles + 2U * kv_tiles + idx_qk_dim / 64U == persistent_ctas);
 
 	if (exec.cta < q_gate_tiles) {
-		warp_specialized_dense_gemm<DenseDecoder, static_cast<unsigned>(2 * model::qsa_q_heads_per_card * model::qsa_head_dim),
+		warp_specialized_dense_gemm<GemmOutput::Linear, DenseDecoder, static_cast<unsigned>(2 * model::qsa_q_heads_per_card * model::qsa_head_dim),
 		                            static_cast<unsigned>(model::hidden)>(exec, sub_in, w.q_gate_proj, w.q_gate_scales, q_gate_buf,
-		                                                                  params.active_rows, exec.cta, exec.cta + 1U);
+		                                                                  params.active_rows, exec.cta);
 	} else if (exec.cta < q_gate_tiles + 2U * kv_tiles) {
 		bool const is_v = exec.cta >= q_gate_tiles + kv_tiles;
 		unsigned const tile = (exec.cta - q_gate_tiles) % kv_tiles;
-		warp_specialized_dense_gemm<DenseDecoder, static_cast<unsigned>(model::qsa_kv_heads_per_card * model::qsa_head_dim),
+		warp_specialized_dense_gemm<GemmOutput::Linear, DenseDecoder, static_cast<unsigned>(model::qsa_kv_heads_per_card * model::qsa_head_dim),
 		                            static_cast<unsigned>(model::hidden)>(exec, sub_in, is_v ? w.v_proj : w.k_proj,
 		                                                                  is_v ? w.v_scales : w.k_scales, is_v ? v_buf : k_buf,
-		                                                                  params.active_rows, tile, tile + 1U);
+		                                                                  params.active_rows, tile);
 	} else {
 		unsigned const tile = exec.cta - (q_gate_tiles + 2U * kv_tiles);
-		warp_specialized_dense_gemm<prims::Bf16Tile, idx_qk_dim, static_cast<unsigned>(model::hidden)>(
-		    exec, sub_in, w.idx_qk_proj, nullptr, idx_qk_buf, params.active_rows, tile, tile + 1U);
+		warp_specialized_dense_gemm<GemmOutput::Linear, prims::Bf16Tile, idx_qk_dim, static_cast<unsigned>(model::hidden)>(
+		    exec, sub_in, w.idx_qk_proj, nullptr, idx_qk_buf, params.active_rows, tile);
 	}
 	exec.sync_grid(params.workspace);
 

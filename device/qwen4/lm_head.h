@@ -17,6 +17,13 @@ inline constexpr unsigned lm_head_top_k_bound = static_cast<unsigned>(sampling::
 inline constexpr unsigned nvlink_top64_bytes = lm_head_top_k_bound * static_cast<unsigned>(sizeof(sampling::Candidate));
 static_assert(nvlink_top64_bytes == 512U && model::vocab_per_card == 124'160 && model::vocab_per_card % 32 == 0);
 
+// A partial seed list already contains every legal token. At a finite cutoff a tie can still win by ID.
+[[nodiscard]] constexpr auto can_rescore(float upper, float cutoff) -> bool {
+	return cutoff > padding.logit && upper >= cutoff;
+}
+
+static_assert(!can_rescore(padding.logit, padding.logit) && !can_rescore(padding.logit, 0.0F) && can_rescore(0.0F, 0.0F));
+
 struct LmHeadPlanes {
 	prims::Chunk const *hi4, *mid4, *lo8;
 	LmHeadRowMeta const* row_meta;
@@ -163,7 +170,7 @@ exact_row_dot_warp(LmHeadPlanes const& planes, ActElem const* h_smem, unsigned l
 	prims::Chunk const* const mid4_chunks = planes.mid4 + static_cast<Count>(local_row) * 64;
 	prims::Chunk const* const lo8_chunks = planes.lo8 + static_cast<Count>(local_row) * 128;
 	float dot = 0.0F;
-#pragma unroll
+#pragma unroll 1
 	for (Count c = 0; c < 2; ++c) {
 		Count const ci = c * 32 + lane;
 		prims::Chunk const h4c = prims::load_constant(hi4_chunks + ci, once), m4c = prims::load_constant(mid4_chunks + ci, once);
@@ -173,7 +180,7 @@ exact_row_dot_warp(LmHeadPlanes const& planes, ActElem const* h_smem, unsigned l
 			unsigned const hw = h4c.word[wi], mw = m4c.word[wi], cb = static_cast<unsigned>(ci * 32 + wi * 8);
 			unsigned const lw0 = wi < 2 ? l8_lo.word[2 * wi] : l8_hi.word[2 * (wi - 2)];
 			unsigned const lw1 = wi < 2 ? l8_lo.word[2 * wi + 1] : l8_hi.word[2 * (wi - 2) + 1];
-#pragma unroll
+#pragma unroll 1
 			for (unsigned n = 0U; n < 8U; ++n) {
 				float const wf = reconstruct_bf16((hw >> (4U * n)) & 0xfU, (mw >> (4U * n)) & 0xfU,
 				                                  ((n < 4U ? lw0 : lw1) >> (8U * (n & 3U))) & 0xffU, meta, planes.exceptions, cb + n, once);
@@ -281,8 +288,8 @@ __attribute__((device, always_inline)) inline void reduce_cta_topk(Cand* acc, Ca
 template<unsigned TopK, class Cand, class ActElem, SyncPolicy Sync, class RowAllowedFn, class PenaltyFn>
 __attribute__((device, always_inline)) inline void
 screen_and_rescore_cta(LmHeadPlanes const& planes, ActElem const* h_smem, unsigned row_begin, unsigned row_end, float* approx_buf,
-                       float* upper_buf, Cand* smem_topk, Cand* cta_topk_out, double* warp_l1, double* warp_l2, float* tau_smem,
-                       unsigned tid, unsigned warp, unsigned lane, Sync& sync, Cand sentinel_cand, float neg_inf_score,
+                       float* upper_buf, Cand* smem_topk, Cand* cta_topk_out, double* warp_l1, double* warp_l2,
+                       unsigned tid, unsigned warp, unsigned lane, Sync& sync,
                        RowAllowedFn&& row_allowed, PenaltyFn&& penalty_fn) {
 	auto cmp = [] __attribute__((always_inline)) (Cand a, Cand b) -> bool { return cand_ranks_before(a, b); };
 	double norm_l1 = 0.0, norm_l2 = 0.0;
@@ -293,13 +300,13 @@ screen_and_rescore_cta(LmHeadPlanes const& planes, ActElem const* h_smem, unsign
 	for (unsigned local_row = row_begin + warp; local_row < row_end; local_row += 8U) {
 		unsigned const global_row = planes.row_offset + local_row;
 		if (!row_allowed(local_row, global_row)) {
-			if (lane == 0U) { approx_buf[local_row] = neg_inf_score; upper_buf[local_row] = neg_inf_score; }
+			if (lane == 0U) { approx_buf[local_row] = padding.logit; upper_buf[local_row] = padding.logit; }
 			continue;
 		}
 		float qsum[1];
 		hi4_tile_dot_warp<1U>(planes.hi4, h_mat, local_row, 1U, lane, qsum);
 		if (lane == 0U) {
-			float approx = neg_inf_score, upper = neg_inf_score;
+			float approx = padding.logit, upper = padding.logit;
 			compute_sound_screen_bounds(qsum[0], load_lm_head_row_meta(planes.row_meta, local_row, prims::policy<prims::Eviction::First>()),
 			                            norm_l1, norm_l2, penalty_fn(local_row, global_row), approx, upper);
 			approx_buf[local_row] = approx;
@@ -309,9 +316,9 @@ screen_and_rescore_cta(LmHeadPlanes const& planes, ActElem const* h_smem, unsign
 	sync.sync();
 
 	if (tid == 0U) {
-		for (unsigned i = 0U; i < TopK; ++i) { smem_topk[i] = sentinel_cand; }
+		for (unsigned i = 0U; i < TopK; ++i) { smem_topk[i] = make_cand<Cand>(padding.logit, static_cast<unsigned>(padding.id)); }
 		for (unsigned lr = row_begin; lr < row_end; ++lr) {
-			if (approx_buf[lr] > neg_inf_score * 0.5F) { insert_topk_sorted<TopK>(smem_topk, make_cand<Cand>(approx_buf[lr], lr), cmp); }
+			if (approx_buf[lr] > padding.logit) { insert_topk_sorted<TopK>(smem_topk, make_cand<Cand>(approx_buf[lr], lr), cmp); }
 		}
 	}
 	sync.sync();
@@ -321,19 +328,18 @@ screen_and_rescore_cta(LmHeadPlanes const& planes, ActElem const* h_smem, unsign
 		if (lr < static_cast<unsigned>(model::vocab_per_card)) {
 			unsigned const gr = planes.row_offset + lr;
 			float const exact = exact_row_dot_warp(planes, h_smem, lr, lane) - penalty_fn(lr, gr);
-			if (lane == 0U) { smem_topk[idx] = make_cand<Cand>(exact, gr); upper_buf[lr] = neg_inf_score; }
+			if (lane == 0U) { smem_topk[idx] = make_cand<Cand>(exact, gr); upper_buf[lr] = padding.logit; }
 		}
 	}
 	sync.sync();
 	if (tid == 0U) {
 		sort_topk_in_place<TopK>(smem_topk, cmp);
-		*tau_smem = cand_score(smem_topk[TopK - 1U]);
 	}
 	sync.sync();
-	float const tau = *tau_smem;
+	float const tau = cand_score(smem_topk[TopK - 1U]);
 
 	for (unsigned lr = row_begin + warp; lr < row_end; lr += 8U) {
-		if (upper_buf[lr] >= tau) {
+		if (can_rescore(upper_buf[lr], tau)) {
 			unsigned const gr = planes.row_offset + lr;
 			float const exact = exact_row_dot_warp(planes, h_smem, lr, lane) - penalty_fn(lr, gr);
 			if (lane == 0U) { approx_buf[lr] = exact; }
@@ -342,7 +348,7 @@ screen_and_rescore_cta(LmHeadPlanes const& planes, ActElem const* h_smem, unsign
 	sync.sync();
 	if (tid == 0U) {
 		for (unsigned lr = row_begin; lr < row_end; ++lr) {
-			if (upper_buf[lr] >= tau) { insert_topk_sorted<TopK>(smem_topk, make_cand<Cand>(approx_buf[lr], planes.row_offset + lr), cmp); }
+			if (can_rescore(upper_buf[lr], tau)) { insert_topk_sorted<TopK>(smem_topk, make_cand<Cand>(approx_buf[lr], planes.row_offset + lr), cmp); }
 		}
 		for (unsigned i = 0U; i < TopK; ++i) { cta_topk_out[i] = smem_topk[i]; }
 	}

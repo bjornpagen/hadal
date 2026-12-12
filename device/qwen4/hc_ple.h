@@ -91,14 +91,15 @@ hc_group_rmsnorm_4lane(prims::Bf16 const* h_row, prims::Bf16 const* norm_weights
 	}
 }
 
+[[nodiscard]] __attribute__((device, always_inline)) inline auto hc_z_silu(prims::Bf16x2 raw) -> prims::Bf16x2 {
+	return prims::pack_bf16x2(prims::sfu::fast_silu(prims::widen_first(raw) * 0.25F),
+	                          prims::sfu::fast_silu(prims::widen_second(raw) * 0.25F));
+}
+
 __attribute__((device, always_inline)) inline void hc_z_silu_row(prims::Bf16* z_row, unsigned tid) {
 	if (tid < static_cast<unsigned>(model::hc_lowrank / 2)) {
 		auto const reused = prims::policy<prims::Eviction::Last>();
-		prims::Bf16x2 const raw = load_bf16x2_at(z_row, static_cast<Count>(tid), reused);
-		store_bf16x2_at(z_row, static_cast<Count>(tid),
-		                prims::pack_bf16x2(prims::sfu::fast_silu(prims::widen_first(raw) * 0.25F),
-		                                   prims::sfu::fast_silu(prims::widen_second(raw) * 0.25F)),
-		                reused);
+		store_bf16x2_at(z_row, tid, hc_z_silu(load_bf16x2_at(z_row, tid, reused)), reused);
 	}
 }
 

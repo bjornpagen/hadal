@@ -64,13 +64,8 @@ __attribute__((device, always_inline)) inline void mix_from_normalized(MegaExec&
 	static_assert(down_row_tiles == 4U && up_col_tiles == 32U && up_col_tiles + model::hc_count <= persistent_ctas);
 
 	if (exec.cta < down_row_tiles) {
-		warp_specialized_dense_gemm<DenseDecoder, static_cast<unsigned>(model::hc_lowrank), static_cast<unsigned>(model::hc_hidden)>(
-		    exec, hn, weights.w_down, weights.w_down_scales, z_buf, active_rows, exec.cta, exec.cta + 1U);
-	}
-	exec.sync_grid(workspace);
-
-	for (unsigned row = exec.cta; row < active_rows; row += static_cast<unsigned>(persistent_ctas)) {
-		qwen4::hc_z_silu_row(z_buf + static_cast<model::Count>(row) * model::hc_lowrank, exec.tid);
+		warp_specialized_dense_gemm<GemmOutput::HcZ, DenseDecoder, static_cast<unsigned>(model::hc_lowrank), static_cast<unsigned>(model::hc_hidden)>(
+		    exec, hn, weights.w_down, weights.w_down_scales, z_buf, active_rows, exec.cta);
 	}
 	exec.sync_grid(workspace);
 

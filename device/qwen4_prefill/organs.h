@@ -37,15 +37,12 @@ struct LmHeadShared {
 	alignas(128) sampling::Survivors surv;
 	alignas(16) sampling::Rule rule_smem;
 	alignas(16) double warp_l1[8], warp_l2[8];
-	alignas(16) float tau_smem;
 };
 
 static_assert(sizeof(NormShared) <= static_cast<model::Count>(organ_norm_budget.shared_bytes) &&
               sizeof(GdnAbShared) <= static_cast<model::Count>(organ_ab_budget.shared_bytes) &&
               sizeof(MoeRouteShared) <= static_cast<model::Count>(organ_moe_route_budget.shared_bytes) &&
               sizeof(LmHeadShared) <= static_cast<model::Count>(organ_lm_head_budget.shared_bytes));
-
-inline constexpr float neg_inf_score = -1.0e30F;
 
 /** Shared NVLink4 CTA barrier + 4-lane HC injection tail used by both `run_hc_post_inject` and `run_moe_combine`. */
 __attribute__((device, always_inline)) inline void nvlink_sync_and_hc_inject(uint32_t count, uint32_t tok_offset, uint32_t use_nvlink,
@@ -368,8 +365,8 @@ __attribute__((device, always_inline)) inline void run_lm_head_last(PrefillLmHea
 
 	qwen4::screen_and_rescore_cta<top_k>(
 	    planes, sh.x_smem, row_begin, row_end, params.row_approx, params.row_upper, sh.cta_top64,
-	    params.cta_top64 + static_cast<model::Count>(cta) * lm_head_top_k, sh.warp_l1, sh.warp_l2, &sh.tau_smem, tid, prims::warp_in_block(),
-	    ln, sync, sampling::Candidate{.logit = organ_detail::neg_inf_score, .id = 0x7fffffff}, organ_detail::neg_inf_score,
+	    params.cta_top64 + static_cast<model::Count>(cta) * lm_head_top_k, sh.warp_l1, sh.warp_l2, tid, prims::warp_in_block(),
+	    ln, sync,
 	    [&] __attribute__((always_inline)) (unsigned lr, unsigned gr) -> bool { return qwen4::warp_token_allowed(params.grammar_mask, lr, gr, ln); },
 	    [&] __attribute__((always_inline)) (unsigned, unsigned gr) -> float {
 		    return (params.presence_bitset != nullptr && params.presence_penalty != 0.0F &&

@@ -12,7 +12,7 @@
 #include "prims/stage_ring.h"
 #include "prims/tile.h"
 #include "prims/tile_decode.h"
-#include "qwen4/common.h"
+#include "qwen4/hc_ple.h"
 #include "sampling/draw.h"
 
 #if defined(__CUDA_ARCH__)
@@ -151,12 +151,12 @@ struct alignas(16) GdnReplayEntry {
 	prims::Bf16 k[model::gdn_k_heads_per_card * model::gdn_head_dim], v[model::gdn_v_heads_per_card * model::gdn_head_dim];
 	float decay[model::gdn_v_heads_per_card], beta[model::gdn_v_heads_per_card];
 };
-struct alignas(8) MoeRoutePair { unsigned short row, top_k_slot; float weight; };
+struct alignas(4) MoeRoutePair { unsigned short row, top_k_slot; };
 struct alignas(8) RouterChoice { unsigned expert_id; float weight; };
 struct alignas(16) QsaSplitPartial { float max_logit, sum_exp, pad[2], acc[model::qsa_head_dim]; };
 
 static_assert(sizeof(GdnReplayEntry) * model::gdn_layers * model::max_verify_rows == model::gdn_replay_bytes_per_slot() &&
-              sizeof(MoeRoutePair) == 8 && sizeof(RouterChoice) == 8 &&
+              sizeof(MoeRoutePair) == 4 && sizeof(RouterChoice) == 8 &&
               sizeof(QsaSplitPartial) == (4 + model::qsa_head_dim) * sizeof(float));
 
 struct HcWeights {
@@ -222,7 +222,7 @@ struct MegaWorkspaceLayout {
 	model::Count qsa_q_gate_buf, qsa_k_buf, qsa_v_buf, qsa_idx_qk_buf;
 	model::Count qsa_idx_k_raw_ring, qsa_idx_k_staged, qsa_idx_k_staged_blk, qsa_idx_k_staged_slot;
 	model::Count qsa_idx_scores, qsa_selected_blocks, qsa_split_kv, qsa_attn_out;
-	model::Count moe_router_topk, moe_csr_offsets, moe_csr_active_experts, moe_csr_active_count, moe_csr_pairs;
+	model::Count moe_router_topk, moe_csr_offsets, moe_csr_active_experts, moe_csr_active_count, moe_csr_pairs, moe_shared_scalars;
 	model::Count moe_gate_buf, moe_up_buf, moe_hidden_buf;
 	model::Count moe_shared_gate, moe_shared_up, moe_shared_hidden, moe_shared_out, moe_slot_out, moe_work_counter;
 	model::Count lm_head_row_upper, lm_head_cta_top64;
@@ -258,6 +258,7 @@ struct MegaWorkspaceLayout {
 	l.moe_router_topk = b.reserve(M * model::top_k_experts * sizeof(RouterChoice));
 	l.moe_csr_offsets = b.reserve((model::num_experts + 1) * u32);                l.moe_csr_active_experts = b.reserve(model::num_experts * u32);
 	l.moe_csr_active_count = b.reserve(l2_line_bytes);                            l.moe_csr_pairs = b.reserve(M * model::top_k_experts * sizeof(MoeRoutePair));
+	l.moe_shared_scalars = b.reserve(M * f32);
 	l.moe_gate_buf = b.reserve(M * model::top_k_experts * model::moe_inter_per_card * bf);
 	l.moe_up_buf = b.reserve(M * model::top_k_experts * model::moe_inter_per_card * bf);
 	l.moe_hidden_buf = b.reserve(M * model::top_k_experts * model::moe_inter_per_card * bf);
@@ -275,6 +276,7 @@ struct MegaWorkspaceLayout {
 
 inline constexpr MegaWorkspaceLayout mega_workspace = compute_workspace_layout();
 static_assert(mega_workspace.total_bytes <= model::workspace_bytes && mega_workspace.hc_stream % l2_line_bytes == 0 &&
+              mega_workspace.moe_shared_scalars + model::max_verify_rows * sizeof(float) <= mega_workspace.moe_gate_buf &&
               mega_workspace.gdn_replay_ring % l2_line_bytes == 0 && mega_workspace.nvlink_peer_inbox % l2_line_bytes == 0 &&
               mega_workspace.lm_head_peer_top64 % l2_line_bytes == 0);
 
@@ -566,37 +568,41 @@ scatter_gemm_tile_chunks(float (&scratch)[4][16][9], unsigned cw, prims::Accumul
 	prims::sync_warp();
 }
 
-template<class DstOffFn>
+enum class GemmOutput : unsigned char { Linear, HcZ };
+
+template<GemmOutput Output, class DstOffFn>
 __attribute__((device, always_inline)) inline void
 scatter_gemm_tile(float (&scratch)[4][16][9], unsigned cw, prims::Accumulator acc, unsigned lane, unsigned local_base, unsigned n_count,
                   prims::Bf16* out_buf, DstOffFn&& dst_base_for) {
 	auto const reused = prims::policy<prims::Eviction::Last>();
 	scatter_gemm_tile_chunks(scratch, cw, acc, lane, local_base, n_count,
 	                         [&] __attribute__((always_inline)) (unsigned local_n, unsigned half_c, prims::Chunk out_c) {
+		                         // HC rounds the projection to BF16 before applying SiLU.
+		                         if constexpr (Output == GemmOutput::HcZ) {
+		                             for (auto& word : out_c.word) { word = qwen4::hc_z_silu({.bits = word}).bits; }
+		                         }
 		                         prims::store(aligned_ptr<prims::Chunk>(out_buf + dst_base_for(local_n)) + half_c, out_c, reused);
 	                         });
 }
 
 /** Warp-specialized dense GEMM (`[OutRows, InCols] @ [active_rows, InCols]^T`) over `MegaGemmShared<ActTile8x64>`. */
-template<prims::WeightTileDecoder Decoder, unsigned OutRows, unsigned InCols>
+template<GemmOutput Output, prims::WeightTileDecoder Decoder, unsigned OutRows, unsigned InCols>
 __attribute__((device, always_inline)) inline void
 warp_specialized_dense_gemm(MegaExec& exec, prims::Bf16 const* input_bf16, prims::Chunk const* weights, float const* scales,
-                            prims::Bf16* output_bf16, unsigned active_rows, unsigned row_tile_begin, unsigned row_tile_end) {
+                            prims::Bf16* output_bf16, unsigned active_rows, unsigned rtile) {
 	auto& sh = arena_as<MegaGemmShared<ActTile8x64>>(*exec.smem);
 	unsigned const n_tiles = (active_rows + static_cast<unsigned>(mma_tile_n) - 1U) / static_cast<unsigned>(mma_tile_n);
-	for (unsigned rtile = row_tile_begin; rtile < row_tile_end; ++rtile) {
-		unsigned const out_row_base = rtile * 64U;
-		for (unsigned nt = 0U; nt < n_tiles; ++nt) {
-			mega_tile_gemm_step<Decoder, OutRows, InCols, ActTile8x64, 1U>(
-			    exec, sh, rtile, nt, 1U, active_rows, input_bf16, weights, scales, 1.0F,
-			    [] __attribute__((always_inline)) (unsigned r) -> unsigned { return r; },
-			    [&] __attribute__((always_inline)) (unsigned cw, prims::Accumulator acc0, prims::Accumulator) {
-				    scatter_gemm_tile(sh.scratch, cw, acc0, exec.lane, nt * 8U, active_rows, output_bf16,
-				                      [&] __attribute__((always_inline)) (unsigned tok) -> model::Count {
-					                      return static_cast<model::Count>(tok) * OutRows + out_row_base + model::Count{16} * cw;
-				                      });
-			    });
-		}
+	unsigned const out_row_base = rtile * 64U;
+	for (unsigned nt = 0U; nt < n_tiles; ++nt) {
+		mega_tile_gemm_step<Decoder, OutRows, InCols, ActTile8x64, 1U>(
+		    exec, sh, rtile, nt, 1U, active_rows, input_bf16, weights, scales, 1.0F,
+		    [] __attribute__((always_inline)) (unsigned r) -> unsigned { return r; },
+		    [&] __attribute__((always_inline)) (unsigned cw, prims::Accumulator acc0, prims::Accumulator) {
+			    scatter_gemm_tile<Output>(sh.scratch, cw, acc0, exec.lane, nt * 8U, active_rows, output_bf16,
+			                      [&] __attribute__((always_inline)) (unsigned tok) -> model::Count {
+				                      return static_cast<model::Count>(tok) * OutRows + out_row_base + model::Count{16} * cw;
+			                      });
+		    });
 	}
 }
 

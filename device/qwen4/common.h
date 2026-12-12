@@ -8,6 +8,7 @@
 #include "model.h"
 #include "prims/chunk.h"
 #include "prims/numeric.h"
+#include "sampling/draw.h"
 
 #if defined(__CUDA_ARCH__)
 #include "prims/memory.h"
@@ -24,6 +25,8 @@ namespace engine::device::qwen4 {
 using Count = model::Count;
 
 inline constexpr Count l2_line_bytes = model::l2_line_bytes;
+
+inline constexpr sampling::Candidate padding = {.logit = -__builtin_inff(), .id = static_cast<int>(model::vocab)};
 
 enum class PleStorageFormat : unsigned char { Bf16 = 0, Fp8E4m3 = 1 };
 enum class HcInjectMode : unsigned char { Disabled = 0, Enabled = 1 };

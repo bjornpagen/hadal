@@ -46,12 +46,12 @@ __attribute__((device, always_inline)) inline void run_ple_engram(MegaExec& exec
 	constexpr unsigned conv_ctas = static_cast<unsigned>(model::hc_hidden / static_cast<model::Count>(mega_threads));
 	static_assert(key_row_tiles == 128U && val_row_tiles == 32U && conv_ctas == 32U && conv_ctas <= persistent_ctas);
 	for (unsigned rtile = exec.cta; rtile < key_row_tiles; rtile += static_cast<unsigned>(persistent_ctas)) {
-		warp_specialized_dense_gemm<prims::Bf16Tile, static_cast<unsigned>(model::hc_hidden), static_cast<unsigned>(model::hidden)>(
-		    exec, staging_bf16, w.w_key, nullptr, k_buf, params.active_rows, rtile, rtile + 1U);
+		warp_specialized_dense_gemm<GemmOutput::Linear, prims::Bf16Tile, static_cast<unsigned>(model::hc_hidden), static_cast<unsigned>(model::hidden)>(
+		    exec, staging_bf16, w.w_key, nullptr, k_buf, params.active_rows, rtile);
 	}
 	if (exec.cta < val_row_tiles) {
-		warp_specialized_dense_gemm<prims::Bf16Tile, static_cast<unsigned>(model::hidden), static_cast<unsigned>(model::hidden)>(
-		    exec, staging_bf16, w.w_val, nullptr, v_buf, params.active_rows, exec.cta, exec.cta + 1U);
+		warp_specialized_dense_gemm<GemmOutput::Linear, prims::Bf16Tile, static_cast<unsigned>(model::hidden), static_cast<unsigned>(model::hidden)>(
+		    exec, staging_bf16, w.w_val, nullptr, v_buf, params.active_rows, exec.cta);
 	}
 	exec.sync_grid(params.workspace);
 

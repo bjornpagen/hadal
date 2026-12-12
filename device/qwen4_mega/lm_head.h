@@ -56,7 +56,6 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 	auto* const merged_top64_buf = ws.template operator()<sampling::Candidate>(mega_workspace.lm_head_merged_top64);
 	auto* const threshold_buf = ws.template operator()<float>(mega_workspace.lm_head_threshold);
 
-	constexpr sampling::Candidate neg_inf_cand = {.logit = -__builtin_inff(), .id = static_cast<int>(model::vocab)};
 	auto ranks_before = [] __attribute__((always_inline)) (sampling::Candidate a, sampling::Candidate b) -> bool { return sampling::ranks_before(a, b); };
 	auto publish_tile_to_grid = [&] __attribute__((always_inline)) (unsigned nb) {
 		if (exec.tid == 0U) {
@@ -104,7 +103,7 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 			qwen4::unpack_chunk_only(prims::load(aligned_ptr<prims::Chunk>(h_final + static_cast<model::Count>(row) * model::hidden) + exec.tid, reused), hv);
 #pragma unroll
 			for (unsigned i = 0U; i < 8U; ++i) { sh.h[b][exec.tid * 8U + i] = hv[i]; }
-			for (unsigned i = exec.lane; i < top_k; i += 32U) { sh.warp_top64[b][exec.warp][i] = neg_inf_cand; }
+			for (unsigned i = exec.lane; i < top_k; i += 32U) { sh.warp_top64[b][exec.warp][i] = qwen4::padding; }
 			exec.sync_cta();
 			if (use_screened_fast) {
 				double l1 = 0.0, l2 = 0.0;
@@ -170,7 +169,7 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 				unsigned const row = sh.tile_rows[b], slot = params.row_slots[row];
 				float const* const upper_row = row_upper + static_cast<model::Count>(row) * model::vocab_per_card;
 				float const tau = threshold_buf[static_cast<model::Count>(row) * (l2_line_bytes / sizeof(float))];
-				for (unsigned i = exec.lane; i < top_k; i += 32U) { sh.warp_top64[b][exec.warp][i] = neg_inf_cand; }
+				for (unsigned i = exec.lane; i < top_k; i += 32U) { sh.warp_top64[b][exec.warp][i] = qwen4::padding; }
 				exec.sync_cta();
 				for (unsigned local_r = global_warp; local_r < static_cast<unsigned>(model::vocab_per_card); local_r += total_warps) {
 					unsigned const global_tok = card_vocab_base + local_r;

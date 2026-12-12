@@ -617,7 +617,7 @@ __attribute__((device, always_inline)) inline void hadal_mtp_draft_step_impl(Mtp
 			screen_draft_slot<Top64>(planes, smem.x_hc, cta, step_mask, ws.template operator()<float>(mtp_workspace.screen_approx),
 			                         ws.template operator()<float>(mtp_workspace.screen_upper), smem.phase.lm.top64_buf,
 			                         cta_top64 + static_cast<Count>(cta) * Top64, smem.phase.lm.norm_l1_warp, smem.phase.lm.norm_l2_warp,
-			                         smem.warp_partials, tid, warp, ln, sync);
+			                         tid, warp, ln, sync);
 		}
 		handoff();
 

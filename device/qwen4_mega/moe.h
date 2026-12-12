@@ -58,7 +58,7 @@ __attribute__((device, always_inline)) inline void run_router_topk(MegaExec& exe
 __attribute__((device, always_inline)) inline void moe_group_unique_det(MegaExec& exec, MegaParams const& params) {
 	if (exec.cta == 0U) {
 		struct CsrShared {
-			unsigned count[model::num_experts], active_flag[model::num_experts], warp_cnt[8], warp_act[8];
+			unsigned count[model::num_experts], warp_cnt[8], warp_act[8];
 		};
 		auto& sh = arena_as<CsrShared>(*exec.smem);
 		auto const* const topk = ws_ptr<RouterChoice>(params.workspace, mega_workspace.moe_router_topk);
@@ -76,10 +76,7 @@ __attribute__((device, always_inline)) inline void moe_group_unique_det(MegaExec
 			}
 		}
 		sh.count[e] = cnt;
-		sh.active_flag[e] = cnt > 0U ? 1U : 0U;
-		exec.sync_cta();
-
-		unsigned const w_cnt = prims::warp_sum(cnt), w_act = prims::warp_sum(sh.active_flag[e]);
+		unsigned const w_cnt = prims::warp_sum(cnt), w_act = prims::warp_sum(cnt > 0U ? 1U : 0U);
 		if (exec.lane == 0U) {
 			sh.warp_cnt[exec.warp] = w_cnt;
 			sh.warp_act[exec.warp] = w_act;
@@ -92,8 +89,9 @@ __attribute__((device, always_inline)) inline void moe_group_unique_det(MegaExec
 			if (w < exec.warp) { off_before += sh.warp_cnt[w]; act_before += sh.warp_act[w]; }
 		}
 		for (unsigned l = 0U; l < exec.lane; ++l) {
-			off_before += sh.count[exec.warp * 32U + l];
-			act_before += sh.active_flag[exec.warp * 32U + l];
+			unsigned const prior = sh.count[exec.warp * 32U + l];
+			off_before += prior;
+			act_before += prior > 0U ? 1U : 0U;
 		}
 
 		csr_offsets[e] = off_before;
@@ -104,11 +102,9 @@ __attribute__((device, always_inline)) inline void moe_group_unique_det(MegaExec
 				if (!row_is_active(params.active_row_mask, row)) { continue; }
 #pragma unroll
 				for (unsigned k = 0U; k < static_cast<unsigned>(model::top_k_experts); ++k) {
-					RouterChoice const choice = topk[static_cast<model::Count>(row) * model::top_k_experts + k];
-					if (choice.expert_id == e) {
+					if (topk[static_cast<model::Count>(row) * model::top_k_experts + k].expert_id == e) {
 						csr_pairs[cursor++] = {.row = static_cast<unsigned short>(row),
-						                       .top_k_slot = static_cast<unsigned short>(k),
-						                       .weight = choice.weight};
+						                       .top_k_slot = static_cast<unsigned short>(k)};
 					}
 				}
 			}
@@ -150,9 +146,9 @@ expert_unique_tile_gemm(MegaExec& exec, unsigned expert_id, unsigned rtile, MoeR
 				    }
 				    return static_cast<model::Count>(pair_begin + local_pair) * OutRows + out_row_base + model::Count{16} * cw;
 			    };
-			    scatter_gemm_tile(sh.scratch, cw, acc0, exec.lane, nt_group * 8U, pair_count, out_buf, dst_off);
+			    scatter_gemm_tile<GemmOutput::Linear>(sh.scratch, cw, acc0, exec.lane, nt_group * 8U, pair_count, out_buf, dst_off);
 			    if (nt_active == 2U) {
-				    scatter_gemm_tile(sh.scratch, cw, acc1, exec.lane, (nt_group + 1U) * 8U, pair_count, out_buf, dst_off);
+				    scatter_gemm_tile<GemmOutput::Linear>(sh.scratch, cw, acc1, exec.lane, (nt_group + 1U) * 8U, pair_count, out_buf, dst_off);
 			    }
 		    });
 	}
@@ -200,9 +196,9 @@ __attribute__((device, always_inline)) inline void run_moe_layer(MegaExec& exec,
 	if (exec.cta < 2U * inter_row_tiles) {
 		unsigned const rtile = exec.cta % inter_row_tiles;
 		bool const is_up = exec.cta >= inter_row_tiles;
-		warp_specialized_dense_gemm<DenseDecoder, static_cast<unsigned>(model::shared_inter_per_card), static_cast<unsigned>(model::hidden)>(
+		warp_specialized_dense_gemm<GemmOutput::Linear, DenseDecoder, static_cast<unsigned>(model::shared_inter_per_card), static_cast<unsigned>(model::hidden)>(
 		    exec, sub_in, is_up ? w.shared_up_w : w.shared_gate_w, is_up ? w.shared_up_scales : w.shared_gate_scales,
-		    is_up ? shared_up : shared_gate, params.active_rows, rtile, rtile + 1U);
+		    is_up ? shared_up : shared_gate, params.active_rows, rtile);
 	} else {
 		unsigned const total_units = unique_count * inter_row_tiles * 2U;
 		for (unsigned wid = claim_work_unit(exec, work_counter); wid < total_units; wid = claim_work_unit(exec, work_counter)) {
@@ -222,8 +218,7 @@ __attribute__((device, always_inline)) inline void run_moe_layer(MegaExec& exec,
 	model::Count const g_stride = persistent_ctas * static_cast<model::Count>(mega_threads);
 	qwen4::swiglu_range(gate_buf, up_buf, hidden_buf, static_cast<model::Count>(total_pairs) * (model::moe_inter_per_card / 8), g_tid, g_stride);
 	qwen4::swiglu_range(shared_gate, shared_up, shared_hidden, static_cast<model::Count>(params.active_rows) * (model::shared_inter_per_card / 8), g_tid, g_stride);
-	// Precompute shared-expert scalar sigmoid gate once per active row in unused L2 bytes [32..63] of moe_csr_active_count.
-	auto* const shared_gate_scalars = ws.template operator()<float>(mega_workspace.moe_csr_active_count) + 8U;
+	auto* const shared_gate_scalars = ws.template operator()<float>(mega_workspace.moe_shared_scalars);
 	if (exec.cta < params.active_rows && row_is_active(params.active_row_mask, exec.cta)) {
 		struct SharedGateSmem { float warp_scratch[8]; };
 		auto& sh = arena_as<SharedGateSmem>(*exec.smem);
@@ -235,8 +230,8 @@ __attribute__((device, always_inline)) inline void run_moe_layer(MegaExec& exec,
 	exec.sync_grid(params.workspace);
 
 	if (exec.cta < down_row_tiles) {
-		warp_specialized_dense_gemm<DenseDecoder, static_cast<unsigned>(model::hidden), static_cast<unsigned>(model::shared_inter_per_card)>(
-		    exec, shared_hidden, w.shared_down_w, w.shared_down_scales, shared_out, params.active_rows, exec.cta, exec.cta + 1U);
+		warp_specialized_dense_gemm<GemmOutput::Linear, DenseDecoder, static_cast<unsigned>(model::hidden), static_cast<unsigned>(model::shared_inter_per_card)>(
+		    exec, shared_hidden, w.shared_down_w, w.shared_down_scales, shared_out, params.active_rows, exec.cta);
 	} else {
 		unsigned const total_units = unique_count * down_row_tiles;
 		for (unsigned wid = claim_work_unit(exec, work_counter); wid < total_units; wid = claim_work_unit(exec, work_counter)) {

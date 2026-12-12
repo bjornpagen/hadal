@@ -231,8 +231,7 @@ Every safety primitive in [`device/prims/`](device/prims/) follows Brooks's Limi
 3. **Zero-Register Linear `cp.async` & NVLink4 Typestate (`stage_ring.h`, `sync.h`, `nvlink.h`, `order.h`):**
    - `ProducerCursor<S>` and `ConsumerCursor<S>` are move-only, `[[nodiscard]]`, have **no public `.next()`**, and hold only `(stage, parity)` (`sizeof == 8`, 0 extra PTX registers verified). The only legal way to advance a ring is `acquire_write → commit_filled` / `acquire_read → release_drained_warp(..., lane)` (which enforces `sync_warp()` before lane-0 `mbarrier.arrive`).
    - Non-forgeable empty witnesses `PeerArrived` and `PeerDrained` (`std::is_empty_v == true`, 0 bytes, 0 PTX ops) are constructed only by `await_peer_tiles_cta` / `publish` and required by-value to read peer NVLink tiles — making un-acquired peer reads unrepresentable.
-4. **Concept-Gated Schedules + Offline Autotuner (`budget.h`, `bench/hadal/scripts/sweep_schedules.py`):**
-   `ValidKernelSchedule<S>` and `WarpSpecializedSchedule<S>` check `fits(budget)`, `smem_bytes <= budget.shared_bytes`, `named_barriers_used < 16`, warp role partitioning, `stages >= 2`, and `SwizzleLayout<ActSwizzle>` on every kernel schedule. [`sweep_schedules.py`](bench/hadal/scripts/sweep_schedules.py) sweeps `(MTile, NTile, KTile, Stages, producer_warps, consumer_warps, blocks_per_sm, v_heads_per_cta)` through Clang + `ptxas --warn-on-spills --Werror` for Linux 2× 3090 tuning (`--ptx-only` verified on macOS across `gemm`, `qsa_fa2`, `gdn_wy`).
+4. **Kernel resource budgets** live in [`budget.h`](device/prims/budget.h). The [PTX gate](cmake/ptx_gate.cmake) checks the entry points emitted by Clang against their launch bounds. Linux also assembles the production kernels and rejects spills and register or shared-memory overruns.
 
 ---
 
@@ -305,7 +304,7 @@ An aggressive Elon-Algorithm + template monomorphization pass cut the repository
 | `device/` | quarantine | `15,063` | `15,500` | Single-source `model.h`, `prims/` PTX 9.3 primitives + `consteval` proofs, shared `qwen4/`, `qwen4_{mega,prefill,draft}/` |
 | `foreign/` | quarantine | `5,106` | `5,250` | Typed module adapters: `driver` (`dlopen libcuda.so.1`), `driver_double` (sparse 4 KiB VMM simulator), `exec` (`stdexec`), `simdjson`, `gtest`, `ptx`, `qwen4_{mega,prefill,draft}` |
 | `unsafe/` | quarantine | `3,169` | `3,250` | `posix`, `net` (`io_uring` Linux / `kqueue` macOS), `hugepage` (1 GiB `hugetlbfs` + `mbind` + targeted `mlock`), `file`, `file_write`, `process`, `thread_pool` (incl. `DedicatedWorker`), `fail`, `sha256_block` |
-| `bench/` | dialect + py/sh | `2,687` | `2,750` | `hadal-bench` native HTTP/SSE benchmark harness + `dump_golden.py`, `verify_teacher.py`, `needle_1m.py`, `sweep_schedules.py`, `run_world_record_ledger.sh` |
+| `bench/` | dialect + py/sh | `2,687` | `2,750` | `hadal-bench` native HTTP/SSE benchmark harness + `dump_golden.py`, `verify_teacher.py`, `needle_1m.py`, `run_world_record_ledger.sh` |
 | `apps/` | dialect | `2,509` | `2,600` | Operator binaries: `hadal-bake`, `hadal-tune`, `hadal-server`, `hadal` |
 | `linux/` | kernel/sh | `826` | `860` | `setup_host.sh`, `hadal_bar0.c` (read-only BAR0 GDDR6X driver), `verify_oc_jitter.sh` |
 | `cmake/` | build | `714` | `750` | `CMakeLists.txt`, `engine.cmake`, `ptx_gate.cmake`, `loc_gate.cmake`, `expect_abort.cmake` |
@@ -407,10 +406,9 @@ numactl --cpunodebind=0 --membind=0 \
   --prompt "Return name and prime factors of 2048." \
   --mode non-thinking --json-schema schema.json
 
-# 5. Benchmarks, offline sm_86 schedule sweep, golden layer dump, & verification ledger
+# 5. Benchmarks, golden layer dump and verification ledger
 ./build/release/bench/hadal/hadal-bench --server 127.0.0.1:8080 --preset plan-m5-repeat-check
 ./build/release/bench/hadal/hadal-bench --server 127.0.0.1:8080 --preset plan-m5-decode
-python3 bench/hadal/scripts/sweep_schedules.py --ptx-only
 python3 bench/hadal/scripts/dump_golden.py --model /models/Qwen4-35B-A3B --out golden.pt
 bash bench/hadal/scripts/run_world_record_ledger.sh --server 127.0.0.1:8080 --tier A
 ```
@@ -424,10 +422,10 @@ bash bench/hadal/scripts/run_world_record_ledger.sh --server 127.0.0.1:8080 --ti
 - **0 `clang-tidy` findings** across the entire `lint` build (zero `NOLINT` in dialect code) and **`loc_gate` passing (`82,544 / 83,500 LOC`)**.
 - **2 / 2 real `Qwen4-35B-A3B` checkpoint parity tests** (`tokenizer.checkpoint`, `chat.checkpoint`) verified 100% against official Hugging Face files.
 - **Real 41.76 GiB Tier A (`10.81 GiB` card0 + `10.81 GiB` card1 + `20.14 GiB` host) & Tier B 3-file `"QW4I"` v2 bundles** baked from official checkpoints and SHA-256 verified end-to-end via `hadal inspect`.
-- **All 36 PTX 9.3 (`sm_86`) kernels emitted with 0 `.local` spills** and 0 unhinted 1-byte global loads; dual-GPU VMM weight streaming, concurrent non-deadlocking enqueue, all 7 `kv::Command`s, linear PLE staging ring, bounded `/v1/chat/completions` `logprobs` / `top_logprobs` (`0..20`) with exact FP64 `log_softmax` (`verify_teacher.py` wire contract), and `DedicatedWorker` HTTP verified end-to-end against `driver_double`.
+- **All 36 PTX 9.3 (`sm_86`) kernels emitted with no explicit PTX local memory** and 0 unhinted 1-byte global loads; dual-GPU VMM weight streaming, concurrent non-deadlocking enqueue, all 7 `kv::Command`s, linear PLE staging ring, bounded `/v1/chat/completions` `logprobs` / `top_logprobs` (`0..20`) with exact FP64 `log_softmax` (`verify_teacher.py` wire contract), and `DedicatedWorker` HTTP verified end-to-end against `driver_double`.
 
 **Pending bare-metal Linux x86_64 2× RTX 3090 silicon bring-up (no fake GPU numbers before silicon):**
-- `ptxas -arch=sm_86 -v --warn-on-spills --Werror` SASS register allocation + `sweep_schedules.py` empirical tuning.
+- `ptxas -arch=sm_86 -v --warn-on-spills --Werror` SASS register allocation.
 - Live dual-3090 NVLink4 execution with `Zagitta/gpu-unlock`, `hadal_bar0.ko`, `io_uring`, and 1 GiB `hugetlbfs`.
 - Layer-by-layer numerical parity (`dump_golden.py`), HF BF16 teacher NLL/KL parity (`verify_teacher.py`), 1M needle recall (`needle_1m.py`), `plan-m5-repeat-check`, and live tok/s ledgers (`run_world_record_ledger.sh`).
 

@@ -562,8 +562,7 @@ __attribute__((device, always_inline)) inline void hadal_dflash2_draft_block8_im
 		    planes, smem.act_vec, cta, slot_mask,
 		    ws.template operator()<float>(df2_workspace.screen_approx) + static_cast<Count>(slot) * model::vocab_per_card,
 		    ws.template operator()<float>(df2_workspace.screen_upper) + static_cast<Count>(slot) * model::vocab_per_card, smem.top_buf,
-		    cta_top16 + (static_cast<Count>(slot) * 64U + cta) * df2_sel_topk, smem.markov_w, smem.markov_w + 8U, smem.rms_partials, tid, warp,
-		    ln, sync);
+		    cta_top16 + (static_cast<Count>(slot) * 64U + cta) * df2_sel_topk, smem.markov_w, smem.markov_w + 8U, tid, warp, ln, sync);
 	}
 	handoff();
 
