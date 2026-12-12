@@ -7,6 +7,7 @@
 #pragma once
 
 #include "prims/chunk.h"
+#include "prims/numeric.h"
 
 namespace engine::device::prims {
 
@@ -213,5 +214,16 @@ template<SwizzleLayout Layout>
 	}
 	return storage.full();
 }
+
+template<SwizzleLayout Layout>
+struct alignas(Line) SwizzledBf16 {
+	static_assert(conflict_free<Layout>() && Layout::bytes % sizeof(Line) == 0);
+	Bf16 elements[Layout::bytes / sizeof(Bf16)];
+
+	[[nodiscard]] constexpr auto operator[](int row, int col) -> Bf16& {
+		constexpr int bytes = sizeof(Bf16), width = Layout::chunk_bytes / bytes;
+		return elements[Layout::offset(row, col / width) / bytes + col % width];
+	}
+};
 
 }

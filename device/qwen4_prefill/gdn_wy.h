@@ -31,13 +31,12 @@ inline constexpr float inv_sqrt_head_dim = 0.08838834764831844F, inv_head_dim = 
 static_assert(chunk == 32 && head_dim == 128 && v_heads_per_cta == 2 && total_warps == 8);
 
 using ChunkSwizzle = prims::fragment::XorSwizzle<head_dim * 2, chunk>;
-static_assert(prims::fragment::conflict_free<ChunkSwizzle>());
-
-struct alignas(128) SwizzledTile { unsigned char bytes[ChunkSwizzle::bytes]; };
+using SwizzledTile = prims::fragment::SwizzledBf16<ChunkSwizzle>;
+static_assert(sizeof(SwizzledTile) == ChunkSwizzle::bytes);
 
 struct GdnWyShared {
 	alignas(8) unsigned long long stage_full[2];
-	alignas(128) SwizzledTile q_stage[2], k_stage[2], v_stage[2][v_heads_per_cta], w_tile[v_heads_per_cta];
+	SwizzledTile q_stage[2], k_stage[2], v_stage[2][v_heads_per_cta], w_tile[v_heads_per_cta];
 	alignas(128) float t_fp32[v_heads_per_cta][chunk][chunk];
 	alignas(128) prims::Bf16 p_tile[v_heads_per_cta][chunk][p_stride];
 	alignas(16) float g_cum[v_heads_per_cta][chunk], beta[v_heads_per_cta][chunk];
@@ -61,20 +60,6 @@ struct GdnWySchedule {
 static_assert(prims::ValidKernelSchedule<GdnWySchedule> && prims::tiles<VHead0Warps, VHead1Warps>(gdn_wy_budget));
 
 #if defined(__CUDA_ARCH__)
-
-[[nodiscard]] constexpr auto swiz_off(int row, int col) -> unsigned {
-	return static_cast<unsigned>(ChunkSwizzle::offset(row, col / 8) + (col % 8) * 2);
-}
-
-[[nodiscard]] __attribute__((device, always_inline)) inline auto read_swiz(SwizzledTile const& tile, int row, int col) -> prims::Bf16 {
-	/* SAFETY: `row < 32` and `col < 128` keep the byte offset within `ChunkSwizzle::bytes` on a 2-byte boundary. */
-	return *reinterpret_cast<prims::Bf16 const*>(tile.bytes + swiz_off(row, col));
-}
-
-__attribute__((device, always_inline)) inline void write_swiz(SwizzledTile& tile, int row, int col, prims::Bf16 val) {
-	/* SAFETY: `row < 32` and `col < 128` keep the byte offset within `ChunkSwizzle::bytes` on a 2-byte boundary. */
-	*reinterpret_cast<prims::Bf16*>(tile.bytes + swiz_off(row, col)) = val;
-}
 
 [[nodiscard]] __attribute__((device, always_inline)) inline auto mbar(unsigned long long& b) -> prims::Mbarrier {
 	return {.address = prims::shared_address(&b)};
@@ -174,8 +159,8 @@ __attribute__((device, always_inline)) inline void scatter_2x4_swiz(SwizzledTile
 			auto pick = [&] __attribute__((always_inline)) (int r) -> prims::Bf16 {
 				return prims::round_to_bf16(Op == ScatterOp::Diff ? (a[vb][tb].reg[r] - b[vb][tb].reg[r]) : a[vb][tb].reg[r]);
 			};
-			write_swiz(tile, t0, d0, pick(0));     write_swiz(tile, t0 + 1, d0, pick(1));
-			write_swiz(tile, t0, d0 + 8, pick(2)); write_swiz(tile, t0 + 1, d0 + 8, pick(3));
+			tile[t0, d0] = pick(0);     tile[t0 + 1, d0] = pick(1);
+			tile[t0, d0 + 8] = pick(2); tile[t0 + 1, d0 + 8] = pick(3);
 		}
 	}
 }
@@ -218,8 +203,8 @@ __attribute__((device, always_inline)) inline void prefetch_chunk_async(GdnWyPar
 	constexpr uint32_t cph = static_cast<uint32_t>((head_dim * 2) / 16), qkv_cpr = static_cast<uint32_t>((model::gdn_conv_channels_per_card * 2) / 16);
 	constexpr uint32_t kc = static_cast<uint32_t>((model::gdn_k_heads_per_card * model::gdn_head_dim * 2) / 16), vc = kc * 2U;
 	auto const* const qkv_chunks = qwen4::aligned_ptr<prims::Chunk>(params.qkv);
-	prims::SharedAddress const q_dst = prims::shared_address(smem.q_stage[stage].bytes), k_dst = prims::shared_address(smem.k_stage[stage].bytes);
-	prims::SharedAddress const v0_dst = prims::shared_address(smem.v_stage[stage][0].bytes), v1_dst = prims::shared_address(smem.v_stage[stage][1].bytes);
+	prims::SharedAddress const q_dst = prims::shared_address(smem.q_stage[stage].elements), k_dst = prims::shared_address(smem.k_stage[stage].elements);
+	prims::SharedAddress const v0_dst = prims::shared_address(smem.v_stage[stage][0].elements), v1_dst = prims::shared_address(smem.v_stage[stage][1].elements);
 
 #pragma unroll
 	for (uint32_t iter = 0U; iter < 2U; ++iter) {
@@ -247,12 +232,12 @@ __attribute__((device, always_inline)) inline void run_causal_conv1d_stream(Swiz
 		            w3 = prims::widen(conv_weight[wb + 3U]);
 		float h0 = prims::widen(hist[0][d]), h1 = prims::widen(hist[1][d]), h2 = prims::widen(hist[2][d]);
 		for (int t = 0; t < chunk; ++t) {
-			float const x_t = prims::widen(read_swiz(tile, t, d));
+			float const x_t = prims::widen(tile[t, d]);
 			if (static_cast<uint32_t>(t) < valid_len) {
-				write_swiz(tile, t, d, prims::round_to_bf16(prims::sfu::fast_silu(w0 * h0 + w1 * h1 + w2 * h2 + w3 * x_t)));
+				tile[t, d] = prims::round_to_bf16(prims::sfu::fast_silu(w0 * h0 + w1 * h1 + w2 * h2 + w3 * x_t));
 				h0 = h1; h1 = h2; h2 = x_t;
 			} else {
-				write_swiz(tile, t, d, {.bits = 0U});
+				tile[t, d] = {.bits = 0U};
 			}
 		}
 		hist[0][d] = prims::round_to_bf16(h0);
@@ -270,13 +255,13 @@ __attribute__((device, always_inline)) inline void l2_normalize_tile(SwizzledTil
 		float vals[4], sq = 0.0F;
 #pragma unroll
 		for (int e = 0; e < 4; ++e) {
-			vals[e] = prims::widen(read_swiz(tile, static_cast<int>(r), static_cast<int>(lane_id) * 4 + e));
+			vals[e] = prims::widen(tile[static_cast<int>(r), static_cast<int>(lane_id) * 4 + e]);
 			sq = __builtin_fmaf(vals[e], vals[e], sq);
 		}
 		float const factor = prims::sfu::rsqrt_approx(prims::warp_sum(sq) + model::rms_eps) * scale_factor;
 #pragma unroll
 		for (int e = 0; e < 4; ++e) {
-			write_swiz(tile, static_cast<int>(r), static_cast<int>(lane_id) * 4 + e, prims::round_to_bf16(vals[e] * factor));
+			tile[static_cast<int>(r), static_cast<int>(lane_id) * 4 + e] = prims::round_to_bf16(vals[e] * factor);
 		}
 	}
 }
@@ -384,8 +369,8 @@ __attribute__((device, always_inline)) inline void run_gdn_wy_prefill(GdnWyParam
 		}
 		AllWarpsBarrier::sync();
 
-		prims::SharedAddress const q_addr = prims::shared_address(smem.q_stage[cur].bytes), k_addr = prims::shared_address(smem.k_stage[cur].bytes);
-		prims::SharedAddress const v_addr = prims::shared_address(smem.v_stage[cur][vh_local].bytes), w_addr = prims::shared_address(smem.w_tile[vh_local].bytes);
+		prims::SharedAddress const q_addr = prims::shared_address(smem.q_stage[cur].elements), k_addr = prims::shared_address(smem.k_stage[cur].elements);
+		prims::SharedAddress const v_addr = prims::shared_address(smem.v_stage[cur][vh_local].elements), w_addr = prims::shared_address(smem.w_tile[vh_local].elements);
 
 		// Reflect the inverse into the unused upper triangle. Lane j reads immutable coefficients and its own inverse column.
 		auto& triangles = smem.t_fp32[vh_local];
@@ -454,8 +439,8 @@ __attribute__((device, always_inline)) inline void run_gdn_wy_prefill(GdnWyParam
 #pragma unroll
 			for (int e = 0; e < 4; ++e) {
 				int const d = static_cast<int>(lane_id) * 4 + e;
-				write_swiz(smem.v_stage[cur][vh_local], static_cast<int>(t), d,
-				           prims::round_to_bf16(prims::widen(read_swiz(smem.v_stage[cur][vh_local], static_cast<int>(t), d)) * row_decay));
+				auto& value = smem.v_stage[cur][vh_local][static_cast<int>(t), d];
+				value = prims::round_to_bf16(prims::widen(value) * row_decay);
 			}
 		}
 		sync_vhead(vh_local);
@@ -486,7 +471,7 @@ __attribute__((device, always_inline)) inline void run_gdn_wy_prefill(GdnWyParam
 			float o_vals[4], gated[4], sq = 0.0F;
 #pragma unroll
 			for (int e = 0; e < 4; ++e) {
-				o_vals[e] = prims::widen(read_swiz(smem.w_tile[vh_local], static_cast<int>(t), static_cast<int>(lane_id) * 4 + e));
+				o_vals[e] = prims::widen(smem.w_tile[vh_local][static_cast<int>(t), static_cast<int>(lane_id) * 4 + e]);
 				sq = __builtin_fmaf(o_vals[e], o_vals[e], sq);
 			}
 			float const inv_rms = prims::sfu::rsqrt_approx(prims::warp_sum(sq) * inv_head_dim + model::rms_eps);

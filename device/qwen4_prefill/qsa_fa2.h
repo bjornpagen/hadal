@@ -26,14 +26,13 @@ static_assert(q_rows == 64 && kv_tile == 32 && head_dim == 256 && q_heads == 8 &
 using QSwizzle = prims::fragment::XorSwizzle<head_dim * 2, q_rows>;
 using KvSwizzle = prims::fragment::XorSwizzle<head_dim * 2, kv_tile>;
 using qwen4::TrunkPool;
-static_assert(prims::fragment::conflict_free<QSwizzle>() && prims::fragment::conflict_free<KvSwizzle>());
-
-struct alignas(128) QTileBuf { unsigned char bytes[QSwizzle::bytes]; };
-struct alignas(128) KvTileBuf { unsigned char bytes[KvSwizzle::bytes]; };
+using QTileBuf = prims::fragment::SwizzledBf16<QSwizzle>;
+using KvTileBuf = prims::fragment::SwizzledBf16<KvSwizzle>;
+static_assert(sizeof(QTileBuf) == QSwizzle::bytes && sizeof(KvTileBuf) == KvSwizzle::bytes);
 
 struct DenseShared {
-	alignas(128) QTileBuf q_tile;
-	alignas(128) KvTileBuf k_stage[2], v_tile;
+	QTileBuf q_tile;
+	KvTileBuf k_stage[2], v_tile;
 	alignas(128) float s_scores[q_rows][kv_tile];
 	alignas(128) prims::Bf16 p_bf16[q_rows][p_stride];
 };
@@ -44,10 +43,10 @@ struct SparseShared {
 		alignas(128) qwen4::IndexerQuery q_idx;
 	};
 	struct AttnBranch {
-		alignas(128) KvTileBuf v_tile;
+		KvTileBuf v_tile;
 	};
-	alignas(128) QTileBuf q_rows_buf;
-	alignas(128) KvTileBuf k_tile;
+	QTileBuf q_rows_buf;
+	KvTileBuf k_tile;
 	alignas(128) uint32_t selected_blocks[qwen4::radix_top_k];
 	union {
 		RadixBranch radix;
@@ -87,12 +86,6 @@ __attribute__((device, always_inline)) inline void sync_q_pair(uint32_t q_grp) {
 	else if (q_grp == 1U) { prims::NamedBarrier<2, 2>::sync(); }
 	else if (q_grp == 2U) { prims::NamedBarrier<3, 2>::sync(); }
 	else { prims::NamedBarrier<4, 2>::sync(); }
-}
-
-template<class Swizzle>
-__attribute__((device, always_inline)) inline void write_swiz_bf16(unsigned char* bytes, int row, int col, prims::Bf16 val) {
-	/* SAFETY: caller guarantees `(row, col)` stays inside `Swizzle::bytes` on a 2-byte boundary. */
-	*reinterpret_cast<prims::Bf16*>(bytes + static_cast<unsigned>(Swizzle::offset(row, col / 8) + (col % 8) * 2)) = val;
 }
 
 template<int PRows>
@@ -171,9 +164,9 @@ __attribute__((device, always_inline)) inline void load_norm_rope_q_to_swiz(QsaF
 #pragma unroll
 	for (int e = 0; e < 8; ++e) {
 		int const d = static_cast<int>(lane_id + static_cast<uint32_t>(e) * 32U);
-		write_swiz_bf16<QSwizzle>(q_buf.bytes, dst_row, d, prims::round_to_bf16(q_vals[e]));
+		q_buf[dst_row, d] = prims::round_to_bf16(q_vals[e]);
 		if constexpr (Pad == QRowPad::ZeroPlus8) {
-			write_swiz_bf16<QSwizzle>(q_buf.bytes, dst_row + 8, d, {.bits = 0U});
+			q_buf[dst_row + 8, d] = {.bits = 0U};
 		}
 	}
 }
@@ -183,7 +176,7 @@ __attribute__((device, always_inline)) inline void load_kv_tile_32(QsaFa2Params 
                                                                    unsigned long long* mbarrier_or_null,
                                                                    prims::Policy<prims::Eviction::First> once, PosFn&& pos_for_row) {
 	uint32_t const tid = prims::thread_in_block();
-	prims::SharedAddress const dst_addr = prims::shared_address(dst.bytes);
+	prims::SharedAddress const dst_addr = prims::shared_address(dst.elements);
 	auto const* const pool_bytes = static_cast<unsigned char const*>(params.kv_pool);
 	constexpr uint32_t cpr = static_cast<uint32_t>(KvSwizzle::chunks_per_row), threads = static_cast<uint32_t>(qsa_fa2_budget.threads);
 	static_assert(KvSwizzle::chunk_bytes == sizeof(prims::Chunk) && (u_kvt * cpr) % threads == 0);
@@ -261,7 +254,7 @@ __attribute__((device, always_inline)) inline void run_dense_fa2(QsaFa2Params co
 			else {
 #pragma unroll
 				for (int e = 0; e < 8; ++e) {
-					write_swiz_bf16<QSwizzle>(smem.dense.q_tile.bytes, static_cast<int>(r), static_cast<int>(lane_id + static_cast<uint32_t>(e) * 32U), {.bits = 0U});
+					smem.dense.q_tile[static_cast<int>(r), static_cast<int>(lane_id + static_cast<uint32_t>(e) * 32U)] = {.bits = 0U};
 				}
 			}
 		}
@@ -275,7 +268,7 @@ __attribute__((device, always_inline)) inline void run_dense_fa2(QsaFa2Params co
 		}
 		all_sync.sync();
 
-		prims::SharedAddress const q_addr = prims::shared_address(smem.dense.q_tile.bytes), v_addr = prims::shared_address(smem.dense.v_tile.bytes);
+		prims::SharedAddress const q_addr = prims::shared_address(smem.dense.q_tile.elements), v_addr = prims::shared_address(smem.dense.v_tile.elements);
 		int const d_warp_base = static_cast<int>(d_half) * 128, q_row_base = static_cast<int>(q_grp) * 16;
 		auto issue_dense_kv = [&] __attribute__((always_inline)) (uint32_t is_v, KvTileBuf& dst, unsigned long long& bar, uint32_t kv_start) {
 			load_kv_tile_32(params, is_v, dst, &bar, once, [&] __attribute__((always_inline)) (uint32_t r) -> uint32_t {
@@ -290,7 +283,7 @@ __attribute__((device, always_inline)) inline void run_dense_fa2(QsaFa2Params co
 			issue_dense_kv(1U, smem.dense.v_tile, smem.v_barrier, kv_start);
 
 			prims::Accumulator s_part[4];
-			mma_qk_32<8>(s_part, q_addr, prims::shared_address(smem.dense.k_stage[cur].bytes), q_row_base, d_warp_base, lane_id);
+			mma_qk_32<8>(s_part, q_addr, prims::shared_address(smem.dense.k_stage[cur].elements), q_row_base, d_warp_base, lane_id);
 			int const r0 = q_row_base + static_cast<int>(lane_g);
 			auto scatter_s = [&] __attribute__((always_inline)) <ScoreWrite Op>() {
 #pragma unroll
@@ -368,8 +361,8 @@ __attribute__((device, always_inline)) inline void run_sparse_fa2(QsaFa2Params c
 	AllWarpsSync all_sync{};
 	auto const [once, reused] = qwen4::policies();
 	uint32_t* const cta_scores = params.idx_scores_ws + static_cast<model::Count>(cta) * qsa_max_compressed_blocks;
-	prims::SharedAddress const q_addr = prims::shared_address(smem.sparse.q_rows_buf.bytes), k_addr = prims::shared_address(smem.sparse.k_tile.bytes),
-	                           v_addr = prims::shared_address(smem.sparse.attn.v_tile.bytes);
+	prims::SharedAddress const q_addr = prims::shared_address(smem.sparse.q_rows_buf.elements), k_addr = prims::shared_address(smem.sparse.k_tile.elements),
+	                           v_addr = prims::shared_address(smem.sparse.attn.v_tile.elements);
 
 	for (uint32_t tok = cta; tok < params.chunk_tokens; tok += n_ctas) {
 		uint32_t const q_pos = params.pos0 + tok, num_complete = q_pos / u_ic;
