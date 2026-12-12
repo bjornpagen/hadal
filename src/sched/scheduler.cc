@@ -41,10 +41,6 @@ struct Request {
 };
 
 struct Idle {};
-struct Reading {
-	RequestHandle request;
-	Count read;
-};
 struct Writing {
 	RequestHandle request;
 };
@@ -53,7 +49,7 @@ struct Leaving {
 	Count read;
 };
 
-using Occupancy = std::variant<Idle, Reading, Writing, Leaving>;
+using Occupancy = std::variant<Idle, Prefilling, Writing, Leaving>;
 
 [[nodiscard]] auto generated(Request const& req) -> Count { return req.context.size() - req.prompt_tokens; }
 
@@ -194,10 +190,7 @@ public:
 			out.slots[slot.index()] = core::match(
 			    occ,
 			    [](Idle) -> SlotFacts { return Vacant{}; },
-			    [&](Reading const& r) -> SlotFacts {
-				    auto const& req = requests_.get(r.request);
-				    return Prefilling{.request = r.request, .prompt_tokens = req.context.size(), .cached_tokens = req.cached.value_or(0), .prefilled_tokens = r.read};
-			    },
+			    [](Prefilling const& r) -> SlotFacts { return r; },
 			    [&](Writing const& w) -> SlotFacts {
 				    auto const& req = requests_.get(w.request);
 				    return Decoding{.request = w.request, .prompt_tokens = req.prompt_tokens, .cached_tokens = req.cached.value_or(0), .generated_tokens = generated(req)};
@@ -242,7 +235,8 @@ private:
 		    occ,
 		    [](Idle) { return Count{0}; },
 		    [&](Writing const& w) { return requests_.get(w.request).context.size() - 1; },
-		    [](auto const& state) { return state.read; });
+		    [](Prefilling const& r) { return r.prefilled_tokens; },
+		    [](Leaving const& l) { return l.read; });
 	}
 
 	[[nodiscard]] auto live() const -> Count { return requests_.live_count() - queue_.size(); }
@@ -382,8 +376,9 @@ private:
 			}
 			cache_->announce(slot, req.context, req.points, from);
 			req.admitted = ++admissions_;
+			// Usage preserves the first cache hit. Prefill progress belongs to this admission, including any replay.
 			req.cached = req.cached.value_or(from);
-			slots_[slot.index()] = Reading{.request = handle, .read = from};
+			slots_[slot.index()] = Prefilling{.request = handle, .prompt_tokens = req.context.size(), .cached_tokens = from, .prefilled_tokens = from};
 			events.emplace_back(Admitted{.request = handle, .slot = slot, .cached = from});
 		}
 	}
@@ -405,31 +400,31 @@ private:
 		}
 		auto best = std::optional<kv::Slot>{};
 		auto const key = [&](kv::Slot slot) {
-			auto const& r = std::get<Reading>(slots_[slot.index()]);
+			auto const& r = std::get<Prefilling>(slots_[slot.index()]);
 			auto const& req = requests_.get(r.request);
-			return std::pair{(rounds_ + 1) % 2 == 1 ? (req.context.size() - r.read) : req.arrival, *req.admitted};
+			return std::pair{(rounds_ + 1) % 2 == 1 ? (r.prompt_tokens - r.prefilled_tokens) : req.arrival, *req.admitted};
 		};
 		for_each_slot([&](kv::Slot slot, Occupancy const& occ) {
-			if (std::holds_alternative<Reading>(occ) && (!best || key(slot) < key(*best))) {
+			if (std::holds_alternative<Prefilling>(occ) && (!best || key(slot) < key(*best))) {
 				best = slot;
 			}
 		});
 		if (!best) {
 			return std::nullopt;
 		}
-		auto const& r = std::get<Reading>(slots_[best->index()]);
+		auto const& r = std::get<Prefilling>(slots_[best->index()]);
 		auto const& req = requests_.get(r.request);
-		auto const ahead = req.points.after(r.read);
-		auto end = std::min(req.context.size(), r.read + T.chunk_tokens);
+		auto const ahead = req.points.after(r.prefilled_tokens);
+		auto end = std::min(r.prompt_tokens, r.prefilled_tokens + T.chunk_tokens);
 		if (!ahead.empty()) {
 			end = std::min(end, ahead.front().position);
 		}
 		return Chunk{
 		    .slot = *best,
 		    .request = r.request,
-		    .from = r.read,
-		    .tokens = {req.context.begin() + core::narrow<std::ptrdiff_t>(r.read), req.context.begin() + core::narrow<std::ptrdiff_t>(end)},
-		    .read = end == req.context.size() ? Read::Last : Read::Part,
+		    .from = r.prefilled_tokens,
+		    .tokens = {req.context.begin() + core::narrow<std::ptrdiff_t>(r.prefilled_tokens), req.context.begin() + core::narrow<std::ptrdiff_t>(end)},
+		    .read = end == r.prompt_tokens ? Read::Last : Read::Part,
 		    .rule = req.rule,
 		};
 	}
@@ -565,7 +560,7 @@ private:
 			if (leaving) {
 				finish(device, chunk.slot, Reason::Cancelled, events);
 			} else {
-				slots_[chunk.slot.index()] = Reading{.request = chunk.request, .read = read};
+				std::get<Prefilling>(slots_[chunk.slot.index()]).prefilled_tokens = read;
 			}
 			return;
 		}
