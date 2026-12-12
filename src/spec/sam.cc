@@ -15,17 +15,7 @@ export enum class SamFault : std::uint8_t { CapacityZero, CapacityExceedsContext
 export struct [[nodiscard]] SamError {
 	SamFault fault;
 
-	[[nodiscard]] constexpr auto retry() const -> core::Retry {
-		switch (fault) {
-		case SamFault::CapacityZero:
-		case SamFault::CapacityExceedsContext:
-		case SamFault::InvalidRetainWindow:
-		case SamFault::TokenOutOfRange:
-			return core::Retry::Permanent;
-		}
-		std::unreachable();
-	}
-
+	[[nodiscard]] constexpr auto retry() const -> core::Retry { return core::Retry::Permanent; }
 	[[nodiscard]] constexpr auto operator==(SamError const&) const -> bool = default;
 };
 
@@ -60,13 +50,16 @@ export struct SamMatchView {
 	std::span<Token const> continuation;
 };
 
-struct SplitMixHash {
-	[[nodiscard]] constexpr auto operator()(std::uint64_t key) const -> std::size_t {
-		return static_cast<std::size_t>(core::splitmix64(key));
+// Pack only while hashing. A stored 64-bit key pads every index bucket.
+using EdgeKey = std::pair<std::uint32_t, Token>;
+static_assert(alignof(EdgeKey) == alignof(Token));
+struct EdgeHash {
+	[[nodiscard]] constexpr auto operator()(EdgeKey key) const -> std::size_t {
+		return core::narrow<std::size_t>(core::splitmix64((std::uint64_t{key.first} << 32U) | key.second));
 	}
 };
 
-/** Only the latest two ends are needed to recover a continuation when the most recent match is the active tail. */
+/** Each state except the active prefix records the latest exclusive end with a continuation. */
 export class SuffixAutomaton {
 public:
 	[[nodiscard]] static auto make(SamConfig config) -> core::Result<SuffixAutomaton, SamError> {
@@ -120,30 +113,14 @@ public:
 			state = edge_idx ? edges_[*edge_idx].target : 0;
 			matched = edge_idx ? matched + 1 : 0;
 		}
-		if (state == 0 || matched == 0) {
-			return std::nullopt;
-		}
-		auto const last_index = core::narrow<std::uint32_t>(tokens_.size() - 1);
-		auto const pick_end = [&](std::uint32_t s) -> std::optional<std::uint32_t> {
-			lct_access(s);
-			for (auto const p : nodes_[s].pos) {
-				if (p && *p < last_index) {
-					return p;
-				}
-			}
-			return std::nullopt;
-		};
-		auto cont_end = pick_end(state);
-		// If the state only occurred at the active tail, its suffix link holds a strictly larger endpos set.
-		if (auto const link = nodes_[state].link; !cont_end && link && *link != 0) {
-			state = *link;
+		// Only the active state's end set is just the tail. Its proper suffix has a strictly larger set.
+		if (state == last_) {
+			state = nodes_[state].link.value();
 			matched = nodes_[state].len;
-			cont_end = pick_end(state);
 		}
-		if (!cont_end) {
-			return std::nullopt;
-		}
-		auto const start_pos = std::size_t{*cont_end} + 1;
+		if (state == 0) { return std::nullopt; }
+		lct_access(state);
+		auto const start_pos = std::size_t{nodes_[state].end};
 		core::invariant(start_pos < tokens_.size());
 		auto const cont = std::span<Token const>{tokens_}.subspan(start_pos, std::min(max_continuation, tokens_.size() - start_pos));
 		return SamMatchView{.match_len = matched, .continuation = cont};
@@ -160,23 +137,21 @@ private:
 		std::optional<std::uint32_t> next = std::nullopt;
 	};
 
-	/** Combined SAM state and LCT node (`child[0]`=left, `child[1]`=right; `pos[0]`=recent, `pos[1]`=prev). */
+	enum class Update : std::uint8_t { Pushed, Pending };
+
 	struct Node {
 		std::uint32_t len = 0;
 		std::optional<std::uint32_t> link = std::nullopt;
 		std::optional<std::uint32_t> first_edge = std::nullopt;
 		std::array<std::optional<std::uint32_t>, 2> child{};
 		std::optional<std::uint32_t> parent = std::nullopt;
-		std::array<std::optional<std::uint32_t>, 2> pos{};
-		std::array<std::optional<std::uint32_t>, 2> lazy_pos{};
+		std::uint32_t end = len;
+		Update update = Update::Pushed;
 	};
+	static_assert(sizeof(Node) <= 64);
 
 	explicit SuffixAutomaton(SamConfig config) : config_{config} {
 		reset_graph();
-	}
-
-	[[nodiscard]] static constexpr auto edge_key(std::uint32_t state, Token token) -> std::uint64_t {
-		return (std::uint64_t{state} << 32U) | std::uint64_t{token};
 	}
 
 	auto reset_graph() -> void {
@@ -188,14 +163,14 @@ private:
 	}
 
 	[[nodiscard]] auto find_edge(std::uint32_t state, Token token) const -> std::optional<std::uint32_t> {
-		return edge_index_.find(edge_key(state, token));
+		return edge_index_.find({state, token});
 	}
 
 	auto add_edge(std::uint32_t state, Token token, std::uint32_t target) -> void {
 		auto const id = core::narrow<std::uint32_t>(edges_.size());
 		edges_.push_back(Edge{.token = token, .target = target, .next = nodes_[state].first_edge});
 		nodes_[state].first_edge = id;
-		edge_index_.insert_or_assign(edge_key(state, token), id);
+		edge_index_.insert_or_assign({state, token}, id);
 	}
 
 	[[nodiscard]] auto lct_is_splay_root(std::uint32_t x) const -> bool {
@@ -207,18 +182,17 @@ private:
 		return nodes_[parent].child[1] == x ? 1 : 0;
 	}
 
-	auto lct_apply_lazy(std::uint32_t x, std::array<std::optional<std::uint32_t>, 2> ends) -> void {
-		auto& n = nodes_[x];
-		n.pos = ends[1] ? ends : std::array{ends[0], n.pos[0]};
-		n.lazy_pos = ends[1] ? ends : std::array{ends[0], n.lazy_pos[0]};
+	auto lct_apply_lazy(std::uint32_t x, std::uint32_t end) -> void {
+		nodes_[x].end = end;
+		nodes_[x].update = Update::Pending;
 	}
 
 	auto lct_push_down(std::uint32_t x) -> void {
 		auto& n = nodes_[x];
-		if (!n.lazy_pos[0]) { return; }
-		auto const ends = std::exchange(n.lazy_pos, {});
+		if (n.update == Update::Pushed) { return; }
+		n.update = Update::Pushed;
 		for (auto const kid : n.child) {
-			if (kid) { lct_apply_lazy(*kid, ends); }
+			if (kid) { lct_apply_lazy(*kid, n.end); }
 		}
 	}
 
@@ -272,8 +246,13 @@ private:
 	}
 
 	auto extend_state(std::uint32_t pos, Token token) -> void {
+		// The previous tail now has a next token. Publish its end along the old suffix links before splitting any state.
+		if (auto const link = nodes_[last_].link) {
+			lct_access(*link);
+			lct_apply_lazy(*link, pos);
+		}
 		auto const cur = core::narrow<std::uint32_t>(nodes_.size());
-		nodes_.push_back(Node{.len = nodes_[last_].len + 1, .pos = {pos, std::nullopt}});
+		nodes_.push_back(Node{.len = pos + 1});
 		auto walker = std::optional<std::uint32_t>{last_};
 		auto found_edge = std::optional<std::uint32_t>{};
 		while (walker && !(found_edge = find_edge(*walker, token))) {
@@ -290,16 +269,13 @@ private:
 				auto const clone = core::narrow<std::uint32_t>(nodes_.size());
 				// Flushing lazy updates on q before detaching it from old_link preserves exact endpos history on clone.
 				lct_access(q);
-				auto const q_snap = nodes_[q];
-				nodes_[q_snap.child[0].value()].parent = std::nullopt;
-				nodes_[q].child[0] = std::nullopt;
-				nodes_.push_back(Node{.len = nodes_[*walker].len + 1,
-				                      .link = q_snap.link,
-				                      .parent = q_snap.link,
-				                      .pos = q_snap.pos});
+				auto const left = std::exchange(nodes_[q].child[0], std::nullopt);
+				nodes_[left.value()].parent.reset();
+				auto const link = nodes_[q].link;
+				nodes_.push_back(Node{.len = nodes_[*walker].len + 1, .link = link, .parent = link, .end = nodes_[q].end});
 				nodes_[q].parent = clone;
 				nodes_[q].link = clone;
-				for (auto ec = q_snap.first_edge; ec; ec = edges_[*ec].next) {
+				for (auto ec = nodes_[q].first_edge; ec; ec = edges_[*ec].next) {
 					auto const edge = edges_[*ec];
 					add_edge(clone, edge.token, edge.target);
 				}
@@ -317,8 +293,6 @@ private:
 
 		nodes_[cur].link = link_target;
 		nodes_[cur].parent = link_target;
-		lct_access(link_target);
-		lct_apply_lazy(link_target, {pos, std::nullopt});
 		last_ = cur;
 	}
 
@@ -326,7 +300,7 @@ private:
 	std::vector<Token> tokens_;
 	std::vector<Node> nodes_;
 	std::vector<Edge> edges_;
-	core::FlatMap<std::uint64_t, std::uint32_t, SplitMixHash> edge_index_;
+	core::FlatMap<EdgeKey, std::uint32_t, EdgeHash> edge_index_;
 	std::vector<std::uint32_t> splay_path_;
 	std::uint32_t last_ = 0;
 };

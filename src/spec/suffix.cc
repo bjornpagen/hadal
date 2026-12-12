@@ -10,15 +10,13 @@ import :sam;
 
 namespace engine::spec {
 
-export enum class DiffMarker : std::uint8_t { Context, Added, Removed };
+export enum class DiffMarker : char { Context = ' ', Added = '+', Removed = '-' };
 export enum class LineStart : std::uint8_t { MidLine, Begin };
-export enum class CandidateOrigin : std::uint8_t { None, RawSam, JsonShadowSam, DiffShadowSam, NumericProgression };
+// Origin breaks otherwise equal proposal ranks.
+export enum class CandidateOrigin : std::uint8_t { None, DiffShadowSam, JsonShadowSam, NumericProgression, RawSam };
 
 export [[nodiscard]] constexpr auto diff_marker_char(DiffMarker marker) -> char {
-	constexpr auto chars = std::string_view{" +-"};
-	static_assert(chars[std::to_underlying(DiffMarker::Context)] == ' ' && chars[std::to_underlying(DiffMarker::Added)] == '+' &&
-	              chars[std::to_underlying(DiffMarker::Removed)] == '-');
-	return chars[std::to_underlying(marker)];
+	return std::to_underlying(marker);
 }
 
 export enum class SuffixFault : std::uint8_t {
@@ -29,20 +27,7 @@ export enum class SuffixFault : std::uint8_t {
 export struct [[nodiscard]] SuffixError {
 	SuffixFault fault;
 
-	[[nodiscard]] constexpr auto retry() const -> core::Retry {
-		switch (fault) {
-		case SuffixFault::InvalidSamConfig:
-		case SuffixFault::InvalidNumericConfig:
-		case SuffixFault::ZeroMinMatchLen:
-		case SuffixFault::ZeroConfidenceHalfSaturation:
-		case SuffixFault::InvalidDiscount:
-		case SuffixFault::InvalidNumericConfidence:
-		case SuffixFault::TokenOutOfRange:
-			return core::Retry::Permanent;
-		}
-		std::unreachable();
-	}
-
+	[[nodiscard]] constexpr auto retry() const -> core::Retry { return core::Retry::Permanent; }
 	[[nodiscard]] constexpr auto operator==(SuffixError const&) const -> bool = default;
 };
 
@@ -213,17 +198,8 @@ export [[nodiscard]] auto apply_unified_diff_marker(std::string_view text, DiffM
 	return out;
 }
 
-[[nodiscard]] constexpr auto score_sam_match(std::size_t match_len, std::size_t half_sat, double discount) -> double {
-	return (static_cast<double>(match_len) / static_cast<double>(match_len + half_sat)) * discount;
-}
-
-[[nodiscard]] auto better_proposal(SuffixProposal const& a, SuffixProposal const& b) -> bool {
-	if (a.tokens.empty() || b.tokens.empty()) {
-		return !a.tokens.empty();
-	}
-	constexpr auto prio = std::array<std::uint8_t, 5>{0, 4, 2, 1, 3};
-	return std::tuple{a.confidence, a.tokens.size(), a.match_len, prio[std::to_underlying(a.origin)]} >
-	       std::tuple{b.confidence, b.tokens.size(), b.match_len, prio[std::to_underlying(b.origin)]};
+[[nodiscard]] auto proposal_rank(SuffixProposal const& p) {
+	return std::tuple{p.confidence, p.tokens.size(), p.match_len, p.origin};
 }
 
 [[nodiscard]] auto decode_raw_bytes(tokenizer::Tokenizer const& tokenizer, std::span<Token const> tokens) -> std::string {
@@ -288,40 +264,63 @@ public:
 	[[nodiscard]] auto propose(tokenizer::Tokenizer const& tokenizer, std::span<Token const> virtual_prefix, SuffixQuery query)
 	    -> SuffixProposal {
 		auto const max_drafts = std::min(query.max_draft_tokens, max_wide_draft_tokens);
-		auto const tail = max_drafts > 0 ? build_query_tail(virtual_prefix, query.max_context_tokens) : std::vector<Token>{};
-		if (tail.empty()) {
-			return SuffixProposal{};
-		}
-		auto best = query_sam_direct(raw_, tail, max_drafts, CandidateOrigin::RawSam, 1.0);
-		auto const consider = [&](SuffixProposal candidate) {
-			if (better_proposal(candidate, best)) {
-				best = std::move(candidate);
+		if (max_drafts == 0) { return {}; }
+		auto const prefix = virtual_prefix.last(std::min(virtual_prefix.size(), query.max_context_tokens));
+		auto const committed = raw_.tokens();
+		auto const history = committed.last(std::min(committed.size(), query.max_context_tokens - prefix.size()));
+		auto const tail = std::views::concat(history, prefix) | std::ranges::to<std::vector>();
+		if (tail.empty()) { return {}; }
+
+		auto best = SuffixProposal{};
+		auto const consider = [&](std::vector<Token> tokens, std::size_t length, double confidence, CandidateOrigin origin) {
+			if (tokens.empty()) { return; }
+			tokens.resize(std::min(tokens.size(), max_drafts));
+			auto candidate = SuffixProposal{.tokens = std::move(tokens), .match_len = length, .confidence = confidence, .origin = origin};
+			if (proposal_rank(candidate) > proposal_rank(best)) { best = std::move(candidate); }
+		};
+		auto const search = [&](SuffixAutomaton& index, std::span<Token const> key, CandidateOrigin origin, double discount,
+		                        std::invocable<std::span<Token const>> auto render) {
+			auto const match = index.query_longest_suffix(key, max_drafts);
+			if (!match || match->match_len < config_.min_match_len) { return; }
+			auto const length = match->match_len;
+			auto const score = static_cast<double>(length) / static_cast<double>(length + config_.confidence_half_saturation) * discount;
+			// Ties need the rendered token count. A strictly lower score can never win.
+			if (score >= best.confidence) { consider(render(match->continuation), length, score, origin); }
+		};
+		auto const direct = [](std::span<Token const> ids) { return ids | std::ranges::to<std::vector>(); };
+		auto const shadow = [&](std::optional<SuffixAutomaton>& index, CandidateOrigin origin, double discount,
+		                        std::optional<std::string> const& canonical, std::invocable<std::string_view> auto wrap) {
+			if (!canonical) {
+				if (index) { search(*index, tail, origin, discount, direct); }
+				return;
+			}
+			if (auto const key = encode_utf8_tokens(tokenizer, *canonical)) {
+				search(index ? *index : raw_, *key, origin, discount, [&](std::span<Token const> ids) {
+					return encode_utf8_tokens(tokenizer, wrap(decode_raw_bytes(tokenizer, ids))).value_or(std::vector<Token>{});
+				});
 			}
 		};
+		search(raw_, tail, CandidateOrigin::RawSam, 1.0, direct);
 		auto const tail_text = decode_raw_bytes(tokenizer, tail);
 		auto const tail_sv = std::string_view{tail_text};
-		auto json_canon = has_json_escapes(tail_sv)
-		                      ? std::optional{unescape_json_fragment(tail_sv.ends_with('\\') ? tail_sv.substr(0, tail_sv.size() - 1) : tail_sv)}
-		                      : std::nullopt;
-		consider(query_shadow(tokenizer, json_, tail, max_drafts, CandidateOrigin::JsonShadowSam,
-		                      config_.json_shadow_discount, std::move(json_canon),
-		                      [](std::string_view cont) { return escape_json_fragment(cont); }));
+		auto const json_canon = has_json_escapes(tail_sv)
+		                            ? std::optional{unescape_json_fragment(tail_sv.ends_with('\\') ? tail_sv.substr(0, tail_sv.size() - 1) : tail_sv)}
+		                            : std::nullopt;
+		shadow(json_, CandidateOrigin::JsonShadowSam, config_.json_shadow_discount, json_canon, escape_json_fragment);
 
 		auto state = DiffScanState{};
 		auto diff = scan_diff(tail_sv, state);
 		if (!state.active) { diff.reset(); }
-		consider(query_shadow(tokenizer, diff_, tail, max_drafts, CandidateOrigin::DiffShadowSam,
-		                      config_.diff_shadow_discount, std::move(diff), [&](std::string_view cont) {
-			                      return apply_unified_diff_marker(cont, state.active.value(),
-			                                                       tail_sv.ends_with('\n') ? LineStart::Begin : LineStart::MidLine);
-		                      }));
+		shadow(diff_, CandidateOrigin::DiffShadowSam, config_.diff_shadow_discount, diff, [&](std::string_view cont) {
+			return apply_unified_diff_marker(cont, state.active.value(), state.line_pos);
+		});
 
+		if (best.confidence > std::max(config_.numeric_arithmetic_confidence, config_.numeric_quadratic_confidence)) { return best; }
 		if (auto numeric = propose_numeric(tokenizer, tail, config_.numeric, max_drafts); numeric && *numeric) {
 			auto& hit = numeric->value();
 			auto const conf = hit.degree == ProgressionDegree::Arithmetic ? config_.numeric_arithmetic_confidence
 			                                                              : config_.numeric_quadratic_confidence;
-			consider(make_proposal(std::move(hit.tokens), hit.matched_terms, conf,
-			                       CandidateOrigin::NumericProgression));
+			consider(std::move(hit.tokens), hit.matched_terms, conf, CandidateOrigin::NumericProgression);
 		}
 		return best;
 	}
@@ -330,58 +329,6 @@ private:
 	enum class JsonCarry : std::uint8_t { None, TrailingBackslash };
 
 	SuffixDrafter(SuffixConfig config, SuffixAutomaton raw) : config_{config}, raw_{std::move(raw)} {}
-
-	[[nodiscard]] static auto make_proposal(std::vector<Token> tokens, std::size_t match_len, double confidence,
-	                                        CandidateOrigin origin) -> SuffixProposal {
-		core::invariant(!tokens.empty() && tokens.size() <= max_wide_draft_tokens);
-		return {.tokens = std::move(tokens), .match_len = match_len, .confidence = confidence, .origin = origin};
-	}
-
-	[[nodiscard]] auto query_sam_direct(SuffixAutomaton& sam, std::span<Token const> tail, std::size_t max_drafts, CandidateOrigin origin,
-	                                    double discount) const -> SuffixProposal {
-		auto const match = sam.query_longest_suffix(tail, max_drafts);
-		if (!match || match->match_len < config_.min_match_len || match->continuation.empty()) {
-			return SuffixProposal{};
-		}
-		return make_proposal({match->continuation.begin(), match->continuation.end()}, match->match_len,
-		                     score_sam_match(match->match_len, config_.confidence_half_saturation, discount), origin);
-	}
-
-	template<class WrapFn>
-	[[nodiscard]] auto query_shadow(tokenizer::Tokenizer const& tokenizer, std::optional<SuffixAutomaton>& shadow, std::span<Token const> raw_tail,
-	                                std::size_t max_drafts, CandidateOrigin origin, double discount,
-	                                std::optional<std::string> canonical_tail, WrapFn&& wrap) -> SuffixProposal {
-		if (!canonical_tail) {
-			return shadow ? query_sam_direct(*shadow, raw_tail, max_drafts, origin, discount) : SuffixProposal{};
-		}
-		auto const canon_tokens = encode_utf8_tokens(tokenizer, *canonical_tail);
-		if (!canon_tokens || canon_tokens->empty()) {
-			return SuffixProposal{};
-		}
-		auto const match = (shadow ? *shadow : raw_).query_longest_suffix(*canon_tokens, max_drafts);
-		if (!match || match->match_len < config_.min_match_len) {
-			return SuffixProposal{};
-		}
-		auto const cont_text = decode_raw_bytes(tokenizer, match->continuation);
-		auto draft_tokens = encode_utf8_tokens(tokenizer, std::forward<WrapFn>(wrap)(cont_text));
-		if (!draft_tokens || draft_tokens->empty()) {
-			return SuffixProposal{};
-		}
-		draft_tokens->resize(std::min(draft_tokens->size(), max_drafts));
-		return make_proposal(std::move(*draft_tokens), match->match_len,
-		                     score_sam_match(match->match_len, config_.confidence_half_saturation, discount), origin);
-	}
-
-	[[nodiscard]] auto build_query_tail(std::span<Token const> virtual_prefix, std::size_t max_context) const -> std::vector<Token> {
-		auto const committed = raw_.tokens();
-		auto const prefix = virtual_prefix.last(std::min(virtual_prefix.size(), max_context));
-		auto const history = committed.last(std::min(committed.size(), max_context - prefix.size()));
-		auto tail = std::vector<Token>{};
-		tail.reserve(history.size() + prefix.size());
-		tail.append_range(history);
-		tail.append_range(prefix);
-		return tail;
-	}
 
 	SuffixConfig config_;
 	SuffixAutomaton raw_;

@@ -19,20 +19,7 @@ export enum class NumericFault : std::uint8_t {
 export struct [[nodiscard]] NumericError {
 	NumericFault fault;
 
-	[[nodiscard]] constexpr auto retry() const -> core::Retry {
-		switch (fault) {
-		case NumericFault::MinTermsTooSmall:
-		case NumericFault::ZeroLookbackTokens:
-		case NumericFault::ZeroScanBytes:
-		case NumericFault::ZeroSeparatorBytes:
-		case NumericFault::ZeroTermsAhead:
-		case NumericFault::DecodeFailed:
-		case NumericFault::EncodeFailed:
-			return core::Retry::Permanent;
-		}
-		std::unreachable();
-	}
-
+	[[nodiscard]] constexpr auto retry() const -> core::Retry { return core::Retry::Permanent; }
 	[[nodiscard]] constexpr auto operator==(NumericError const&) const -> bool = default;
 };
 
