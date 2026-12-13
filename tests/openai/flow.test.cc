@@ -306,6 +306,34 @@ enum class Departure : std::uint8_t { MidStream, WhileGathering, BeforeAcceptanc
 	return ans && ans->status == 500 && code_of(r, *ans) == "response_too_large" && h->service.engine().cancellations().size() == 1;
 }
 
+[[nodiscard]] auto escaped_chat_delta_with_all_scores(JsonReader& r) -> bool {
+	auto h = serving<roomy>(quick, Cancels::Answered);
+	auto peer = connect_to(h);
+	if (!peer) { return false; }
+	// Every input byte requires a six-byte JSON escape. The event must traverse the oversized HTTP writer intact.
+	auto const raw = std::string(32, '\x01');
+	auto const bytes = std::vector<std::uint8_t>(raw.size(), 1);
+	auto const top = json::TopLogprob{.token = raw, .logprob = -123.5, .bytes = bytes, .token_id = 99};
+	auto const item = json::TokenLogprob{.token = raw, .logprob = -123.5, .bytes = bytes,
+	                                     .top_logprobs = std::vector<json::TopLogprob>(json::max_top_logprobs, top)};
+	auto const scores = std::vector<json::TokenLogprob>(256, item);
+	auto const text = std::string(scores.size() * raw.size(), '\x01');
+	h->service.engine().queue(Script{{openai::Accepted{}, openai::Content{.text = text, .logprobs = scores}, finished()}});
+	auto const body = std::format(R"({{"messages":[{{"role":"user","content":"hi"}}],"stream":true,"logprobs":true,"top_logprobs":{}}})",
+	                              json::max_top_logprobs);
+	auto const ans = h->ask(*peer, engine::openai_harness::create_chat(body, ""));
+	if (!ans) { return false; }
+	auto const frames = decode_sse_frames(ans->body);
+	if (frames.empty() || frames.back().data != "[DONE]") { return false; }
+	for (auto const& frame : frames) {
+		if (frame.data.size() <= http::max_stream_buffer_bytes) { continue; }
+		auto const doc = r.parse(frame.data);
+		return doc && doc->string_at({"choices", 0UZ, "delta", "content"}) == text &&
+		       array_size(*doc, {"choices", 0UZ, "logprobs", "content"}) == scores.size() &&
+		       array_size(*doc, {"choices", 0UZ, "logprobs", "content", 0UZ, "top_logprobs"}) == json::max_top_logprobs;
+	}
+	return false;
+}
 
 [[nodiscard]] auto hadal_lark_self_contained_hdt1(JsonReader& r) -> bool {
 	auto h_o = serving<small>(quick, Cancels::Answered);
@@ -377,6 +405,7 @@ auto main(int argc, char** argv) -> int {
 	suite.add("departing_client_before_acceptance_cancels", [](t::Context& c) { c.expect(departing_client_cancels_request(Departure::BeforeAcceptance), "pre-accept cancel"); });
 	add_r("overrun_grammar_ends_request", overrun_grammar_ends_request);
 	add_r("outgrown_whole_response_refused", outgrown_whole_response_refused);
+	add_r("escaped_chat_delta_with_all_scores", escaped_chat_delta_with_all_scores);
 	add_r("hadal_lark_self_contained_hdt1", hadal_lark_self_contained_hdt1);
 	return suite.run(argc, argv);
 }

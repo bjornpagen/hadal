@@ -717,6 +717,60 @@ auto push_run(std::vector<Seen>& out, std::int64_t idx, std::string_view stream,
 	return check_refusals(h, r, refs);
 }
 
+[[nodiscard]] auto stop_keeps_complete_tokens(Harness& h, JsonReader& r) -> bool {
+	auto const score = [](std::string label, std::vector<std::uint8_t> bytes) {
+		return json::TokenLogprob{.token = std::move(label), .logprob = -1.0, .bytes = std::move(bytes), .top_logprobs = {}};
+	};
+	// A code point can span tokens whose display labels are each U+FFFD.
+	auto const tokens = std::vector{score("�", {0xc3}), score("�", {0xa9}), score("E", {'E'}), score("N", {'N'}), score("D", {'D'})};
+	auto const full = std::string{"éEND"};
+	for (auto cut = 2UZ; cut <= tokens.size(); ++cut) {
+		auto script = Script{{openai::Accepted{}, openai::Content{
+		    .text = full.substr(0, cut), .logprobs = std::ranges::to<std::vector>(std::span{tokens}.first(cut))}}};
+		if (cut < tokens.size()) {
+			script.push_back({openai::Content{.text = full.substr(cut), .logprobs = std::ranges::to<std::vector>(std::span{tokens}.subspan(cut))}});
+		}
+		h.service.engine().queue(std::move(script));
+		auto const ans = ask(h, create_chat(R"({"messages":[{"role":"user","content":"hi"}],"stop":"END","logprobs":true})", ""));
+		auto const doc = ans ? r.parse(ans->body) : std::nullopt;
+		if (!doc || doc->string_at({"choices", 0UZ, "message", "content"}) != "é" ||
+		    array_size(*doc, {"choices", 0UZ, "logprobs", "content"}) != 2 ||
+		    doc->int_at({"choices", 0UZ, "logprobs", "content", 0UZ, "bytes", 0UZ}) != 0xc3 ||
+		    doc->int_at({"choices", 0UZ, "logprobs", "content", 1UZ, "bytes", 0UZ}) != 0xa9) { return false; }
+	}
+	// A malformed byte becomes one visible U+FFFD. Its extra UTF-8 bytes cannot authorize scores for the stop itself.
+	auto const invalid = score("�", {0x80});
+	h.service.engine().queue(Script{{openai::Accepted{}, openai::Content{
+	    .text = "�END", .logprobs = std::vector{invalid, tokens[2], tokens[3], tokens[4]}}}});
+	auto const ans = ask(h, create_chat(R"({"messages":[{"role":"user","content":"hi"}],"stop":"END","logprobs":true})", ""));
+	auto const doc = ans ? r.parse(ans->body) : std::nullopt;
+	return doc && doc->string_at({"choices", 0UZ, "message", "content"}) == invalid.token &&
+	       array_size(*doc, {"choices", 0UZ, "logprobs", "content"}) == 1;
+}
+
+[[nodiscard]] auto streamed_stop_keeps_scores_with_text(Harness& h, JsonReader& r) -> bool {
+	auto const hello = json::TokenLogprob{.token = "Hello", .logprob = -0.5, .bytes = {'H', 'e', 'l', 'l', 'o'}, .top_logprobs = {}};
+	auto const partial = json::TokenLogprob{.token = "EN", .logprob = -1.0, .bytes = {'E', 'N'}, .top_logprobs = {}};
+	h.service.engine().queue(Script{{openai::Accepted{}}, {openai::Content{.text = "Hello", .logprobs = std::vector{hello}}},
+	                                {openai::Content{.text = "EN", .logprobs = std::vector{partial}}}, {stopped({1, 2}, usage(1, 0, 2, 0))}});
+	auto const ans = ask(h, create_chat(R"({"messages":[{"role":"user","content":"hi"}],"stop":"END","stream":true,"logprobs":true})", ""));
+	if (!ans) { return false; }
+	auto text = std::string{};
+	for (auto const& frame : decode_sse_frames(ans->body)) {
+		if (frame.data == "[DONE]") { return text == hello.token + partial.token; }
+		auto const d = r.parse(frame.data);
+		if (!d) { return false; }
+		auto const delta = d->string_at({"choices", 0UZ, "delta", "content"});
+		if (!delta || d->string_at({"choices", 0UZ, "delta", "role"})) { continue; }
+		auto scored = std::string{};
+		auto const count = array_size(*d, {"choices", 0UZ, "logprobs", "content"}).value_or(0);
+		for (auto i = 0UZ; i < count; ++i) { scored += d->string_at({"choices", 0UZ, "logprobs", "content", i, "token"}).value_or(""); }
+		if (scored != *delta) { return false; }
+		text += *delta;
+	}
+	return false;
+}
+
 [[nodiscard]] auto chat_completions_logprobs_whole_stream_and_stop(Harness& h, JsonReader& r) -> bool {
 	auto const mk_lp = [](std::string const& tok, double lp, std::vector<std::uint8_t> const& bytes, std::uint32_t id) {
 		return json::TokenLogprob{
@@ -785,6 +839,8 @@ auto main(int argc, char** argv) -> int {
 		});
 	};
 	add("whole_response_gathers_outputs", whole_response_gathers_outputs);
+	add("stop_keeps_complete_tokens", stop_keeps_complete_tokens);
+	add("streamed_stop_keeps_scores_with_text", streamed_stop_keeps_scores_with_text);
 	add("sampling_follows_effort", sampling_follows_effort);
 	add("mutated_requests_refused_seed_1", [](Harness& h, JsonReader& r) { return mutated_requests_refused_by_name(h, r, 1); });
 	add("mutated_requests_refused_seed_2", [](Harness& h, JsonReader& r) { return mutated_requests_refused_by_name(h, r, 2); });

@@ -15,11 +15,6 @@ namespace openai = engine::openai;
 export using Script = std::vector<std::vector<openai::Output>>;
 export enum class Cancels : std::uint8_t { Answered, Held };
 
-[[nodiscard]] auto is_terminal(openai::Output const& output) -> bool {
-	return std::holds_alternative<openai::PromptTooLong>(output) || std::holds_alternative<openai::Finished>(output) ||
-	       std::holds_alternative<openai::Overran>(output) || std::holds_alternative<openai::Cancelled>(output);
-}
-
 /**
  * Scripted `openai::Engine` test double posting batches through the server's mailbox. Respects the Engine contract by
  * never posting `Cancelled` after a terminal output was already posted for that exchange.
@@ -51,7 +46,7 @@ public:
 	[[nodiscard]] auto post(http::Exchange exchange, std::vector<openai::Output> outputs) -> bool {
 		auto batch = openai::Outputs{};
 		for (auto& output : outputs) {
-			if (is_terminal(output) && !std::ranges::contains(ended_, exchange)) {
+			if (openai::terminal(output) && !std::ranges::contains(ended_, exchange)) {
 				ended_.push_back(exchange);
 			}
 			batch.items.push_back(openai::Addressed{.exchange = exchange, .output = std::move(output)});

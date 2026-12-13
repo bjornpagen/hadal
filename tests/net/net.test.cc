@@ -3,6 +3,7 @@ import std;
 import engine.core;
 import engine.net;
 import engine.testing;
+import engine.thread_pool;
 
 namespace net = engine::net;
 using namespace std::chrono_literals;
@@ -282,6 +283,35 @@ auto a_mailbox_delivers_in_order_within_its_bound(t::Context& ctx) -> void {
 	ctx.expect_eq(drained, std::vector{10});
 }
 
+auto worker_delivery_survives_backpressure_and_shutdown(t::Context& ctx) -> void {
+	auto poller = net::Poller::open();
+	if (!ctx.expect(poller.has_value(), "Poller::open succeeds")) { return; }
+	auto mailbox = net::Mailbox<int, 1>{poller->waker()};
+	auto const woken = [](net::Fact const& fact) { return std::holds_alternative<net::Woken>(fact); };
+	auto received = std::vector<int>{};
+	auto const record = [&](int value) { received.push_back(value); };
+	{
+		auto worker = engine::thread_pool::DedicatedWorker<int, 1>{
+		    [poster = net::Poster<int, 1>{mailbox}](std::span<int> commands, std::stop_token const& stop) {
+			    for (auto i = 0; i < commands.front(); ++i) { poster.post_until_stopped(i, stop); }
+			    return engine::thread_pool::WorkerState::Idle;
+		    }};
+		constexpr auto count = 256;
+		worker.post(count);
+		for (auto expected = 0; expected < count; ++expected) {
+			if (!ctx.expect(await_fact(*poller, woken), "next worker message wakes reactor")) { return; }
+			mailbox.drain(record);
+		}
+		ctx.expect(std::ranges::equal(received, std::views::iota(0, count)), "every message arrives once in order");
+		received.clear();
+		worker.post(2);
+		if (!ctx.expect(await_fact(*poller, woken), "worker filled the mailbox")) { return; }
+		// No subsequent drain is possible during teardown. Joining must interrupt the second post.
+	}
+	mailbox.drain(record);
+	ctx.expect_eq(received, std::vector{0});
+}
+
 auto rewatching_an_armed_socket_reports_readiness(t::Context& ctx) -> void {
 	auto poller = net::Poller::open();
 	auto pair = poller ? connected_pair(*poller) : std::nullopt;
@@ -326,6 +356,7 @@ auto main(int argc, char** argv) -> int {
 	                  t::test("wait_ends_at_deadline", a_wait_ends_at_its_deadline),
 	                  t::test("wakes_between_waits_coalesce", wakes_between_waits_coalesce),
 	                  t::test("mailbox_delivers_in_order_within_bound", a_mailbox_delivers_in_order_within_its_bound),
+	                  t::test("worker_delivery_survives_backpressure_and_shutdown", worker_delivery_survives_backpressure_and_shutdown),
 	                  t::test("rewatching_armed_socket_reports_readiness", rewatching_an_armed_socket_reports_readiness),
 	                  t::test("sigterm_arrives_first_in_batch",
 	                          [](t::Context& ctx) { stop_signals_arrive_first_in_the_batch(ctx, net::StopSignal::Terminate); }),
