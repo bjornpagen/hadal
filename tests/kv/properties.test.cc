@@ -4,6 +4,7 @@ import engine.core;
 import engine.kv;
 import engine.kv_fake;
 import engine.model;
+import engine.ple;
 import engine.testing;
 
 namespace {
@@ -19,7 +20,7 @@ using kv::Slot;
 constexpr auto tiny = Geometry{.block_tokens = 4, .pool_blocks = 40, .table_blocks = 16, .snapshot_blocks = 2, .snapshot_capacity = 5};
 
 constexpr auto sample_bf16 = kv::SnapshotState{
-    .positions = 2503, .ple_history = {.prev1 = 77, .prev2 = 77}, .kv_format = model::KvFormat::Bf16, .gdn_format = model::GdnStateFormat::Fp32};
+    .positions = 2503, .kv_format = model::KvFormat::Bf16};
 static_assert(sample_bf16.kv_blocks(model::kv_block_tokens) == model::divide_up(2503, model::kv_block_tokens));
 static_assert(sample_bf16.indexer_blocks() == 2503 / 4 && sample_bf16.indexer_tail_tokens() == 2503 % 4);
 static_assert(sample_bf16.dflash2_window_tokens() == model::df2_window && sample_bf16.dflash2_write_pos() == 2503 % model::df2_window);
@@ -88,7 +89,7 @@ auto snapshot_cap_holds_in_model_pool(t::Context& ctx) -> void {
 	auto pool = std::make_unique<kv::Pool>();
 	auto device = std::make_unique<engine::kv_fake::FakeDevice<kv::model_geometry>>();
 	auto const empty_state = kv::SnapshotState{
-	    .positions = 0, .ple_history = {}, .kv_format = model::KvFormat::Bf16, .gdn_format = model::GdnStateFormat::Fp32};
+	    .positions = 0, .kv_format = model::KvFormat::Bf16};
 	auto taken = std::vector<kv::SnapshotHandle>{};
 	while (auto const s = pool->save_snapshot(*device, Slot::at(taken.size() % model::slots), empty_state)) {
 		taken.push_back(*s);
@@ -104,23 +105,23 @@ auto snapshot_cap_holds_in_model_pool(t::Context& ctx) -> void {
 
 auto four_state_snapshot_components_and_ple_history(t::Context& ctx) -> void {
 	auto rng = t::generator(42);
-	auto const eos = kv::PleHistory::eos;
+	auto const eos = engine::ple::PleHistory{}.prev1;
 	for (auto round = 0; round < 200; ++round) {
 		auto seq = std::vector<std::uint32_t>(static_cast<std::size_t>(rng() % 40));
-		auto seq_hist = kv::PleHistory{};
+		auto seq_hist = engine::ple::PleHistory{};
 		for (auto& tok : seq) {
 			tok = (rng() % 5 == 0) ? eos : static_cast<std::uint32_t>(rng() % 1000);
 			seq_hist.advance(tok);
 		}
-		if (!ctx.expect(kv::PleHistory::from_tokens(seq) == seq_hist, "O(1) PleHistory::from_tokens matches advance")) {
+		if (!ctx.expect(engine::ple::history_after({}, seq) == seq_hist, "O(1) history_after matches advance")) {
 			return;
 		}
 	}
 	auto const tokens = std::vector<std::uint32_t>(2503, 77);
-	auto const bf16 = kv::SnapshotState::for_tokens(tokens, model::KvFormat::Bf16, model::GdnStateFormat::Fp32);
-	auto const fp8 = kv::SnapshotState::for_tokens(tokens, model::KvFormat::Fp8E4m3, model::GdnStateFormat::Fp16);
-	ctx.expect(bf16 == sample_bf16 && bf16.gdn_state_bytes_per_card() == Count{30} * 1024 * 1024 &&
-	               fp8.gdn_state_bytes_per_card() == Count{15} * 1024 * 1024 &&
+	auto const bf16 = kv::SnapshotState{.positions = tokens.size(), .kv_format = model::KvFormat::Bf16};
+	auto const fp8 = kv::SnapshotState{.positions = tokens.size(), .kv_format = model::KvFormat::Fp8E4m3};
+	ctx.expect(bf16 == sample_bf16 && model::gdn_slot_bytes == Count{30} * 1024 * 1024 &&
+	               model::gdn_state_bytes_per_slot(model::GdnStateFormat::Fp16) == Count{15} * 1024 * 1024 &&
 	               bf16.gdn_conv_bytes_per_card() == model::gdn_conv_bytes_per_slot() &&
 	               bf16.ple_conv_bytes_per_card() == model::ple_conv_bytes_per_slot() &&
 	               bf16.dflash2_bytes_per_card() == model::df2_ring_bytes_per_slot() &&
@@ -135,7 +136,7 @@ auto host_slab_park_and_restore_roundtrip(t::Context& ctx) -> void {
 	auto device = std::make_unique<engine::kv_fake::FakeDevice<geom>>();
 	auto slab = kv::BasicHostSlab<geom>{};
 	auto const seq = std::vector<std::uint32_t>{10, 20, 30, 40, 50, 60};
-	auto const state = kv::SnapshotState::for_tokens(seq, model::KvFormat::Fp8E4m3, model::GdnStateFormat::Fp32);
+	auto const state = kv::SnapshotState{.positions = seq.size(), .kv_format = model::KvFormat::Fp8E4m3};
 
 	ctx.expect(pool->ensure(*device, std::array{kv::Extend{.slot = Slot::at(0), .length = 0, .until = seq.size()}}).has_value(),
 	           "ensure allocates 2 KV blocks");

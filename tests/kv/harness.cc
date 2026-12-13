@@ -202,7 +202,7 @@ private:
 		auto const expected = saved_.size() == G.snapshot_capacity  ? std::optional{kv::SnapshotShortage::Capacity}
 		                      : model_free() < G.snapshot_blocks ? std::optional{kv::SnapshotShortage::Blocks}
 		                                                            : std::nullopt;
-		auto const state = kv::SnapshotState::for_tokens(*live_[save.slot], model::KvFormat::Bf16, model::GdnStateFormat::Fp32);
+		auto const state = kv::SnapshotState{.positions = live_[save.slot]->size(), .kv_format = model::KvFormat::Bf16};
 		std::ignore = device_->take_log();
 		auto const taken = pool_->save_snapshot(*device_, slot, state);
 		auto const log = device_->take_log();

@@ -263,7 +263,7 @@ private:
 };
 
 static_assert(kv::model_geometry.snapshot_blocks * model::tier_a_budget.kv_block_bytes >=
-              model::snapshot_state_bytes_per_slot(model::GdnStateFormat::Fp32));
+              model::snapshot_slot_bytes);
 
 export template<std::invocable<std::uint16_t> Listening>
 [[nodiscard]] auto serve(ServerConfig&& config, SystemSources sources, Listening listening) -> core::Result<void, EngineError> {

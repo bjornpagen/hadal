@@ -368,9 +368,9 @@ export [[nodiscard]] auto wait_streams(DeviceHardware const& hw, std::array<driv
 	return stage_and_upload(hw, idx, device_state_layout.grammar_mask, masks->card(idx));
 }
 
-[[nodiscard]] constexpr auto slot_history(std::size_t slot, model::GdnStateFormat format) {
+[[nodiscard]] constexpr auto slot_history(std::size_t slot) {
 	auto const part = [slot](std::size_t base, std::size_t size) { return std::pair{base + slot * size, size}; };
-	return std::array{part(device_state_layout.gdn_states, model::gdn_state_bytes_per_slot(format)),
+	return std::array{part(device_state_layout.gdn_states, model::gdn_slot_bytes),
 	                  part(device_state_layout.gdn_conv_states, model::gdn_conv_bytes_per_slot()),
 	                  part(device_state_layout.ple_conv_states, model::ple_conv_bytes_per_slot()),
 	                  part(device_state_layout.idx_k_tail, model::idx_k_tail_bytes_per_slot())};
@@ -511,7 +511,7 @@ struct PrefillCardView {
 		if (!reset) { return std::unexpected(from_device_error(reset.error())); }
 		// Only a new sequence starts at zero. Restored prefixes carry history, and DFlash2 never reads outside its prefix.
 		if (pos0 == 0) {
-			for (auto const& [offset, bytes] : slot_history(slot, model::GdnStateFormat::Fp32)) {
+			for (auto const& [offset, bytes] : slot_history(slot)) {
 				auto const cleared = ctx.memset_vmm(stream, hw.state_slabs[idx], offset, 0, bytes);
 				if (!cleared) { return std::unexpected(from_device_error(cleared.error())); }
 			}
@@ -586,10 +586,8 @@ struct PrefillCardView {
 			bind_device(ab.b_out, ws_base + pws.gdn_b_buf.offset);
 			if (auto const ok = launch<qwen4_prefill::PrefillGdnAbKernel>(ab); !ok) { return ok; }
 
-			auto const gdn_layer_state_bytes = model::gdn_v_heads_per_card * model::gdn_head_dim * model::gdn_head_dim * sizeof(float);
-			auto const gdn_layer_conv_bytes = (model::gdn_conv_k - 1) * model::gdn_conv_channels_per_card * sizeof(std::uint16_t);
-			auto const gdn_slot_off = (slot * model::gdn_layers + gdn_idx) * gdn_layer_state_bytes;
-			auto const conv_slot_off = (slot * model::gdn_layers + gdn_idx) * gdn_layer_conv_bytes;
+			static_assert(model::gdn_slot_bytes % model::gdn_layers == 0 && model::gdn_conv_bytes_per_slot() % model::gdn_layers == 0);
+			auto const state_layer = slot * model::gdn_layers + gdn_idx;
 
 			auto wy = qwen4_prefill::GdnWyParams{};
 			wy.chunk_tokens = chunk_tokens;
@@ -598,11 +596,11 @@ struct PrefillCardView {
 			bind_device(wy.a, ws_base + pws.gdn_a_buf.offset);
 			bind_device(wy.b, ws_base + pws.gdn_b_buf.offset);
 			bind_device(wy.conv_weight, device_address_of(g.conv_weight));
-			bind_device(wy.conv_state, st_base + device_state_layout.gdn_conv_states + conv_slot_off);
+			bind_device(wy.conv_state, st_base + device_state_layout.gdn_conv_states + state_layer * (model::gdn_conv_bytes_per_slot() / model::gdn_layers));
 			bind_device(wy.a_log, device_address_of(g.a_log));
 			bind_device(wy.dt_bias, device_address_of(g.dt_bias));
 			bind_device(wy.norm_weight, device_address_of(g.out_norm));
-			bind_device(wy.recurrent_state, st_base + device_state_layout.gdn_states + gdn_slot_off);
+			bind_device(wy.recurrent_state, st_base + device_state_layout.gdn_states + state_layer * (model::gdn_slot_bytes / model::gdn_layers));
 			bind_device(wy.out, ws_base + pws.hidden_rows.offset);
 			if (auto const ok = launch<qwen4_prefill::PrefillGdnWyKernel>(wy); !ok) { return ok; }
 			if (auto const ok = launch_gemm<qwen4_prefill::GemmOp::AttnOut>(chunk_tokens, ws_base + pws.hidden_rows.offset,
@@ -896,7 +894,7 @@ enum class SnapshotTransferDir : std::uint8_t { SaveToBlocks, LoadFromBlocks };
 	auto const slot = cmd.slot.index(), live = cmd.state.dflash2_bytes_per_card();
 	// Before wrap each K/V plane has a live prefix. A full ring moves intact, including its physical rotation.
 	auto const runs = live == ring ? 1UZ : planes;
-	auto const segments = std::views::concat(slot_history(slot, cmd.state.gdn_format),
+	auto const segments = std::views::concat(slot_history(slot),
 	    std::views::iota(0UZ, runs) | std::views::transform([=](std::size_t i) {
 		    return std::pair{device_state_layout.dflash2_rings + slot * ring + i * (ring / planes), live / runs};
 	    }));

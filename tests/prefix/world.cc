@@ -184,7 +184,7 @@ private:
 
 	auto expect(bool holds, std::string_view what) -> void { if (!holds && !failure_) { failure_ = std::string{what}; } }
 	[[nodiscard]] auto state_of(std::span<Token const> tokens) const -> kv::SnapshotState {
-		return kv::SnapshotState::for_tokens(tokens, kv_format_, model::GdnStateFormat::Fp32);
+		return kv::SnapshotState{.positions = tokens.size(), .kv_format = kv_format_};
 	}
 
 	[[nodiscard]] auto find_cached(std::span<Token const> tokens) const -> std::optional<std::size_t> {

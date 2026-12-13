@@ -276,8 +276,7 @@ auto host_slab_demotes_and_restores_four_state_snapshots(t::Context& ctx) -> voi
 		auto const match = world.peek(next);
 		ctx.expect(!match.hit && match.host_hit && match.host_hit->length == prompt.size() &&
 		               match.host_hit->mark == prefix::Mark{prefix::SequenceEnd{}} &&
-		               match.host_hit->state.positions == prompt.size() && match.host_hit->state.kv_format == fmt &&
-		               match.host_hit->state.ple_history == kv::PleHistory::from_tokens(prompt),
+		               match.host_hit->state.positions == prompt.size() && match.host_hit->state.kv_format == fmt,
 		           "HostSlab hit preserves 4-state metadata and active KvFormat");
 		ctx.expect_eq(world.open(1, next, no_points, OpenMode::PromoteHost), prompt.size());
 		std::ignore = read_all(world, 1, 8);

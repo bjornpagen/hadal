@@ -784,8 +784,7 @@ auto cuda_backend_apply_kv_all_seven_commands(t::Context& ctx) -> void {
 			ctx.expect(hw.contexts[c].memset_vmm(hw.transfer_streams[c], hw.state_slabs[c],
 			                                     eng::device_state_layout.gdn_states, pat, 4096).has_value(), "seed slot 0 GDN state");
 		}
-		auto const snap_state = kv::SnapshotState{.positions = 8, .ple_history = {}, .kv_format = model::KvFormat::Bf16,
-		                                          .gdn_format = model::GdnStateFormat::Fp32};
+		auto const snap_state = kv::SnapshotState{.positions = 8, .kv_format = model::KvFormat::Bf16};
 		auto const save_load = std::array<kv::Command, 2>{
 		    kv::SaveSnapshot{.slot = kv::Slot::at(0), .state_blocks = {4, 5}, .state = snap_state},
 		    kv::LoadSnapshot{.slot = kv::Slot::at(1), .state_blocks = {4, 5}, .state = snap_state},

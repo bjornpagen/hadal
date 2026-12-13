@@ -365,7 +365,7 @@ private:
 		auto const entries = scheduler_->cache().entries();
 		for (auto const& e : entries) {
 			for (auto const h : e.blocks) { blocks.insert(h.bits); }
-			auto const meta = kv::SnapshotState::for_tokens(e.tokens, kv_format_, model::GdnStateFormat::Fp32);
+			auto const meta = kv::SnapshotState{.positions = e.tokens.size(), .kv_format = kv_format_};
 			expect(device_->reads_chain(pool, e.blocks, e.tokens) &&
 			           device_->snapshot_matches(pool, e.snapshot, kv_fake::chain_of(e.tokens), meta),
 			       "cached prefix and 4-state snapshot intact");

@@ -5,5 +5,5 @@ target_link_libraries(engine_kv_harness PUBLIC engine_language_profile engine_co
 
 engine_test(kv.fuzz SOURCES fuzz.test.cc LINK engine_kv engine_kv_harness)
 engine_test(kv.exhaustive SOURCES exhaustive.test.cc LINK engine_kv engine_kv_harness)
-engine_test(kv.properties SOURCES properties.test.cc LINK engine_core engine_kv engine_kv_harness engine_model)
+engine_test(kv.properties SOURCES properties.test.cc LINK engine_core engine_kv engine_kv_harness engine_model engine_ple)
 engine_death_test(kv.stale_release_aborts SOURCES stale_release.death.cc LINK engine_kv engine_kv_harness)

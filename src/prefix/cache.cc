@@ -137,7 +137,7 @@ public:
 			touch(*present);
 			return Insertion::Present;
 		}
-		auto const state = kv::SnapshotState::for_tokens(sequence, kv_format_, model::GdnStateFormat::Fp32);
+		auto const state = kv::SnapshotState{.positions = sequence.size(), .kv_format = kv_format_};
 		auto saved = pool.save_snapshot(device, slot, state);
 		while (!saved) {
 			if (!evict_one(device, pool, std::nullopt)) {

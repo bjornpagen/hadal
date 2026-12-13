@@ -629,7 +629,11 @@ static_assert(max_draft_tokens == 63);
 	return (qsa_layers * idx_kv_heads * idx_head_dim * 2) / idx_compress_ratio;
 }
 
-static_assert(gdn_state_bytes_per_slot(GdnStateFormat::Fp32) == Count{30} * 1024 * 1024, "30 MiB/slot/card FP32 GDN state");
+// Every serving slot uses the same recurrent stride, even when budgeting a different KV encoding.
+inline constexpr auto serving_gdn = GdnStateFormat::Fp32;
+inline constexpr Count gdn_slot_bytes = gdn_state_bytes_per_slot(serving_gdn);
+inline constexpr Count snapshot_slot_bytes = snapshot_state_bytes_per_slot(serving_gdn);
+static_assert(gdn_slot_bytes == Count{30} * 1024 * 1024, "30 MiB/slot/card FP32 GDN state");
 static_assert(gdn_state_bytes_per_slot(GdnStateFormat::Fp16) == Count{15} * 1024 * 1024, "15 MiB/slot/card FP16 GDN state");
 static_assert(df2_ring_bytes_per_slot() == Count{10} * 1024 * 1024, "10 MiB/card DFlash2 W=2048 ring");
 static_assert(kv_bytes_per_token_per_card(KvFormat::Bf16) == Count{10} * 1024, "10 KiB/tok/card lossless BF16 QSA KV");
@@ -811,7 +815,7 @@ static_assert(workspace_bytes == 95 * allocation_granularity, "shared scratch an
 	    .weight_tier = tier,
 	    .dense_format = dense,
 	    .kv_format = kv,
-	    .gdn_state_format = GdnStateFormat::Fp32,
+	    .gdn_state_format = serving_gdn,
 	    .slot_count = slot_count,
 	});
 }

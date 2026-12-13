@@ -70,7 +70,7 @@ constexpr DecodeControl decode_shape{};
 	auto bump = model::BumpCursor{};
 	constexpr auto u32 = sizeof(std::uint32_t);
 	auto l = DeviceStateLayout{};
-	l.gdn_states = bump.reserve(model::slots * model::gdn_state_bytes_per_slot(model::GdnStateFormat::Fp32));
+	l.gdn_states = bump.reserve(model::slots * model::gdn_slot_bytes);
 	l.gdn_conv_states = bump.reserve(model::slots * model::gdn_conv_bytes_per_slot());
 	l.ple_conv_states = bump.reserve(model::slots * model::ple_conv_bytes_per_slot());
 	l.dflash2_rings = bump.reserve(model::slots * model::df2_ring_bytes_per_slot());
