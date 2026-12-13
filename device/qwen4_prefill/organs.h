@@ -294,12 +294,10 @@ __attribute__((device, always_inline)) inline void run_lm_head_last(PrefillLmHea
 	qwen4::LmHeadPlanes const planes = {.hi4 = params.hi4, .mid4 = params.mid4, .lo8 = params.lo8, .row_meta = params.row_meta,
 	                                    .exceptions = params.exceptions,
 	                                    .row_offset = params.card == model::Card::One ? static_cast<unsigned>(model::vocab_per_card) : 0U};
-	uint32_t const total_rows = static_cast<uint32_t>(model::vocab_per_card), rows_per_cta = (total_rows + n_ctas - 1U) / n_ctas;
-	uint32_t const row_begin = cta * rows_per_cta, row_end = (row_begin + rows_per_cta) < total_rows ? (row_begin + rows_per_cta) : total_rows;
 	constexpr uint32_t top_k = static_cast<uint32_t>(lm_head_top_k);
 
-	qwen4::screen_and_rescore_cta<top_k>(
-	    planes, sh.x_smem, row_begin, row_end, params.row_approx, params.row_upper, sh.cta_top64,
+	qwen4::screen_and_rescore_cta<top_k, model::sm86_sms>(
+	    planes, sh.x_smem, sh.scores, sh.cta_top64,
 	    params.cta_top64 + static_cast<model::Count>(cta) * lm_head_top_k, sh.warp_l1, sh.warp_l2, tid, prims::warp_in_block(),
 	    ln, sync, params.grammar_mask,
 	    [&] __attribute__((always_inline)) (unsigned local_row) -> float {

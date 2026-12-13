@@ -669,7 +669,7 @@ struct PrefillWorkspaceLayout {
 	Slice local_out, moe_router_logits, moe_top8_weights, moe_csr_offsets, moe_csr_tile_prefix;
 	Slice moe_csr_rows, moe_gate_buf, moe_up_buf;
 	Slice moe_shared_gate, moe_shared_up, moe_shared_out, moe_slot_out, moe_peer_rx;
-	Slice lm_head_approx, lm_head_upper, lm_head_cta_top64, lm_head_peer_top64;
+	Slice lm_head_cta_top64, lm_head_peer_top64;
 	Slice reduction_flags, lm_head_peer_flag;
 	Count total_bytes;
 };
@@ -735,8 +735,6 @@ inline constexpr auto prefill_workspace = [] consteval {
 	l.moe_peer_rx = reserve(rows);
 
 	cursor = l.hc_norm_scratch.offset;
-	l.lm_head_approx = reserve(vocab_per_card * f32);
-	l.lm_head_upper = reserve(vocab_per_card * f32);
 	l.lm_head_cta_top64 = reserve(sm86_sms * top);
 
 	// Neither prefill nor decode may overwrite a previous generation between launches.
@@ -747,14 +745,14 @@ inline constexpr auto prefill_workspace = [] consteval {
 }();
 inline constexpr Count nvlink_slots = 2, nvlink_tiles = 8;
 struct DecodeFlags {
-	Count nvlink_tile_flags, local_tile_ready_flags, cta_phase_epochs, cta_broadcast_epoch, lm_head_peer_flag, end;
+	Count nvlink_tile_flags, cta_phase_epochs, cta_broadcast_epoch, lm_head_peer_flag, end;
 };
 
 // Decode and prefill share their scratch, but an epoch must outlive both schedules.
 inline constexpr auto decode_flags = [] consteval {
 	BumpCursor flags{.offset = prefill_workspace.total_bytes};
 	constexpr Count tiles = nvlink_slots * nvlink_tiles * l2_line_bytes;
-	return DecodeFlags{.nvlink_tile_flags = flags.reserve(tiles), .local_tile_ready_flags = flags.reserve(tiles),
+	return DecodeFlags{.nvlink_tile_flags = flags.reserve(tiles),
 	                   .cta_phase_epochs = flags.reserve(sm86_sms * sizeof(unsigned long long)),
 	                   .cta_broadcast_epoch = flags.reserve(l2_line_bytes), .lm_head_peer_flag = flags.reserve(l2_line_bytes),
 	                   .end = flags.total_bytes()};

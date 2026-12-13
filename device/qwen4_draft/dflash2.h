@@ -182,7 +182,7 @@ df2_splitk_block_attention(Dflash2DraftShared& smem, prims::Bf16 const* q_global
 		return;
 	}
 	auto const [once, reused] = qwen4::policies();
-	prims::SharedAddress const q_base_addr = prims::shared_address(smem.q_tile);
+	prims::SharedAddress const q_base_addr = prims::shared_address(smem.scores);
 	for (unsigned idx = tid; idx < 64U * 16U; idx += 256U) {
 		unsigned const qr = idx >> 4U, qc = idx & 15U;
 		Count const head = (qr & 7U) * model::df2_q_heads + kv_h * df2_gqa_group + (qr >> 3U);
@@ -485,7 +485,6 @@ __attribute__((device, always_inline)) inline void hadal_dflash2_draft_block8_im
 	run_norm_rows(w->final_norm, 1U, draft_k);
 
 	auto* const cta_top16 = ws.template operator()<sampling::Candidate>(df2_workspace.cta_top16);
-	constexpr unsigned rows_per_cta = static_cast<unsigned>(model::vocab_per_card / df2_grid_blocks);
 	static_assert(model::hidden * sizeof(prims::Bf16) == df2_draft_budget.threads * sizeof(prims::Chunk));
 	for (unsigned slot = 0U; slot < draft_k; ++slot) {
 		auto const* const row = block_norm + static_cast<Count>(slot + 1U) * model::hidden;
@@ -493,9 +492,8 @@ __attribute__((device, always_inline)) inline void hadal_dflash2_draft_block8_im
 		                    prims::load(qwen4::vector_at<prims::Chunk>(row, tid), prims::policy<prims::Eviction::Last>()));
 		prims::sync_block();
 		// Constrained launches contain exactly one draft row.
-		qwen4::screen_and_rescore_cta<static_cast<unsigned>(df2_sel_topk)>(
-		    w->screened_head, smem.act_vec, cta * rows_per_cta, (cta + 1U) * rows_per_cta,
-		    ws.template operator()<float>(df2_workspace.screen_approx), ws.template operator()<float>(df2_workspace.screen_upper),
+		qwen4::screen_and_rescore_cta<static_cast<unsigned>(df2_sel_topk), df2_grid_blocks>(
+		    w->screened_head, smem.act_vec, smem.scores,
 		    smem.local[0], cta_top16 + (static_cast<Count>(slot) * df2_grid_blocks + cta) * df2_sel_topk,
 		    smem.warp_l1, smem.warp_l2, tid, warp, ln, sync, params.grammar_mask,
 		    [] __attribute__((always_inline)) (unsigned) -> float { return 0.0F; });

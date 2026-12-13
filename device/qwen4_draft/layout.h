@@ -93,7 +93,7 @@ struct Dflash2WorkspaceLayout {
 	static constexpr auto scratch = model::prefill_workspace.moe_slot_out;
 	Count hidden_rows, block_norm, block_delta, block_q, block_k, block_v;
 	Count attn_split_out, attn_split_lse, block_sub_out, mlp_gate_up;
-	Count screen_approx, screen_upper, cta_top16, peer_top16;
+	Count cta_top16, peer_top16;
 	Count selector_g, draft_bytes, peer_bilinear, peer_flag, cta_epochs, total_bytes;
 };
 
@@ -108,9 +108,6 @@ struct Dflash2WorkspaceLayout {
 	l.attn_split_out = b.reserve(df2_split_k_splits * blk * model::df2_q_heads * model::df2_head_dim * f32);
 	l.attn_split_lse = b.reserve(df2_split_k_splits * blk * model::df2_q_heads * 2U * f32);
 	l.block_sub_out = b.reserve(blk * H * bf);                                    l.mlp_gate_up = b.reserve(blk * model::df2_inter * bf);
-	// Each CTA owns its vocabulary rows for all draft positions and finishes its screen before the next position.
-	l.screen_approx = b.reserve(model::vocab_per_card * f32);
-	l.screen_upper = b.reserve(model::vocab_per_card * f32);
 	l.cta_top16 = b.reserve(df2_grid_blocks * top16_b);
 	l.selector_g = b.reserve(df2_mask_slots * model::df2_sel_rank * f32);
 
@@ -149,7 +146,8 @@ struct alignas(128) Dflash2InjectShared {
 };
 
 struct alignas(128) Dflash2DraftShared {
-	unsigned char q_tile[Df2QSwizzle::bytes];
+	// Query copies and ldmatrix retire before any vocabulary row is scored.
+	qwen4::ScreenScore scores[Df2QSwizzle::bytes / sizeof(qwen4::ScreenScore)];
 	alignas(prims::Chunk) Df2WeightStages weight_stage;
 	alignas(prims::Chunk) unsigned char k_stage[df2_attn_stages][Df2KvSwizzle::bytes], v_stage[df2_attn_stages][Df2KvSwizzle::bytes];
 	alignas(prims::Chunk) prims::Bf16 act_vec[model::hidden];
@@ -165,6 +163,7 @@ struct alignas(128) Dflash2DraftShared {
 
 inline constexpr prims::Budget df2_inject_budget = {.threads = 256, .registers_per_thread = 128, .shared_bytes = sizeof(Dflash2InjectShared), .blocks_per_sm = 1};
 inline constexpr prims::Budget df2_draft_budget = {.threads = 256, .registers_per_thread = 168, .shared_bytes = sizeof(Dflash2DraftShared), .blocks_per_sm = 1};
+static_assert(sizeof(Dflash2DraftShared::scores) == Df2QSwizzle::bytes && __builtin_offsetof(Dflash2DraftShared, scores) == 0);
 static_assert(alignof(Dflash2InjectShared) == 128 && alignof(Dflash2DraftShared) == 128 && df2_sel_topk == 16U);
 static_assert(prims::fits(df2_inject_budget) && prims::fits(df2_draft_budget) && df2_grid_blocks <= static_cast<unsigned>(prims::sm86.sms));
 

@@ -118,11 +118,10 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 					for (unsigned b = 0U; b < row_tile; ++b) {
 						if (b >= nb) { break; }
 						unsigned const row = base + b;
-						float approx = -__builtin_inff(), upper = -__builtin_inff();
-						qwen4::compute_sound_screen_bounds(qsum[b], meta, sh.norm_l1[b], sh.norm_l2[b],
-						                                   token_presence_penalty(params, row, params.row_slots[row], local_r, global_tok), approx, upper);
-						row_upper[b * model::vocab_per_card + local_r] = upper;
-						qwen4::insert_topk_sorted<top_k>(sh.warp_top64[b] + warp_base, {.logit = approx, .id = static_cast<int>(local_r)});
+						auto const score = qwen4::compute_sound_screen_bounds(qsum[b], meta, sh.norm_l1[b], sh.norm_l2[b],
+						    token_presence_penalty(params, row, params.row_slots[row], local_r, global_tok));
+						row_upper[b * model::vocab_per_card + local_r] = score.upper;
+						qwen4::insert_topk_sorted<top_k>(sh.warp_top64[b] + warp_base, {.logit = score.approx, .id = static_cast<int>(local_r)});
 					}
 				}
 			}

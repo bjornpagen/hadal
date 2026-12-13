@@ -754,8 +754,6 @@ struct PrefillCardView {
 			lm.position = prompt_len - 1U;
 			lm.nvlink_generation = hw.merge;
 			bind_device(lm.phase_sync_counter, ws_base + pws.phase_sync_counter.offset + model::qsa_layers * sizeof(std::uint32_t));
-			bind_device(lm.row_approx, ws_base + pws.lm_head_approx.offset);
-			bind_device(lm.row_upper, ws_base + pws.lm_head_upper.offset);
 			bind_device(lm.cta_top64, ws_base + pws.lm_head_cta_top64.offset);
 			auto const sampler = card == model::Card::One ? peer_ws : ws_base;
 			bind_device(lm.sampler_inbox, sampler + pws.lm_head_peer_top64.offset);

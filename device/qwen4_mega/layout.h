@@ -68,7 +68,7 @@ inline constexpr model::Count lm_head_mask_words_u32 = model::vocab_per_card / 3
 inline constexpr model::Count qsa_max_compressed_blocks = model::max_positions / model::idx_compress_ratio;
 inline constexpr model::Count mma_tile_n = 8;
 
-static_assert(persistent_ctas == 82 && nvlink_tile_cols == 256 && nvlink_tile_bytes_m1 == 512 &&
+static_assert(persistent_ctas == model::sm86_sms && persistent_ctas == 82 && nvlink_tile_cols == 256 && nvlink_tile_bytes_m1 == 512 &&
               nvlink_tiles <= persistent_ctas &&
               lm_head_mask_words_u32 == 3'880 && qsa_max_compressed_blocks == 262'144);
 
@@ -351,44 +351,42 @@ struct MegaExec {
 	}
 	__attribute__((device, always_inline)) void sync() { sync_cta(); }
 
-	__attribute__((device, always_inline)) void broadcast_from_cta0(unsigned char* workspace) {
+	// Even epochs close a phase. Between them a producer may publish its local tile in its own CTA word.
+	__attribute__((device, always_inline)) void begin_phase() {
 		sync_cta();
-		unsigned long long const ep = ++gpu_epoch;
-		auto* const bcast_flag = ws_ptr<unsigned long long>(workspace, model::decode_flags.cta_broadcast_epoch);
-		if (cta == 0U && tid == 0U) { prims::store_release<prims::Scope::Gpu>(bcast_flag, ep); }
-		else if (cta != 0U && tid == 0U) { prims::EpochReader<prims::Scope::Gpu>{.flag = bcast_flag}.await(ep, prims::remote_backoff); }
+		gpu_epoch += 2U;
+	}
+	__attribute__((device, always_inline)) void release_phase(unsigned char* workspace) {
+		auto* const flag = ws_ptr<unsigned long long>(workspace, model::decode_flags.cta_broadcast_epoch);
+		if (cta == 0U && tid == 0U) { prims::store_release<prims::Scope::Gpu>(flag, gpu_epoch); }
+		else if (tid == 0U) { prims::EpochReader<prims::Scope::Gpu>{.flag = flag}.await(gpu_epoch, prims::remote_backoff); }
 		sync_cta();
 	}
 
-	/** Atomic-free cross-CTA GPU barrier via single-writer L2-resident epoch flags. */
+	__attribute__((device, always_inline)) void broadcast_from_cta0(unsigned char* workspace) {
+		begin_phase();
+		release_phase(workspace);
+	}
+
 	__attribute__((device, always_inline)) void sync_grid(unsigned char* workspace) {
-		sync_cta();
-		unsigned long long const ep = ++gpu_epoch;
+		begin_phase();
 		auto* const cta_flags = ws_ptr<unsigned long long>(workspace, model::decode_flags.cta_phase_epochs);
-		auto* const bcast_flag = ws_ptr<unsigned long long>(workspace, model::decode_flags.cta_broadcast_epoch);
-		if (tid == 0U) { prims::store_release<prims::Scope::Gpu>(cta_flags + cta, ep); }
-		if (cta == 0U) {
-			if (warp == 0U) {
-				unsigned sleep = prims::remote_backoff.first_ns;
-				for (;;) {
-					bool ready = true;
+		if (tid == 0U) { prims::store_release<prims::Scope::Gpu>(cta_flags + cta, gpu_epoch); }
+		if (cta == 0U && warp == 0U) {
+			prims::remote_backoff.wait_while([&] {
+				bool ready = true;
 #pragma unroll
-					for (unsigned base = 0U; base < static_cast<unsigned>(persistent_ctas); base += 32U) {
-						if (base + lane < static_cast<unsigned>(persistent_ctas)) {
-							ready = ready && (prims::load_acquire<prims::Scope::Gpu>(cta_flags + base + lane) >= ep);
-						}
+				for (unsigned base = 0U; base < static_cast<unsigned>(persistent_ctas); base += 32U) {
+					if (base + lane < static_cast<unsigned>(persistent_ctas)) {
+						ready = ready && (prims::load_acquire<prims::Scope::Gpu>(cta_flags + lane + base) >= gpu_epoch);
 					}
-					if (prims::warp_and(ready ? 1U : 0U) != 0U) { break; }
-					sleep = prims::remote_backoff.pause(sleep);
 				}
-				// The vote reports readiness. Lane zero must also inherit every other lane's acquires before publishing.
-				prims::sync_warp();
-				if (lane == 0U) { prims::store_release<prims::Scope::Gpu>(bcast_flag, ep); }
-			}
-		} else if (tid == 0U) {
-			prims::EpochReader<prims::Scope::Gpu>{.flag = bcast_flag}.await(ep, prims::remote_backoff);
+				return prims::warp_and(ready ? 1U : 0U) == 0U;
+			});
+			// The vote reports readiness. Lane zero must also inherit every other lane's acquires before publishing.
+			prims::sync_warp();
 		}
-		sync_cta();
+		release_phase(workspace);
 	}
 
 	[[nodiscard]] __attribute__((device, always_inline)) auto block_sum_f32(float value, float* warp_scratch) -> float {
@@ -405,24 +403,23 @@ struct Reduction {
 	static constexpr model::Count slot = static_cast<model::Count>(Layer);
 	static constexpr unsigned producers = Layer == Sublayer::Attention ? model::hidden / 64U : nvlink_tiles;
 	static constexpr model::Count inbox = mega_workspace.nvlink_peer_inbox + slot * model::max_verify_rows * model::hidden * sizeof(prims::Bf16);
-	static constexpr model::Count flags = slot * nvlink_tiles * l2_line_bytes;
+	static constexpr model::Count flags = model::decode_flags.nvlink_tile_flags + slot * nvlink_tiles * l2_line_bytes;
 	static constexpr model::Count stride = nvlink_tiles * l2_line_bytes / producers;
 	static_assert(slot < nvlink_slots && producers <= 32U && stride % sizeof(unsigned long long) == 0U);
 
 	__attribute__((device, always_inline)) static void publish(MegaExec const& exec, MegaParams const& params) {
-		auto const offset = flags + exec.cta * stride;
-		auto* const peer = ws_ptr<unsigned>(params.peer_workspace, model::decode_flags.nvlink_tile_flags + offset);
-		auto* const local = ws_ptr<unsigned long long>(params.workspace, model::decode_flags.local_tile_ready_flags + offset);
+		auto* const peer = ws_ptr<unsigned>(params.peer_workspace, flags + exec.cta * stride);
+		auto* const local = ws_ptr<unsigned long long>(params.workspace, model::decode_flags.cta_phase_epochs);
 		[[maybe_unused]] auto const sent = prims::PeerDrained::publish(peer, static_cast<unsigned>(exec.gpu_epoch));
-		prims::store_release<prims::Scope::Gpu>(local, exec.gpu_epoch);
+		prims::store_release<prims::Scope::Gpu>(local + exec.cta, exec.gpu_epoch + 1U);
 	}
 
 	[[nodiscard]] __attribute__((device, always_inline)) static auto await(MegaExec& exec, unsigned char const* workspace) -> prims::PeerArrived {
-		if (exec.warp == 0U && exec.lane < producers) {
-			auto const* const local = ws_ptr<unsigned long long>(workspace, model::decode_flags.local_tile_ready_flags + flags + exec.lane * stride);
-			prims::EpochReader<prims::Scope::Gpu>{.flag = local}.await(exec.gpu_epoch, prims::block_backoff);
+		if (exec.tid < producers) {
+			auto const* const local = ws_ptr<unsigned long long>(workspace, model::decode_flags.cta_phase_epochs);
+			prims::EpochReader<prims::Scope::Gpu>{.flag = local + exec.tid}.await(exec.gpu_epoch + 1U, prims::block_backoff);
 		}
-		auto const* const peer = ws_ptr<unsigned>(workspace, model::decode_flags.nvlink_tile_flags + flags);
+		auto const* const peer = ws_ptr<unsigned>(workspace, flags);
 		return prims::PeerArrived::await_tiles<producers, stride / sizeof(unsigned)>(
 		    peer, static_cast<unsigned>(exec.gpu_epoch), exec.tid, exec);
 	}

@@ -9,6 +9,7 @@
 #include "prims/chunk.h"
 #include "prims/numeric.h"
 #include "qwen4/common.h"
+#include "qwen4/lm_head.h"
 #include "sampling/draw.h"
 
 namespace engine::device::qwen4_prefill {
@@ -35,6 +36,7 @@ struct LmHeadShared {
 	alignas(128) sampling::Candidate cta_top64[lm_head_top_k], tmp_top64[lm_head_top_k];
 	alignas(128) sampling::Survivors surv;
 	alignas(16) double warp_l1[8], warp_l2[8];
+	qwen4::ScreenScore scores[model::divide_up(model::vocab_per_card, model::sm86_sms)];
 };
 
 inline constexpr prims::Budget organ_norm_budget{.threads = 256, .registers_per_thread = 64, .shared_bytes = sizeof(NormShared), .blocks_per_sm = 2},
@@ -235,7 +237,6 @@ struct PrefillLmHeadParams {
 	model::Card card;
 	uint32_t slot, position, nvlink_generation;
 	uint32_t* phase_sync_counter;
-	float *row_approx, *row_upper;
 	sampling::Candidate *cta_top64, *sampler_inbox;
 	uint32_t* sampler_flag;
 	sampling::Rule rule;

@@ -26,6 +26,8 @@ static_assert(nvlink_top64_bytes == 512U && model::vocab_per_card == 124'160 && 
 
 static_assert(!can_rescore(padding.logit, padding.logit) && !can_rescore(padding.logit, 0.0F) && can_rescore(0.0F, 0.0F));
 
+struct ScreenScore { float approx, upper; };
+
 struct LmHeadPlanes {
 	prims::Chunk const *hi4, *mid4, *lo8;
 	LmHeadRowMeta const* row_meta;
@@ -190,21 +192,21 @@ compute_act_norms_f64(ActElem const* h_smem, double* warp_l1, double* warp_l2, u
 }
 
 /** Sound FP64 Higham + Cauchy-Schwarz/Holder upper bound from Plane-0 `hi4` dot `total_qsum` and row metadata. */
-__attribute__((device, always_inline)) inline void
-compute_sound_screen_bounds(float total_qsum, ScreenMeta const& meta, double norm_l1, double norm_l2, float penalty,
-                            float& out_approx, float& out_upper) {
+[[nodiscard]] __attribute__((device, always_inline)) inline auto
+compute_sound_screen_bounds(float total_qsum, ScreenMeta const& meta, double norm_l1, double norm_l2, float penalty) -> ScreenScore {
 	constexpr double f32_u = 0x1p-24, n_u = static_cast<double>(model::hidden + 4) * f32_u, gamma_n = n_u / (1.0 - n_u);
 	double const raw = static_cast<double>(total_qsum) * static_cast<double>(meta.scale);
 	double const l2_b = norm_l2 * static_cast<double>(meta.l2_err), l1_b = norm_l1 * static_cast<double>(meta.max_err);
 	double const fp_slack = 2.0 * gamma_n * norm_l2 * (static_cast<double>(meta.row_l2) + static_cast<double>(meta.l2_err)) +
 	                        4.0 * f32_u * __builtin_fabs(raw) + model::hidden * 0x1p-149;
-	out_approx = static_cast<float>(raw) - penalty;
-	out_upper = prims::sfu::narrow_up(raw + (l2_b < l1_b ? l2_b : l1_b) + fp_slack) - penalty;
+	float const approx = static_cast<float>(raw) - penalty;
+	float const upper = prims::sfu::narrow_up(raw + (l2_b < l1_b ? l2_b : l1_b) + fp_slack) - penalty;
 	// Slack covers twice gamma times the absolute dot bound. Beyond half the FP32 range even a cancelling
 	// dot may overflow before the last reduction. Only the exact score can diagnose a failure.
-	if (!(fp_slack < gamma_n * 0x1p128) || !__builtin_isfinite(out_approx) || !__builtin_isfinite(out_upper)) {
-		out_approx = out_upper = __builtin_inff();
+	if (!(fp_slack < gamma_n * 0x1p128) || !__builtin_isfinite(approx) || !__builtin_isfinite(upper)) {
+		return {.approx = __builtin_inff(), .upper = __builtin_inff()};
 	}
+	return {.approx = approx, .upper = upper};
 }
 
 __attribute__((device, always_inline)) inline void insert_ranked(sampling::Candidate* top, unsigned pos, sampling::Candidate cand) {
@@ -245,47 +247,50 @@ __attribute__((device, always_inline)) inline void reduce_cta_topk(sampling::Can
 	reduce_cta_topk_strided<TopK>(acc, tmp, cta_topk, num_ctas, TopK);
 }
 
-/** 3-stage screened exact `lm_head` CTA pass for `[row_begin, row_end)` (`8` warps / `256` threads, FP64-sound bounds). */
-template<unsigned TopK, class ActElem, SyncPolicy Sync, class PenaltyFn>
+/** Each CTA owns one disjoint vocabulary interval through both scoring passes. */
+template<unsigned TopK, Count Blocks, Count Capacity, class ActElem, SyncPolicy Sync, class PenaltyFn>
 __attribute__((device, always_inline)) inline void
-screen_and_rescore_cta(LmHeadPlanes const& planes, ActElem const (&h_smem)[model::hidden], unsigned row_begin, unsigned row_end, float* approx_buf,
-                       float* upper_buf, sampling::Candidate* smem_topk, sampling::Candidate* cta_topk_out, double* warp_l1, double* warp_l2,
+screen_and_rescore_cta(LmHeadPlanes const& planes, ActElem const (&h_smem)[model::hidden], ScreenScore (&scores)[Capacity],
+                       sampling::Candidate* smem_topk, sampling::Candidate* cta_topk_out, double* warp_l1, double* warp_l2,
                        unsigned tid, unsigned warp, unsigned lane, Sync& sync, unsigned const* grammar_mask, PenaltyFn&& penalty_fn) {
+	constexpr unsigned width = static_cast<unsigned>(model::divide_up(model::vocab_per_card, Blocks));
+	static_assert(Capacity >= width && (Blocks - 1U) * width < model::vocab_per_card);
+	constexpr unsigned tail = static_cast<unsigned>(model::vocab_per_card - (Blocks - 1U) * width);
+	unsigned const first = prims::block() * width, rows = prims::block() == Blocks - 1U ? tail : width;
 	double norm_l1 = 0.0, norm_l2 = 0.0;
 	compute_act_norms_f64(h_smem, warp_l1, warp_l2, tid, warp, lane, sync, norm_l1, norm_l2);
 
-	for (unsigned local_row = row_begin + warp; local_row < row_end; local_row += 8U) {
-		unsigned const global_row = planes.row_offset + local_row;
-		if (!warp_token_allowed(grammar_mask, local_row, global_row, lane)) {
-			if (lane == 0U) { approx_buf[local_row] = padding.logit; upper_buf[local_row] = padding.logit; }
+	for (unsigned i = warp; i < rows; i += 8U) {
+		unsigned const lr = first + i;
+		if (!warp_token_allowed(grammar_mask, lr, planes.row_offset + lr, lane)) {
+			if (lane == 0U) { scores[i] = {.approx = padding.logit, .upper = padding.logit}; }
 			continue;
 		}
 		float qsum[1];
-		hi4_tile_dot_warp<1U>(planes.hi4, &h_smem, local_row, 1U, lane, qsum);
+		hi4_tile_dot_warp<1U>(planes.hi4, &h_smem, lr, 1U, lane, qsum);
 		if (lane == 0U) {
-			float approx = padding.logit, upper = padding.logit;
-			compute_sound_screen_bounds(qsum[0], load_screen_meta(planes.row_meta[local_row], prims::policy<prims::Eviction::First>()),
-			                            norm_l1, norm_l2, penalty_fn(local_row), approx, upper);
-			approx_buf[local_row] = approx;
-			upper_buf[local_row] = upper;
+			auto const meta = load_screen_meta(planes.row_meta[lr], prims::policy<prims::Eviction::First>());
+			scores[i] = compute_sound_screen_bounds(qsum[0], meta, norm_l1, norm_l2, penalty_fn(lr));
 		}
 	}
 	sync.sync();
-
 	if (tid == 0U) {
 		for (unsigned i = 0U; i < TopK; ++i) { smem_topk[i] = padding; }
-		for (unsigned lr = row_begin; lr < row_end; ++lr) {
-			if (approx_buf[lr] > padding.logit) { insert_topk_sorted<TopK>(smem_topk, {.logit = approx_buf[lr], .id = static_cast<int>(lr)}); }
+		for (unsigned i = 0U; i < rows; ++i) {
+			if (scores[i].approx > padding.logit) { insert_topk_sorted<TopK>(smem_topk, {.logit = scores[i].approx, .id = static_cast<int>(i)}); }
 		}
 	}
 	sync.sync();
 
+	auto exact = [&] __attribute__((always_inline)) (unsigned i) {
+		return exact_row_dot_warp(planes, h_smem, first + i, lane) - penalty_fn(first + i);
+	};
+	unsigned const global = planes.row_offset + first;
 	for (unsigned idx = warp; idx < TopK; idx += 8U) {
-		unsigned const lr = static_cast<unsigned>(smem_topk[idx].id);
-		if (lr < static_cast<unsigned>(model::vocab_per_card)) {
-			unsigned const gr = planes.row_offset + lr;
-			float const exact = exact_row_dot_warp(planes, h_smem, lr, lane) - penalty_fn(lr);
-			if (lane == 0U) { smem_topk[idx] = {.logit = exact, .id = static_cast<int>(gr)}; upper_buf[lr] = padding.logit; }
+		unsigned const i = prims::broadcast(lane == 0U ? static_cast<unsigned>(smem_topk[idx].id) : 0U, 0U);
+		if (i < rows) {
+			float const logit = exact(i);
+			if (lane == 0U) { smem_topk[idx] = {.logit = logit, .id = static_cast<int>(global + i)}; scores[i].upper = padding.logit; }
 		}
 	}
 	sync.sync();
@@ -294,17 +299,16 @@ screen_and_rescore_cta(LmHeadPlanes const& planes, ActElem const (&h_smem)[model
 	}
 	sync.sync();
 	float const tau = smem_topk[TopK - 1U].logit;
-
-	for (unsigned lr = row_begin + warp; lr < row_end; lr += 8U) {
-		if (can_rescore(upper_buf[lr], tau)) {
-			float const exact = exact_row_dot_warp(planes, h_smem, lr, lane) - penalty_fn(lr);
-			if (lane == 0U) { approx_buf[lr] = exact; }
+	for (unsigned i = warp; i < rows; i += 8U) {
+		if (can_rescore(scores[i].upper, tau)) {
+			float const logit = exact(i);
+			if (lane == 0U) { scores[i].approx = logit; }
 		}
 	}
 	sync.sync();
 	if (tid == 0U) {
-		for (unsigned lr = row_begin; lr < row_end; ++lr) {
-			if (can_rescore(upper_buf[lr], tau)) { insert_topk_sorted<TopK>(smem_topk, {.logit = approx_buf[lr], .id = static_cast<int>(planes.row_offset + lr)}); }
+		for (unsigned i = 0U; i < rows; ++i) {
+			if (can_rescore(scores[i].upper, tau)) { insert_topk_sorted<TopK>(smem_topk, {.logit = scores[i].approx, .id = static_cast<int>(global + i)}); }
 		}
 		for (unsigned i = 0U; i < TopK; ++i) { cta_topk_out[i] = smem_topk[i]; }
 	}
