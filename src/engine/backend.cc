@@ -75,8 +75,23 @@ export inline constexpr std::uint32_t nvlink_links_per_card = 4;
 export struct HostControls {
 	static constexpr auto bytes_per_card = device_state_layout.mega_weights - device_state_layout.token_ids;
 	static constexpr auto decode_offset = model::cards * bytes_per_card;
-	std::array<std::array<std::byte, bytes_per_card>, model::cards> staging;
+	static constexpr auto input_bytes = device_state_layout.grammar_mask - device_state_layout.token_ids;
+	using Mask = std::array<std::uint32_t, presence_card_words>;
+	struct Card {
+		std::array<std::byte, input_bytes> inputs;
+		std::array<Mask, model::max_verify_rows> masks;
+	};
+	static_assert(sizeof(Mask) == presence_card_words * sizeof(std::uint32_t));
+	static_assert(sizeof(Card) == bytes_per_card && sizeof(Card) == input_bytes + model::max_verify_rows * sizeof(Mask));
+	std::array<Card, model::cards> staging;
 	DecodeControl decode;
+
+	[[nodiscard]] auto word(std::size_t row, std::size_t i) const -> std::uint32_t {
+		return staging[i / presence_card_words].masks[row][i % presence_card_words];
+	}
+	[[nodiscard]] auto allows(std::size_t row, tokenizer::Id id) const -> bool {
+		return id < model::sampled_vocabulary && ((word(row, id / 32) >> (id % 32)) & 1U) != 0U;
+	}
 };
 static_assert(sizeof(HostControls) == HostControls::decode_offset + sizeof(DecodeControl));
 
@@ -144,27 +159,31 @@ export struct DeviceHardware {
 	std::uint32_t reduction = 0, merge = 0, draft = 0;
 };
 
-// Both cards use the same packed row numbers as the verifier. Only mixed grids need explicit open rows.
+// One phase owns the mapped controls through readback. A failed probe discards only its tentative rows.
 export class GrammarRows {
 public:
-	GrammarRows(grammar::Matcher const& anchor, std::size_t leading, std::size_t budget) {
-		core::invariant(leading < budget && budget <= model::max_verify_rows);
-		for (auto& words : cards_) { words.reserve(budget * presence_card_words); }
-		append_open(leading);
-		append(anchor);
+	GrammarRows(HostControls& host, grammar::Matcher const& anchor, std::size_t leading) {
+		core::invariant(leading < model::max_verify_rows);
+		append_open(host, leading);
+		append(host, anchor);
 	}
-	auto append(grammar::Matcher const& matcher) -> void {
+	auto append(HostControls& host, grammar::Matcher const& matcher) -> void {
 		static_assert(grammar::card_mask_words_u32 == presence_card_words);
 		for (auto const card : {model::Card::Zero, model::Card::One}) {
-			cards_[std::to_underlying(card)].append_range(matcher.card_mask_u32(card));
+			std::ranges::copy(matcher.card_mask_u32(card), host.staging[std::to_underlying(card)].masks.at(size_).begin());
+		}
+		++size_;
+	}
+	auto append_open(HostControls& host, std::size_t count) -> void {
+		for (auto i = 0UZ; i < count; ++i) {
+			for (auto& card : host.staging) { card.masks.at(size_).fill(~0U); }
+			open_.set(size_);
+			++size_;
 		}
 	}
-	auto append_open(std::size_t count) -> void {
-		for (auto i = 0UZ; i < count; ++i) { open_.set(size() + i); }
-		for (auto& words : cards_) { words.insert(words.end(), count * presence_card_words, ~0U); }
-	}
-	[[nodiscard]] auto expand(spec::ActiveGrammarView view, std::span<tokenizer::Id const> proposals) -> core::Result<std::size_t, grammar::MatchError> {
-		auto const keep = size();
+	[[nodiscard]] auto expand(HostControls& host, spec::ActiveGrammarView view, std::span<tokenizer::Id const> proposals)
+	    -> core::Result<std::size_t, grammar::MatchError> {
+		auto const keep = size_;
 		auto const expanded = view.probe([&](grammar::Matcher& matcher) -> core::Result<std::size_t, grammar::MatchError> {
 			for (auto const [i, token] : std::views::enumerate(proposals)) {
 				if (!matcher.allows(token)) { return std::unexpected(grammar::MatchError{.fault = grammar::MatchFault::Refused}); }
@@ -178,36 +197,28 @@ public:
 					// A speculative dead end is not committed. Keep the earlier choices and their last live bonus row.
 					if (mask->empty()) { return core::narrow<std::size_t>(i); }
 				}
-				append(matcher);
+				append(host, matcher);
 			}
 			return proposals.size();
 		});
-		if (!expanded) {
-			for (auto& words : cards_) { words.resize(keep * presence_card_words); }
-		}
+		if (!expanded) { size_ = keep; }
 		return expanded;
 	}
-	[[nodiscard]] auto size() const -> std::size_t { return cards_.front().size() / presence_card_words; }
+	[[nodiscard]] auto size() const -> std::size_t { return size_; }
 	[[nodiscard]] auto open(std::size_t index) const -> bool { return open_[index]; }
-	[[nodiscard]] auto word(std::size_t row, std::size_t i) const -> std::uint32_t {
-		return cards_[i / presence_card_words][row * presence_card_words + i % presence_card_words];
-	}
-	[[nodiscard]] auto allows(std::size_t row, tokenizer::Id id) const -> bool {
-		return id < model::sampled_vocabulary && ((word(row, id / 32) >> (id % 32)) & 1U) != 0U;
-	}
-	[[nodiscard]] auto card(std::size_t index) const -> std::span<std::uint32_t const> { return cards_.at(index); }
 
 private:
-	std::array<std::vector<std::uint32_t>, model::cards> cards_;
+	std::size_t size_ = 0;
 	std::bitset<model::max_verify_rows> open_;
 };
 
-[[nodiscard]] auto read_row(std::optional<GrammarRows> const& masks, json::Logprobs logprobs, std::span<sampling::Candidate const> table,
-                            std::size_t index, tokenizer::Id emitted) -> core::Result<std::optional<RowScores>, EngineError> {
+[[nodiscard]] auto read_row(HostControls const& host, std::optional<GrammarRows> const& masks, json::Logprobs logprobs,
+                            std::span<sampling::Candidate const> table, std::size_t index, tokenizer::Id emitted)
+    -> core::Result<std::optional<RowScores>, EngineError> {
 	static_assert(model::vocab_per_card == 32 * presence_card_words);
 	if (masks && index >= masks->size()) { return refuse(EngineFault::RuntimeFailed, "missing grammar mask for sampled row"); }
 	auto const open = !masks || masks->open(index);
-	auto const allows = [&](tokenizer::Id id) { return open ? id < model::sampled_vocabulary : masks->allows(index, id); };
+	auto const allows = [&](tokenizer::Id id) { return open ? id < model::sampled_vocabulary : host.allows(index, id); };
 	if (!allows(emitted)) { return refuse(EngineFault::RuntimeFailed, "settled token outside the active vocabulary"); }
 	if (logprobs == json::Logprobs::Off) { return std::nullopt; }
 
@@ -222,8 +233,8 @@ private:
 		if (open) { return refuse(EngineFault::RuntimeFailed, "truncated unconstrained scores"); }
 		constexpr auto last = model::sampled_vocabulary - 1;
 		auto const first_pad = std::ranges::find_if(row, has_padding_id);
-		auto missing = (first_pad - row.begin()) - std::popcount(masks->word(index, last / 32) & (~0U >> (31 - last % 32)));
-		for (auto i = 0UZ; i < last / 32 && missing >= 0; ++i) { missing -= std::popcount(masks->word(index, i)); }
+		auto missing = (first_pad - row.begin()) - std::popcount(host.word(index, last / 32) & (~0U >> (31 - last % 32)));
+		for (auto i = 0UZ; i < last / 32 && missing >= 0; ++i) { missing -= std::popcount(host.word(index, i)); }
 		if (missing != 0) { return refuse(EngineFault::RuntimeFailed, "incomplete sparse token scores"); }
 	}
 	return score_row(row, emitted);
@@ -346,15 +357,19 @@ export [[nodiscard]] auto wait_streams(DeviceHardware const& hw, std::array<driv
 	return ready;
 }
 
+[[nodiscard]] auto upload_control(DeviceHardware& hw, std::size_t card, std::size_t state_offset, std::size_t bytes) -> core::Result<void, EngineError> {
+	auto const offset = card * HostControls::bytes_per_card + (state_offset - device_state_layout.token_ids);
+	return hw.contexts[card].copy_htod_vmm(hw.compute_streams[card], hw.state_slabs[card], state_offset, hw.host_control_slab,
+	                                      offset, bytes).transform_error(from_device_error);
+}
+
 [[nodiscard]] auto stage_and_upload(DeviceHardware& hw, std::size_t card, std::size_t state_offset,
                                     std::span<std::uint32_t const> words) -> core::Result<void, EngineError> {
 	auto const host = hw.host_control_slab.host();
-	auto& staging = host.front().staging[card];
-	auto const offset = state_offset - device_state_layout.token_ids;
+	auto& inputs = host.front().staging[card].inputs;
 	auto const data = std::as_bytes(words);
-	std::ranges::copy(data, std::span{staging}.subspan(offset, data.size()).begin());
-	return hw.contexts[card].copy_htod_vmm(hw.compute_streams[card], hw.state_slabs[card], state_offset, hw.host_control_slab,
-	                                      card * HostControls::bytes_per_card + offset, data.size()).transform_error(from_device_error);
+	std::ranges::copy(data, std::span{inputs}.subspan(state_offset - device_state_layout.token_ids, data.size()).begin());
+	return upload_control(hw, card, state_offset, data.size());
 }
 
 [[nodiscard]] auto mask_address(std::optional<GrammarRows> const& masks, driver::CUdeviceptr state) -> driver::CUdeviceptr {
@@ -365,7 +380,7 @@ export [[nodiscard]] auto wait_streams(DeviceHardware const& hw, std::array<driv
     -> core::Result<void, EngineError> {
 	if (!masks) { return {}; }
 	core::invariant(masks->size() == rows);
-	return stage_and_upload(hw, idx, device_state_layout.grammar_mask, masks->card(idx));
+	return upload_control(hw, idx, device_state_layout.grammar_mask, rows * sizeof(HostControls::Mask));
 }
 
 [[nodiscard]] constexpr auto slot_history(std::size_t slot) {
@@ -1034,7 +1049,7 @@ export struct CudaBackend {
 				    auto const stage_off = std::exchange(table_cursor, table_cursor + data.size());
 				    auto const table_off = (cmd.slot.index() * model::kv_table_blocks + cmd.first) * sizeof(kv::BlockIndex);
 				    auto const host = hw.host_control_slab.host();
-				    std::ranges::copy(data, std::span{host.front().staging.front()}.subspan(stage_off, data.size()).begin());
+				    std::ranges::copy(data, std::as_writable_bytes(std::span{host.front().staging}.first<1>()).subspan(stage_off, data.size()).begin());
 				    return both_cards([&](std::size_t c) {
 					    return hw.contexts[c].copy_htod_vmm(hw.transfer_streams[c], hw.state_slabs[c], device_state_layout.block_tables + table_off,
 					                                        hw.host_control_slab, stage_off, data.size()).transform_error(from_device_error);
@@ -1086,7 +1101,7 @@ export struct CudaBackend {
 			auto const token = core::try_narrow<tokenizer::Id>(id);
 			if (!token) { return refuse(EngineFault::RuntimeFailed, "invalid prefill token"); }
 			auto const table = std::span{candidates}.subspan(slot * sampling::top_k_bound);
-			auto const checked = read_row(input.grammar_masks, input.logprobs, table, 0, *token);
+			auto const checked = read_row(hw.host_control_slab.host().front(), input.grammar_masks, input.logprobs, table, 0, *token);
 			if (!checked) { return std::unexpected(checked.error()); }
 			output.done.sampled = *token;
 			output.scores = *checked;
@@ -1117,6 +1132,7 @@ export struct CudaBackend {
 		auto const& [candidates, settlements, _, _, _] = hw.step_results.host().front();
 		auto results = std::vector<DecodeRowResult>{};
 		results.reserve(input.rows.size());
+		auto const& host = hw.host_control_slab.host().front();
 		auto commit_mask = std::uint64_t{0};
 		auto row_cursor = 0UZ;
 		for (auto const& row_in : input.rows) {
@@ -1138,7 +1154,7 @@ export struct CudaBackend {
 			if (row_in.logprobs == json::Logprobs::On) { scores.reserve(committed.size()); }
 			for (auto i = 0UZ; i < committed.size(); ++i) {
 				if (i + 1 < committed.size() && sched::ends_turn(committed[i])) { return refuse(EngineFault::RuntimeFailed, "tokens after stop"); }
-				auto const checked = read_row(input.grammar_masks, row_in.logprobs, candidates, row_cursor + i, committed[i]);
+				auto const checked = read_row(host, input.grammar_masks, row_in.logprobs, candidates, row_cursor + i, committed[i]);
 				if (!checked) { return std::unexpected(checked.error()); }
 				if (*checked) { scores.push_back(**checked); }
 				commit_mask |= std::uint64_t{1} << (row_cursor + i);

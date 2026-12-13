@@ -446,23 +446,9 @@ public:
 
 		auto const deadline = std::chrono::steady_clock::now() + config_.step_deadline;
 
-		auto prefill_in = std::optional<PrefillStepInput>{};
-		auto decode_in = std::optional<DecodeStepInput>{};
-		auto const decode = [&](sched::Batch const& batch) {
-			return build_decode_input(batch, deadline).transform([&](DecodeStepInput input) { decode_in = std::move(input); });
-		};
-		auto const build_ok = core::match(
-		    *planned.cycle,
-		    [&](sched::Chunk const& chunk) -> core::Result<void, EngineError> {
-			    prefill_in = build_prefill_input(chunk, deadline);
-			    return {};
-		    },
-		    decode,
-		    [&](sched::Both const& both) {
-			    prefill_in = build_prefill_input(both.chunk, deadline);
-			    return decode(both.batch);
-		    });
-		if (!build_ok) { return std::unexpected(build_ok.error()); }
+		auto const both = core::alternative<sched::Both>(*planned.cycle);
+		auto const decoding = both ? std::optional<sched::Batch&>{both->batch} : core::alternative<sched::Batch>(*planned.cycle);
+		auto const prefill = both ? std::optional<sched::Chunk&>{both->chunk} : core::alternative<sched::Chunk>(*planned.cycle);
 
 		auto const table = bundle_.ple_bytes();
 		auto const fetch = ple::Prefetcher{bundle_.ple_format()};
@@ -476,8 +462,11 @@ public:
 
 		auto const presence = [&](sched::RequestHandle request) -> ReplyPresence const& { return *slots_.at(request.bits).presence; };
 		// Prefill reuses the control DMA source and the GDN replay arena. Both ranks must have committed first.
+		auto decode_rows = std::vector<DecodeRowInput>{};
 		auto decode_out = std::optional<DecodeStepOutput>{};
-		if (decode_in) {
+		if (decoding) {
+			auto decode_in = build_decode_input(*decoding, deadline);
+			if (!decode_in) { return std::unexpected(decode_in.error()); }
 			auto dst = hardware_->ple_staging_slab.host();
 			for (auto const& r : decode_in->rows) {
 				// The slot's anchor advances the history for its proposals only. Rows share staging in launch order.
@@ -487,39 +476,43 @@ public:
 					if (auto ok = stage(dst, history, tokens); !ok) { return std::unexpected(ok.error()); }
 				}
 			}
-			if (auto ok = backend_.launch_decode(*hardware_, *decode_in, presence); !ok) {
-				return std::unexpected(ok.error());
-			}
-			auto dec = backend_.complete_decode(*hardware_, *decode_in);
+			auto dec = backend_.launch_decode(*hardware_, *decode_in, presence)
+			               .and_then([&] { return backend_.complete_decode(*hardware_, *decode_in); });
 			if (!dec) { return std::unexpected(dec.error()); }
+			decode_rows = std::move(decode_in->rows);
 			decode_out = std::move(*dec);
 		}
 
+		auto prefill_request = std::optional<sched::RequestHandle>{};
 		auto pre_out = std::optional<PrefillStepOutput>{};
-		if (prefill_in) {
-			auto const& chunk = prefill_in->chunk;
+		if (prefill) {
+			auto const& slot = slots_.at(prefill->request.bits);
+			auto input = PrefillStepInput{.chunk = std::move(*prefill), .grammar_masks = {}, .deadline = deadline, .logprobs = slot.logprobs};
+			auto const& chunk = input.chunk;
+			if (auto const matcher = core::alternative<grammar::Matcher>(slot.grammar); matcher && chunk.read == sched::Read::Last) {
+				input.grammar_masks.emplace(hardware_->host_control_slab.host().front(), *matcher, 0UZ);
+			}
 			auto dst = hardware_->ple_staging_slab.host();
 			auto history = ple::history_after({}, scheduler_->context(chunk.request).first(chunk.from));
 			if (auto ok = stage(dst, history, chunk.tokens); !ok) { return std::unexpected(ok.error()); }
-			if (auto ok = backend_.launch_prefill(*hardware_, *prefill_in, presence); !ok) {
-				return std::unexpected(ok.error());
-			}
-			auto pre = backend_.complete_prefill(*hardware_, *prefill_in);
+			auto pre = backend_.launch_prefill(*hardware_, input, presence)
+			               .and_then([&] { return backend_.complete_prefill(*hardware_, input); });
 			if (!pre) { return std::unexpected(pre.error()); }
+			prefill_request = chunk.request;
 			pre_out = std::move(*pre);
 		}
 
 		auto batch_done = std::optional<sched::BatchDone>{};
-		if (decode_in && decode_out) {
-			core::invariant(decode_in->rows.size() == decode_out->rows.size());
+		if (decode_out) {
+			core::invariant(decode_rows.size() == decode_out->rows.size());
 			auto& batch = batch_done.emplace(sched::BatchDone{.rows = {}, .took = decode_out->took});
 			batch.rows.reserve(decode_out->rows.size());
-			for (auto [row_in, row_res] : std::views::zip(decode_in->rows, decode_out->rows)) {
+			for (auto [row_in, row_res] : std::views::zip(decode_rows, decode_out->rows)) {
 				auto& slot = slots_.at(row_in.row.request.bits);
 				auto& outcome = row_res.spec_outcome;
 				auto const settled = slot.spec_controller.value().on_verified(tokenizer_, row_in.source, row_in.proposals.size(), outcome);
 				if (!settled) { return std::unexpected(from_spec_error(settled.error())); }
-				scheduler_->set_draft_depth(row_in.row.request, recommended_next_depth(slot, decode_in->rows.size()));
+				scheduler_->set_draft_depth(row_in.row.request, recommended_next_depth(slot, decode_rows.size()));
 				batch.rows.push_back({.tokens = std::move(outcome.committed_tokens),
 				                      .drafted_count = row_in.proposals.size(), .accepted_drafts = outcome.accepted_drafts});
 			}
@@ -537,10 +530,10 @@ public:
 		}
 
 		auto const scores_for = [&](sched::RequestHandle request) -> std::span<RowScores const> {
-			if (prefill_in && prefill_in->chunk.request == request && pre_out && pre_out->scores) { return {&pre_out->scores.value(), 1}; }
-			if (decode_in && decode_out) {
-				for (auto i = std::size_t{0}; i < decode_in->rows.size(); ++i) {
-					if (decode_in->rows[i].row.request == request) { return decode_out->rows[i].scores; }
+			if (prefill_request == request && pre_out && pre_out->scores) { return {&pre_out->scores.value(), 1}; }
+			if (decode_out) {
+				for (auto i = std::size_t{0}; i < decode_rows.size(); ++i) {
+					if (decode_rows[i].row.request == request) { return decode_out->rows[i].scores; }
 				}
 			}
 			return {};
@@ -550,7 +543,7 @@ public:
 				// A retired row settles its reserved anchor without producing a token for either output stream.
 				if (std::holds_alternative<openai::Overran>(slots_.at(generated->request.bits).grammar)) { continue; }
 				// A resumed prefill emits an anchor outside speculative verification.
-				if (prefill_in && generated->request == prefill_in->chunk.request) {
+				if (prefill_request == generated->request) {
 					auto& controller = slots_.at(generated->request.bits).spec_controller;
 					if (controller) {
 						auto const ingested = controller->ingest_prompt(tokenizer_, generated->tokens);
@@ -736,32 +729,19 @@ private:
 		else if (mask->empty()) { overrun(request, constraint, {.fault = grammar::MatchFault::NoContinuation}); }
 	}
 
-	[[nodiscard]] auto build_prefill_input(sched::Chunk const& chunk, std::chrono::steady_clock::time_point deadline) -> PrefillStepInput {
-		auto const& slot = slots_.at(chunk.request.bits);
-		auto grammar_masks = std::optional<GrammarRows>{};
-		if (auto const matcher = core::alternative<grammar::Matcher>(slot.grammar); matcher && chunk.read == sched::Read::Last) {
-			grammar_masks.emplace(*matcher, 0UZ, 1UZ);
-		}
-		return PrefillStepInput{
-		    .chunk = chunk,
-		    .grammar_masks = std::move(grammar_masks),
-		    .deadline = deadline,
-		    .logprobs = slot.logprobs,
-		};
-	}
-
 	[[nodiscard]] auto build_decode_input(sched::Batch const& batch, std::chrono::steady_clock::time_point deadline)
 	    -> core::Result<DecodeStepInput, EngineError> {
 		auto rows = std::vector<DecodeRowInput>{};
 		rows.reserve(batch.rows.size());
+		auto& host = hardware_->host_control_slab.host().front();
 		auto grammar_masks = std::optional<GrammarRows>{};
 		auto packed = 0UZ;
 		for (auto const& row : batch.rows) {
 			auto& slot = slots_.at(row.request.bits);
 			auto grammar_view = std::optional<spec::ActiveGrammarView>{};
 			if (auto const matcher = core::alternative<grammar::Matcher>(slot.grammar)) {
-				if (grammar_masks) { grammar_masks->append(*matcher); }
-				else { grammar_masks.emplace(*matcher, packed, batch.verify_rows); }
+				if (grammar_masks) { grammar_masks->append(host, *matcher); }
+				else { grammar_masks.emplace(host, *matcher, packed); }
 				grammar_view.emplace(spec::ActiveGrammarView{.matcher = *matcher, .vocabulary = grammar_vocab_});
 			}
 			auto const step_ctx = spec::StepContext{
@@ -794,7 +774,7 @@ private:
 			if (!proposals) { return std::unexpected(proposals.error()); }
 			core::invariant(proposals->size() == count && count < step_ctx.verify_row_budget);
 			if (grammar_view && count > 0) {
-				auto const expanded = grammar_masks.value().expand(*grammar_view, *proposals);
+				auto const expanded = grammar_masks.value().expand(host, *grammar_view, *proposals);
 				if (!expanded) {
 					if (!openai::outgrown(expanded.error())) { return refuse(EngineFault::RuntimeFailed, "proposal violates the active grammar"); }
 					grammar_view.reset();
@@ -806,7 +786,7 @@ private:
 				proposals->resize(visible + 1);
 			}
 			auto const width = proposals->size() + 1;
-			if (grammar_masks && std::holds_alternative<std::monostate>(slot.grammar)) { grammar_masks->append_open(width); }
+			if (grammar_masks && std::holds_alternative<std::monostate>(slot.grammar)) { grammar_masks->append_open(host, width); }
 			packed += width;
 			core::invariant(packed <= batch.verify_rows && (!grammar_masks || grammar_masks->size() == packed));
 			auto const source = proposals->empty() ? spec::DraftSource::None : spec::draft_source(*planned_spec);

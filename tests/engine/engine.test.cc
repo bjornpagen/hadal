@@ -299,7 +299,7 @@ struct DoubleBackend {
 		auto sampled = std::optional<tok::Id>{};
 		auto scores = std::optional<eng::RowScores>{};
 		if (input.chunk.read == sched::Read::Last) {
-			sampled = next_token(input.chunk.request.bits, input.grammar_masks, 0);
+			sampled = next_token(hw.host_control_slab.host().front(), input.chunk.request.bits, input.grammar_masks, 0);
 			if (input.logprobs == json::Logprobs::On) { scores = eng::score_row(synthetic_top64(*sampled), *sampled).value(); }
 		}
 		return eng::PrefillStepOutput{.done = {.sampled = sampled, .took = std::chrono::microseconds{250}}, .scores = scores};
@@ -342,7 +342,7 @@ struct DoubleBackend {
 				committed.assign(toks.begin(), toks.begin() + core::narrow<std::ptrdiff_t>(accept_n));
 				accepted_drafts = accept_n;
 				if (accept_n < r.row.verify_rows() && (committed.empty() || !sched::ends_turn(committed.back()))) {
-					committed.push_back(next_token(r.row.request.bits, input.grammar_masks, row_cursor + accepted_drafts));
+					committed.push_back(next_token(hw.host_control_slab.host().front(), r.row.request.bits, input.grammar_masks, row_cursor + accepted_drafts));
 				} else {
 					bonus = spec::BonusToken::OmittedOnStop;
 				}
@@ -352,16 +352,16 @@ struct DoubleBackend {
 			} else if (drafted > 0 && open) {
 				auto const desired = std::min<std::size_t>({drafted, r.row.draft_depth, std::size_t{2}});
 				for (auto i = std::size_t{0}; i < desired; ++i) {
-					auto const next = next_token(r.row.request.bits, input.grammar_masks, row_cursor + accepted_drafts);
+					auto const next = next_token(hw.host_control_slab.host().front(), r.row.request.bits, input.grammar_masks, row_cursor + accepted_drafts);
 					committed.push_back(next);
 					accepted_drafts += 1;
 					if (sched::ends_turn(next)) { bonus = spec::BonusToken::OmittedOnStop; break; }
 				}
 				if (bonus == spec::BonusToken::Included) {
-					committed.push_back(next_token(r.row.request.bits, input.grammar_masks, row_cursor + accepted_drafts));
+					committed.push_back(next_token(hw.host_control_slab.host().front(), r.row.request.bits, input.grammar_masks, row_cursor + accepted_drafts));
 				}
 			} else {
-				committed.push_back(next_token(r.row.request.bits, input.grammar_masks, row_cursor + accepted_drafts));
+				committed.push_back(next_token(hw.host_control_slab.host().front(), r.row.request.bits, input.grammar_masks, row_cursor + accepted_drafts));
 			}
 
 			for (auto k = std::size_t{0}; k < committed.size() && row_cursor + k < model::max_verify_rows; ++k) {
@@ -389,12 +389,12 @@ struct DoubleBackend {
 	}
 
 private:
-	[[nodiscard]] auto next_token(std::uint64_t request_bits, std::optional<eng::GrammarRows> const& masks,
+	[[nodiscard]] auto next_token(eng::HostControls const& host, std::uint64_t request_bits, std::optional<eng::GrammarRows> const& masks,
 	                              std::size_t row) -> tok::Id {
 		auto const cursor = cursors[request_bits]++;
 		auto const scripted = cursor < scripted_tokens.size() ? scripted_tokens[cursor] : tok::id(tok::Added::im_end);
 		if (!masks || masks->open(row)) { return scripted; }
-		auto const allowed = [&](tok::Id token) { return masks->allows(row, token); };
+		auto const allowed = [&](tok::Id token) { return host.allows(row, token); };
 		if (cursor < scripted_tokens.size() && allowed(scripted)) { return scripted; }
 		for (auto id = tok::Id{0}; id < model::sampled_vocabulary; ++id) {
 			if (!sched::ends_turn(id) && allowed(id)) { return id; }

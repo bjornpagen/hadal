@@ -67,6 +67,15 @@ export struct MaskView {
 	[[nodiscard]] auto sole_token() const noexcept -> std::optional<Token> { return single_token(tokens); }
 };
 
+export inline constexpr std::size_t card_mask_words_u32 = model::card_mask_words * 2;
+static_assert(model::cards * card_mask_words_u32 == words_for(model::vocab));
+
+export [[nodiscard]] auto card_rows_u32(MaskView const& mask, model::Card card) -> std::span<std::uint32_t const, card_mask_words_u32> {
+	auto const offset = std::size_t{std::to_underlying(card)} * card_mask_words_u32;
+	core::invariant(offset + card_mask_words_u32 <= mask.rows_u32.size());
+	return mask.rows_u32.subspan(offset).first<card_mask_words_u32>();
+}
+
 enum class Phase : std::uint8_t { Open, Ended };
 enum class MaskState : std::uint8_t { Stale, Fresh };
 enum class Containment : std::uint8_t { Unknown, Contained, Escapes };
@@ -127,7 +136,7 @@ public:
 	[[nodiscard]] auto mask(Vocabulary const& vocabulary) -> core::Result<MaskView, MatchError> {
 		if (auto const fault = fill_mask(vocabulary)) { mask_state_ = MaskState::Stale; return std::unexpected(*fault); }
 		mask_state_ = MaskState::Fresh;
-		return MaskView{.tokens = std::span{bits_.words}.first(token_words_), .rows_u32 = rows_u32()};
+		return view();
 	}
 
 	/** Grammar Jump-Forward: discovers up to `max_tokens` forced single-choice tokens without mutating state. */
@@ -161,21 +170,15 @@ public:
 	}
 
 	[[nodiscard]] auto allows(Token token) const noexcept -> bool {
-		core::invariant(mask_state_ == MaskState::Fresh);
-		return bit_set(std::span{bits_.words}.first(token_words_), token);
+		return view().allows(token);
 	}
 
 	[[nodiscard]] auto rows_u32() const noexcept -> std::span<std::uint32_t const> {
-		core::invariant(mask_state_ == MaskState::Fresh);
-		return std::span{bits_.words}.last(row_words_);
+		return view().rows_u32;
 	}
 
-	[[nodiscard]] auto card_mask_u32(model::Card card) const noexcept -> std::span<std::uint32_t const> {
-		core::invariant(mask_state_ == MaskState::Fresh);
-		auto constexpr card_words = model::card_mask_words * 2;
-		auto const offset = std::size_t{std::to_underlying(card)} * card_words;
-		core::invariant(offset + card_words <= row_words_);
-		return rows_u32().subspan(offset, card_words);
+	[[nodiscard]] auto card_mask_u32(model::Card card) const noexcept -> std::span<std::uint32_t const, card_mask_words_u32> {
+		return card_rows_u32(view(), card);
 	}
 
 	[[nodiscard]] auto extract_derivation_tape(std::span<std::uint8_t const, 32> sha256) -> std::optional<std::vector<std::uint8_t>> {
@@ -183,6 +186,11 @@ public:
 	}
 
 private:
+	[[nodiscard]] auto view() const noexcept -> MaskView {
+		core::invariant(mask_state_ == MaskState::Fresh);
+		return {.tokens = std::span{bits_.words}.first(token_words_), .rows_u32 = std::span{bits_.words}.last(row_words_)};
+	}
+
 	Matcher(Grammar grammar, Layout layout)
 	    : grammar_{std::move(grammar)}, parser_{grammar_}, token_words_{words_for(layout.tokens)}, row_words_{words_for(layout.rows)} {
 		committed_ = parser_.begin(grammar_);
@@ -392,13 +400,6 @@ private:
 export inline constexpr Layout engine_layout{.tokens = tokenizer::vocabulary, .rows = model::vocab};
 static_assert(model::vocab_per_card % 64 == 0, "each card's rows start on a word");
 static_assert(tokenizer::vocabulary <= model::vocab, "the mask covers every token the tokenizer has within lm_head");
-
-export inline constexpr std::size_t card_mask_words_u32 = model::card_mask_words * 2;
-static_assert(model::cards * card_mask_words_u32 == words_for(model::vocab));
-
-export [[nodiscard]] auto card_rows_u32(MaskView const& mask, model::Card card) -> std::span<std::uint32_t const, card_mask_words_u32> {
-	return mask.rows_u32.subspan(std::size_t{std::to_underlying(card)} * card_mask_words_u32).first<card_mask_words_u32>();
-}
 
 export [[nodiscard]] auto engine_vocabulary(tokenizer::Tokenizer const& tokenizer) -> Vocabulary {
 	auto const ends = std::array{
