@@ -3,7 +3,6 @@ import std;
 import engine.cli;
 import engine.core;
 import engine.engine;
-import engine.hugepage;
 import engine.model;
 import engine.net;
 import engine.openai;
@@ -13,7 +12,6 @@ namespace {
 namespace cli = engine::cli;
 namespace core = engine::core;
 namespace eng = engine::engine;
-namespace hugepage = engine::hugepage;
 namespace model = engine::model;
 namespace net = engine::net;
 namespace openai = engine::openai;
@@ -29,13 +27,9 @@ struct ServerCli {
 	std::string image_path;
 	net::Address host;
 	std::uint16_t port;
-	hugepage::PageSize ple_page_size;
 };
 
 using CliAction = std::variant<cli::HelpRequested, cli::VersionRequested, ServerCli>;
-
-constexpr auto hugepage_map = core::EnumMap<hugepage::PageSize, 2>{{{{"1g", hugepage::PageSize::Size1GiB}, {"2m", hugepage::PageSize::Size2MiB}}}};
-static_assert(hugepage_map.valid_unique());
 
 [[nodiscard]] auto format_help() -> std::string {
 	return std::format(
@@ -48,7 +42,6 @@ static_assert(hugepage_map.valid_unique());
 	    "Options:\n"
 	    "  --host <ip>                  IPv4 bind address or localhost (default: 127.0.0.1).\n"
 	    "  --port <port>                TCP listen port in 1..65535 (default: 8080).\n"
-	    "  --ple-hugepage <1g|2m>       Host hugepage granularity for PLE staging (default: 1g).\n"
 	    "  -h, --help                   Show this help text and exit 0.\n"
 	    "  -V, --version                Show version information and exit 0.\n",
 	    app_name, eng::server_precision);
@@ -58,7 +51,6 @@ static_assert(hugepage_map.valid_unique());
 	auto image_path = std::optional<std::string>{};
 	auto host = std::optional<net::Address>{};
 	auto port = std::optional<std::uint16_t>{};
-	auto ple_page_size = std::optional<hugepage::PageSize>{};
 
 	constexpr auto once = cli::RepeatPolicy::Once;
 	auto const parse_port = [](std::string_view raw) -> std::optional<std::uint16_t> {
@@ -75,7 +67,6 @@ static_assert(hugepage_map.valid_unique());
 		if (flag == "--image") { step = cli::parse_flag_value(cursor, flag, image_path, once, cli::parse_non_empty_string, "non-empty bundle path"); }
 		else if (flag == "--host") { step = cli::parse_flag_value(cursor, flag, host, once, cli::parse_ipv4, "IPv4 a.b.c.d or 'localhost'"); }
 		else if (flag == "--port") { step = cli::parse_flag_value(cursor, flag, port, once, parse_port, "integer in 1..65535"); }
-		else if (flag == "--ple-hugepage") { step = cli::parse_enum_flag(cursor, flag, hugepage_map, ple_page_size, once, "'1g' or '2m'"); }
 		else { return std::unexpected(cli::CliError{.message = std::format("unknown argument '{}'", flag)}); }
 		if (!step) { return std::unexpected(std::move(step.error())); }
 	}
@@ -84,7 +75,6 @@ static_assert(hugepage_map.valid_unique());
 	    .image_path = std::move(*image_path),
 	    .host = host.value_or(net::loopback),
 	    .port = port.value_or(std::uint16_t{8080}),
-	    .ple_page_size = ple_page_size.value_or(hugepage::PageSize::Size1GiB),
 	};
 }
 
@@ -99,8 +89,6 @@ static_assert(hugepage_map.valid_unique());
 	    .endpoint = {.address = cfg.host, .port = cfg.port},
 	    .bundle = std::move(*bundle),
 	    .runtime = {
-	        .ple_policy = {.page_size = cfg.ple_page_size, .numa = hugepage::NumaPolicy::Node0, .lock = hugepage::MemoryLock::LockAll},
-	        .host_slab_policy = {.page_size = hugepage::PageSize::Size2MiB, .numa = hugepage::NumaPolicy::Node0, .lock = hugepage::MemoryLock::LockAll},
 	        .sam_config = {.max_tokens = server_sam_max_tokens, .retain_tokens = server_sam_retain_tokens},
 	        .step_deadline = openai::write_timeout,
 	    },

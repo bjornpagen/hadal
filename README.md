@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 # Hadal
 
-Hadal runs **Qwen4-35B-A3B** on an AMD EPYC 7V13 and two 24 GiB RTX 3090s. One C++26 process serves up to eight sequences, splitting each layer across both GPUs and exchanging partial results over NVLink.
+Hadal runs **Qwen4-35B-A3B** on two AMD EPYC 7V13 processors, 512 GiB of DDR4 and two 24 GiB RTX 3090s. One C++26 process serves up to eight sequences, splitting each layer across both GPUs and exchanging partial results over NVLink.
 
 [Build and plan](#build-and-plan) · [Bake the weights](#bake-the-weights) · [Serve on Linux](#serve-on-linux) · [Follow a request](#follow-a-request) · [Measure performance](#measure-performance)
 
@@ -42,12 +42,14 @@ Keep all three QW4I v2 files together. `hadal inspect` takes the common stem and
 
 [Startup](src/engine/runtime.cc) requires a driver supporting CUDA 13.3 or later, NVML, exactly two `sm_86` GPUs with 82 SMs each, sufficient VRAM for the planned allocation, bidirectional peer access and four active NVLink connections per card. The command below starts the server only if the [host check](linux/tune/setup_host.sh) passes.
 
-**Reserve both page sizes on NUMA node 0.** The host check expects at least 23 huge pages of 1 GiB each for the FP8 profile. The 19.07 GiB [PLE table](src/ple/ple.cc) stays mapped from the host image. `--ple-hugepage` selects the staging buffer’s page size. The [server](apps/hadal-server/main.cc) separately requires locked 2 MiB pages for token embeddings, the DFlash2 codebook and snapshot transfers.
+**Both GPUs must report NUMA node 0 as their closest host node.** Use one NUMA node per socket with 256 GiB on each. The [memory plan](src/kv/geometry.cc) requires **192 free 1 GiB pages** on node 0 for snapshots and **551 free 2 MiB pages** on the same node for token embeddings, the DFlash2 codebook, FP8 PLE staging and control buffers. The 19.07 GiB [PLE table](src/ple/ple.cc) stays mapped from the host image.
+
+Run `hadal-tune budget --pages` to see the two counts in boot order. The setup script reads them from the release build and pairs each size with its node-specific reservation. Boot with `hugepagesz=1G hugepages=0:192 hugepagesz=2M hugepages=0:551` and allow the serving process to lock at least 193 GiB plus 78 MiB. Run `hadal-tune host` before starting the server to check GPU topology and available pages. Startup refuses failed placement, locking or CUDA registration.
 
 ```sh
-bash linux/tune/setup_host.sh --check --ple-format fp8 &&
+bash linux/tune/setup_host.sh --check &&
   numactl --cpunodebind=0 --membind=0 ./build/release/apps/hadal-server/hadal-server \
-    --image "$HOME/models/hadal-baked/qwen4-tier-a" --ple-hugepage 1g
+    --image "$HOME/models/hadal-baked/qwen4-tier-a"
 ```
 
 From another terminal, check readiness and ask for a structured answer. By default the CLI streams replies from `POST /v1/chat/completions` on `127.0.0.1:8080`. Other [routes](src/http/parse.cc) include `POST /v1/responses`, `GET /v1/models` and `GET /status`.
@@ -72,7 +74,9 @@ The [40 layers](device/model.h) repeat a pattern of three Gated DeltaNet (GDN) l
 
 **Capacity is shared.** Tier A budgets 19,392 pages of 64 tokens per card. One 1,048,576-token sequence takes 16,384 pages on each card. The limit includes prompt and generated tokens. Other sequences and cached prefixes compete for the remaining pool.
 
-When a step cannot fit, the [scheduler](src/sched/scheduler.cc) reclaims cached pages, retries without speculative lookahead and then pauses the newest admission if necessary. A live slot can [park directly in pinned RAM](src/prefix/cache.cc) even at zero free pages. The [host pool](src/kv/geometry.cc) budgets 25.79 GiB for both cards together, enough for all live pages and eight independent slot states. Reserve 13,207 locked 2 MiB pages for this pool alone. If a snapshot ages out, Hadal recomputes the missing prefix from retained token IDs. Watch `queued`, `kv_pool` and `counters.preemptions` under `engine` in `GET /status`.
+When a step cannot fit, the [scheduler](src/sched/scheduler.cc) reclaims cached pages, retries without speculative lookahead and then pauses the newest admission if necessary. A live slot can [park directly in pinned RAM](src/prefix/cache.cc) even at zero free GPU pages. The [host cache](src/kv/host_slab.cc) has 256 entries and 148,034 paired blocks, enough for nine full-depth snapshots. A snapshot can use any free blocks. Multiple checkpoints of the same chat consume separate entries. To resume, Hadal restores the longest exact prefix to both GPUs and recomputes any missing tokens.
+
+Watch `engine.host_cache` in `GET /status` for block and entry use, evictions, and completed transfers in both directions. Byte totals count the payload across both cards and exclude page padding. Compare `engine.queued`, `engine.kv_pool`, `engine.counters.preemptions` and `engine.counters.replayed_tokens` to distinguish waiting for space from reprocessing a paused request.
 
 ## Measure performance
 

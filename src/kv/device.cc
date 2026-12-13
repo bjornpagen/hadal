@@ -39,13 +39,13 @@ export struct LoadSnapshot {
 export struct ParkSnapshot {
 	std::vector<BlockIndex> kv_blocks;
 	std::variant<Slot, std::vector<BlockIndex>> source;
-	HostSlotIndex host_slot;
+	std::vector<HostBlockIndex> host_pages;
 	SnapshotState state;
 };
 
 // Restoring into the live slot needs only the prefix pages, even when the cache cannot retain a copy.
 export struct RestoreSnapshot {
-	HostSlotIndex host_slot;
+	std::vector<HostBlockIndex> host_pages;
 	std::vector<BlockIndex> kv_blocks;
 	Slot slot;
 	SnapshotState state;

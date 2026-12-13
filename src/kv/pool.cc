@@ -249,23 +249,23 @@ public:
 	}
 
 	template<Device D>
-	auto park_snapshot(D& device, HostSlotInfo host, SnapshotHandle snapshot, std::span<BlockHandle const> blocks) -> void {
+	auto park_snapshot(D& device, HostSlotInfo const& host, SnapshotHandle snapshot, std::span<BlockHandle const> blocks) -> void {
 		auto const& record = snapshots_.get(snapshot);
 		core::invariant(host.state == record.state && blocks.size() == host.state.kv_blocks(G.block_tokens));
 		for (auto block : blocks) { std::ignore = kv(block); }
 		device.apply(Command{ParkSnapshot{.kv_blocks = indices_vec(blocks), .source = indices_vec(record.parts),
-		                                  .host_slot = host.slot, .state = host.state}});
+		                                  .host_pages = host.pages, .state = host.state}});
 		drop_snapshot(snapshot);
 	}
 
 	template<Device D>
-	[[nodiscard]] auto restore_snapshot(D& device, Slot slot, HostSlotInfo host) -> core::Result<void, Exhausted> {
+	[[nodiscard]] auto restore_snapshot(D& device, Slot slot, HostSlotInfo const& host) -> core::Result<void, Exhausted> {
 		auto& table = tables_[slot.index()];
 		core::invariant(table.size == 0);
 		auto const pages = host.state.kv_blocks(G.block_tokens);
 		if (pages > free_blocks()) { return std::unexpected(Exhausted{.needed = pages, .free = free_blocks()}); }
 		grow(table, pages);
-		device.apply(Command{RestoreSnapshot{.host_slot = host.slot, .kv_blocks = prefix_indices(slot, host.state),
+		device.apply(Command{RestoreSnapshot{.host_pages = host.pages, .kv_blocks = prefix_indices(slot, host.state),
 		                                     .slot = slot, .state = host.state}});
 		publish(device, slot, 0, pages);
 		return {};

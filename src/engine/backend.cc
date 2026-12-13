@@ -68,8 +68,6 @@ export [[nodiscard]] auto score_row(std::span<sampling::Candidate const, samplin
 
 export inline constexpr std::size_t verified_kernels_per_card =
     qwen4_mega::MegaProgram::kernel_count + qwen4_prefill::PrefillProgram::kernel_count + qwen4_draft::DraftProgram::kernel_count;
-export inline constexpr int required_cuda_driver_version = 13030;
-export inline constexpr std::uint32_t nvlink_links_per_card = 4;
 
 // The variable inputs mirror their device offsets. Both ranks read the same table entries and decode packet.
 export struct HostControls {
@@ -95,37 +93,28 @@ export struct HostControls {
 };
 static_assert(sizeof(HostControls) == HostControls::decode_offset + sizeof(DecodeControl));
 
-/** The host slab stores one KV/indexer block pair per card for each logical block. */
-export struct KvPoolLayout {
-	std::size_t kv_block_kv_bytes;
-	std::size_t kv_block_idx_bytes;
-	std::size_t kv_block_total_bytes;
-	std::size_t idx_pool_offset;
-	std::size_t host_dma_total_bytes;
+// The GPU pools separate keys and indices. A host page packs the two slices together on each rank.
+struct KvPoolLayout {
+	static constexpr auto kv_block_kv_bytes = model::kv_block_tokens * model::kv_bytes_per_token_per_card(model::KvFormat::Bf16);
+	static constexpr auto kv_block_idx_bytes = model::kv_block_tokens * model::indexer_k_bytes_per_token_per_card();
+	static constexpr auto idx_pool_offset = model::pool_blocks * kv_block_kv_bytes;
+	static_assert(kv_block_kv_bytes + kv_block_idx_bytes == model::kv_block_bytes);
 
 	struct Page { std::size_t kv, index; };
-	[[nodiscard]] constexpr auto page(kv::BlockIndex block) const -> Page {
+	[[nodiscard]] static constexpr auto page(kv::BlockIndex block) -> Page {
 		return {.kv = block * kv_block_kv_bytes, .index = idx_pool_offset + block * kv_block_idx_bytes};
 	}
-	[[nodiscard]] constexpr auto slices(kv::BlockIndex block) const {
+	[[nodiscard]] static constexpr auto slices(kv::BlockIndex block) {
 		auto const [data, index] = page(block);
 		return std::array{std::pair{data, kv_block_kv_bytes}, std::pair{index, kv_block_idx_bytes}};
 	}
+	[[nodiscard]] static constexpr auto host(std::size_t card, kv::HostBlockIndex block) -> std::size_t {
+		core::invariant(block < kv::host_dma_blocks);
+		return (card * kv::host_dma_blocks + block) * model::kv_block_bytes;
+	}
 };
-
-export template<kv::Geometry G>
-[[nodiscard]] consteval auto make_kv_pool_layout() -> KvPoolLayout {
-	constexpr auto kv_b = model::kv_block_tokens * model::kv_bytes_per_token_per_card(model::KvFormat::Bf16);
-	constexpr auto idx_b = model::kv_block_tokens * model::indexer_k_bytes_per_token_per_card();
-	static_assert(kv_b + idx_b == model::tier_a_budget.kv_block_bytes);
-	return KvPoolLayout{
-	    .kv_block_kv_bytes = kv_b,
-	    .kv_block_idx_bytes = idx_b,
-	    .kv_block_total_bytes = kv_b + idx_b,
-	    .idx_pool_offset = model::tier_a_budget.pool_blocks * kv_b,
-	    .host_dma_total_bytes = kv::host_dma_bytes(G),
-	};
-}
+static_assert(KvPoolLayout::host(model::cards - 1, core::narrow<kv::HostBlockIndex>(kv::host_dma_blocks - 1)) +
+              model::kv_block_bytes == kv::host_dma_bytes);
 
 /**
  * Owning hardware resources for both RTX 3090 cards. `contexts` are declared before every stream, program, VMM slab,
@@ -152,7 +141,6 @@ export struct DeviceHardware {
 	driver::MappedArray<HostControls, 1> host_control_slab;
 	driver::MappedArray<qwen4_mega::StepResults, 1> step_results;
 	std::array<CardWeightTables, model::cards> weight_tables;
-	KvPoolLayout kv_layout;
 
 	float ple_weight_scale;
 	// Both ranks receive one generation per exchange. The three inboxes advance at different rates.
@@ -650,7 +638,7 @@ struct PrefillCardView {
 			bind_device(fa2.idx_q_norm_weight, device_address_of(q.idx_q_norm));
 			bind_device(fa2.idx_k_norm_weight, device_address_of(q.idx_k_norm));
 			bind_device(fa2.kv_pool, kv_base);
-			bind_device(fa2.idx_k_pool, kv_base + hw.kv_layout.idx_pool_offset);
+			bind_device(fa2.idx_k_pool, kv_base + KvPoolLayout::idx_pool_offset);
 			bind_device(fa2.idx_k_tail, st_base + device_state_layout.idx_k_tail);
 			bind_device(fa2.block_tables, st_base + device_state_layout.block_tables);
 			bind_device(fa2.idx_scores_ws, ws_base + pws.qsa_idx_scores_ws.offset);
@@ -861,7 +849,7 @@ using DecodeReplies = std::array<std::optional<ReplyPresence const&>, model::slo
 	bind_device(mega.gdn_conv_states, st_base + device_state_layout.gdn_conv_states);
 	bind_device(mega.ple_conv_states, st_base + device_state_layout.ple_conv_states);
 	bind_device(mega.kv_pool, hw.kv_pool_slabs[idx].address());
-	bind_device(mega.idx_k_pool, hw.kv_pool_slabs[idx].address() + hw.kv_layout.idx_pool_offset);
+	bind_device(mega.idx_k_pool, hw.kv_pool_slabs[idx].address() + KvPoolLayout::idx_pool_offset);
 	bind_device(mega.idx_k_tail, st_base + device_state_layout.idx_k_tail);
 	bind_device(mega.block_tables, st_base + device_state_layout.block_tables);
 	bind_device(mega.token_ids, st_base + device_state_layout.token_ids);
@@ -913,41 +901,60 @@ enum class SnapshotTransferDir : std::uint8_t { SaveToBlocks, LoadFromBlocks };
 	    }));
 }
 
+// A state boundary can bisect either a slot segment or a pool page. Only the committed bytes belong to the snapshot.
+[[nodiscard]] constexpr auto copy_state(auto&& parts, auto&& storage, std::size_t left, auto copy) -> core::Result<void, EngineError> {
+	auto part = parts.begin();
+	auto used = 0UZ;
+	for (auto [offset, space] : storage) {
+		while (space > 0 && left > 0) {
+			core::invariant(part != parts.end());
+			auto const [base, bytes] = *part;
+			auto const n = std::min({space, bytes - used, left});
+			if (auto r = copy(base + used, offset, n); !r) { return r; }
+			offset += n;
+			space -= n;
+			left -= n;
+			used += n;
+			if (used == bytes) { ++part; used = 0; }
+		}
+		if (left == 0) { break; }
+	}
+	core::invariant(left == 0);
+	return {};
+}
+
 static_assert([] consteval {
 	for (auto const n : {1UZ, model::df2_window - 1, model::df2_window}) {
 		auto const state = kv::SnapshotState{.positions = n, .kv_format = model::KvFormat::Bf16};
 		auto const spans = slot_segments(kv::Slot::at(model::slots - 1), state);
 		if (std::ranges::fold_left(spans, 0UZ, [](auto sum, auto part) { return sum + part.second; }) != state.state_bytes_per_card()) { return false; }
+		// Even a maximally fragmented checkpoint must cover the logical state once and leave the last page's padding untouched.
+		auto const pages = std::views::iota(0UZ, model::snapshot_blocks) | std::views::transform([](auto i) {
+			return std::pair{2 * i * model::kv_block_bytes, model::kv_block_bytes};
+		});
+		auto copied = 0UZ;
+		auto const walk = copy_state(spans, pages, state.state_bytes_per_card(), [&](auto source, auto target, auto bytes) -> core::Result<void, EngineError> {
+			core::invariant(source + bytes <= device_state_layout.total_bytes);
+			core::invariant(target == copied + copied / model::kv_block_bytes * model::kv_block_bytes);
+			copied += bytes;
+			return {};
+		});
+		if (!walk || copied != state.state_bytes_per_card()) { return false; }
 	}
 	return true;
 }());
 
 [[nodiscard]] auto transfer_slot_snapshot_state(DeviceHardware const& hw, auto const& cmd, SnapshotTransferDir dir) {
-	auto const segments = slot_segments(cmd.slot, cmd.state);
-	return both_cards([&](std::size_t c) -> core::Result<void, EngineError> {
-		auto part = segments.begin();
-		auto used = 0UZ;
+	return both_cards([&](std::size_t c) {
 		auto const& ctx = hw.contexts[c];
 		auto const& stream = hw.transfer_streams[c];
 		auto const& pool = hw.kv_pool_slabs[c];
 		auto const& state = hw.state_slabs[c];
-		for (auto const block : cmd.state_blocks) {
-			for (auto [offset, space] : hw.kv_layout.slices(block)) {
-				while (space > 0 && part != segments.end()) {
-					auto const [base, bytes] = *part;
-					auto const n = std::min(space, bytes - used);
-					auto const copied = dir == SnapshotTransferDir::SaveToBlocks ? ctx.copy_dtod_vmm(stream, pool, offset, state, base + used, n)
-					                                                            : ctx.copy_dtod_vmm(stream, state, base + used, pool, offset, n);
-					if (!copied) { return std::unexpected(from_device_error(copied.error())); }
-					offset += n;
-					space -= n;
-					used += n;
-					if (used == bytes) { ++part; used = 0; }
-				}
-			}
-		}
-		core::invariant(part == segments.end());
-		return {};
+		auto pages = cmd.state_blocks | std::views::transform(KvPoolLayout::slices) | std::views::join;
+		return copy_state(slot_segments(cmd.slot, cmd.state), pages, cmd.state.state_bytes_per_card(), [&](auto from, auto to, auto n) {
+			return (dir == SnapshotTransferDir::SaveToBlocks ? ctx.copy_dtod_vmm(stream, pool, to, state, from, n)
+			                                                : ctx.copy_dtod_vmm(stream, state, from, pool, to, n)).transform_error(from_device_error);
+		});
 	});
 }
 
@@ -992,17 +999,14 @@ export struct CudaBackend {
 	/** Each card orders every write and reuse on one transfer stream, drained before compute. */
 	[[nodiscard]] auto apply_kv(DeviceHardware& hw, std::span<kv::Command const> ops) const -> core::Result<void, EngineError> {
 		if (ops.empty()) { return {}; }
-		auto const& lay = hw.kv_layout;
 		auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
 		auto const drain = [&] { return wait_streams(hw, hw.transfer_streams, deadline, "apply_kv"); };
 		static_assert(2 * model::slots * model::kv_table_blocks * sizeof(kv::BlockIndex) <= HostControls::bytes_per_card);
 		auto table_cursor = std::size_t{0};
-		// One contiguous run per card lets a live slot and a paged snapshot share a single packed host layout.
 		auto const transfer = [&](auto const& cmd, auto const& slabs, auto segments) {
 			core::invariant(cmd.kv_blocks.size() == cmd.state.kv_blocks(model::kv_block_tokens));
-			auto const end = std::size_t{cmd.host_slot} + model::snapshot_blocks + cmd.kv_blocks.size();
-			auto const stride = lay.host_dma_total_bytes / model::cards;
-			core::invariant(end <= stride / lay.kv_block_total_bytes);
+			core::invariant(cmd.host_pages.size() == model::snapshot_blocks + cmd.kv_blocks.size());
+			auto const pages = std::span{cmd.host_pages};
 			return both_cards([&](std::size_t c) -> core::Result<void, EngineError> {
 				auto const& ctx = hw.contexts[c];
 				auto const& stream = hw.transfer_streams[c];
@@ -1014,25 +1018,18 @@ export struct CudaBackend {
 						return ctx.copy_htod_vmm(stream, buffer, device, hw.host_dma_slab, host, bytes).transform_error(from_device_error);
 					}
 				};
-				auto const base = c * stride + cmd.host_slot * lay.kv_block_total_bytes;
-				auto host = base;
-				auto left = cmd.state.state_bytes_per_card();
-				for (auto const [offset, space] : segments()) {
-					auto const n = std::min(space, left);
-					if (auto r = copy(slabs[c], offset, host, n); !r) { return r; }
-					host += n;
-					left -= n;
-					if (left == 0) { break; }
-				}
-				core::invariant(left == 0);
-				host = base + model::snapshot_blocks * lay.kv_block_total_bytes;
+				// Adjacent state pages share one DMA, even when the remaining prefix is fragmented.
+				auto const runs = std::views::chunk_by([](auto a, auto b) { return a + 1 == b; }) |
+				    std::views::transform([c](auto run) { return std::pair{KvPoolLayout::host(c, run.front()), run.size() * model::kv_block_bytes}; });
+				auto const state = [&](auto from, auto to, auto n) { return copy(slabs[c], from, to, n); };
+				if (auto r = copy_state(segments(), pages.first(model::snapshot_blocks) | runs, cmd.state.state_bytes_per_card(), state); !r) { return r; }
 				auto tokens = cmd.state.positions;
 				auto const page = [&](auto from, auto to, auto n) { return copy(hw.kv_pool_slabs[c], from, to, n); };
-				for (auto const index : cmd.kv_blocks) {
+				for (auto const [index, block] : std::views::zip(cmd.kv_blocks, pages.subspan(model::snapshot_blocks))) {
+					auto const host = KvPoolLayout::host(c, block);
 					auto const n = std::min(tokens, model::kv_block_tokens);
-					if (auto r = copy_prefix(lay.page(index), {.kv = host, .index = host + lay.kv_block_kv_bytes}, n, page); !r) { return r; }
+					if (auto r = copy_prefix(KvPoolLayout::page(index), {.kv = host, .index = host + KvPoolLayout::kv_block_kv_bytes}, n, page); !r) { return r; }
 					tokens -= n;
-					host += lay.kv_block_total_bytes;
 				}
 				return {};
 			});
@@ -1048,7 +1045,7 @@ export struct CudaBackend {
 			    [&](kv::CopyPrefix const& cmd) {
 				    return both_cards([&](std::size_t c) {
 					    auto const& pool = hw.kv_pool_slabs[c];
-					    return copy_prefix(lay.page(cmd.source), lay.page(cmd.target), cmd.positions, [&](auto from, auto to, auto bytes) {
+					    return copy_prefix(KvPoolLayout::page(cmd.source), KvPoolLayout::page(cmd.target), cmd.positions, [&](auto from, auto to, auto bytes) {
 						    return hw.contexts[c].copy_dtod_vmm(hw.transfer_streams[c], pool, to, pool, from, bytes).transform_error(from_device_error);
 					    });
 				    });
@@ -1075,7 +1072,7 @@ export struct CudaBackend {
 				    return core::match(cmd.source, [&](kv::Slot slot) { return live(cmd, slot); },
 				        [&](std::vector<kv::BlockIndex> const& blocks) {
 					        return transfer(cmd, hw.kv_pool_slabs, [&] {
-						        return blocks | std::views::transform([&](auto i) { return lay.slices(i); }) | std::views::join;
+						        return blocks | std::views::transform(KvPoolLayout::slices) | std::views::join;
 					        });
 				        });
 			    },

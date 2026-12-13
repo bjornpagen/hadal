@@ -3,64 +3,28 @@
 # Bare-metal Linux x86_64 host bring-up and verification for hadal on 2x RTX 3090 (sm_86, NVLink4).
 
 set -euo pipefail
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
+tune_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "${tune_dir}/common.sh"
+readonly TUNER="${tune_dir}/../../build/release/apps/hadal-tune/hadal-tune"
 
-# Hardware topology (device/model.h) and ACPI/hugepage constants.
 readonly EXPECTED_GPU_COUNT=2
 readonly RTX3090_PCI_ID="10de:2204"
-readonly NVLINK_LINKS_PER_CARD=4
-readonly NVLINK_MAX_LINK_INDEX=$((NVLINK_LINKS_PER_CARD - 1))
-readonly EXPECTED_NVLINK_ACTIVE_LINKS=$((EXPECTED_GPU_COUNT * NVLINK_LINKS_PER_CARD))
 readonly REBAR_BAR1_SIZE_REGEX="16G|32G"
 # C1 halt avoids core power-gating and L1/L2 flush latency on isolated worker cores.
 readonly MAX_PROCESSOR_CSTATE=1
-readonly HUGEPAGE_1G_KIB=1048576
-
-# Derived 1 GiB hugepage floors from device/model.h (PLE 160,003,584x128 + embed 248,320x2048);
-# SI 10^9 B divisor provides 1-2 GiB alignment headroom above exact 2^30 B pages.
-readonly DECIMAL_GB_BYTES=1000000000
-ceil_gb() { printf '%d\n' $((($1 + DECIMAL_GB_BYTES - 1) / DECIMAL_GB_BYTES)); }
-readonly EMBED_PAGES=$(ceil_gb $((248320 * 2048 * 2)))
-readonly MIN_HUGEPAGES_1G_BF16=$(($(ceil_gb $((160003584 * 128 * 2))) + EMBED_PAGES))
-readonly MIN_HUGEPAGES_1G_FP8=$(($(ceil_gb $((160003584 * 128))) + EMBED_PAGES))
-readonly DEFAULT_PLE_FORMAT="bf16"
-
 readonly GRUB_FILE="/etc/default/grub"
 readonly MODPROBE_FILE="/etc/modprobe.d/hadal-nvidia.conf"
 readonly NODE0_CPULIST_FILE="/sys/devices/system/node/node0/cpulist"
-readonly NODE0_HUGEPAGES_1G_DIR="/sys/devices/system/node/node0/hugepages/hugepages-${HUGEPAGE_1G_KIB}kB"
 
 usage() {
 	cat <<EOF
-Usage: setup_host.sh [--check | --apply] [--ple-format bf16|fp8] [--hugepages-1g COUNT]
-                     [--power-limit-w WATTS] [--isolcpus CPULIST]
-  --check                  Verify kernel cmdline, gpu-unlock, 1 GiB hugepages, ReBAR, NVLink4, power limits (default).
+Usage: setup_host.sh [--check | --apply] [--power-limit-w WATTS] [--isolcpus CPULIST]
+  --check                  Verify host settings, GPU topology and free node 0 pages with release hadal-tune (default).
   --apply                  Apply GRUB cmdline, ${MODPROBE_FILE}, persistence mode, and VBIOS-validated power limits (root).
-  --ple-format FORMAT      Host PLE precision: bf16 (default, min ${MIN_HUGEPAGES_1G_BF16}) or fp8 (min ${MIN_HUGEPAGES_1G_FP8}).
-  --hugepages-1g COUNT     1 GiB hugepages at boot (default: derived minimum; refuses lower values).
   --power-limit-w WATTS    Target GPU power limit validated against VBIOS [min, max] (default: card max).
   --isolcpus CPULIST       CPU list for isolcpus/nohz_full/rcu_nocbs (default: NUMA node 0 minus CPU 0).
   -h, --help               Show help and exit.
 EOF
-}
-
-derive_min_hugepages_1g() {
-	case "$1" in
-	bf16) printf '%d\n' "${MIN_HUGEPAGES_1G_BF16}" ;;
-	fp8) printf '%d\n' "${MIN_HUGEPAGES_1G_FP8}" ;;
-	*) printf '[hadal] error: unsupported --ple-format %q (expected bf16 or fp8)\n' "$1" >&2; return 2 ;;
-	esac
-}
-
-validate_hugepages_1g() {
-	local min_pages
-	min_pages="$(derive_min_hugepages_1g "$1")" || return $?
-	if [[ -z "$2" ]]; then
-		printf '%d\n' "${min_pages}"
-		return 0
-	fi
-	validate_pos_int "--hugepages-1g" "$2" "${min_pages}" || return $?
-	printf '%d\n' "$2"
 }
 
 validate_cpulist_syntax() {
@@ -109,9 +73,6 @@ validate_power_limit_against_vbios() {
 }
 
 APPLY=0
-PLE_FORMAT="${DEFAULT_PLE_FORMAT}"
-HUGEPAGES_1G_ARG=""
-HUGEPAGES_1G=""
 POWER_LIMIT_W=""
 ISOLCPUS=""
 DESIRED_KPARAMS=()
@@ -211,26 +172,21 @@ check_gpu_unlock() {
 	fi
 }
 
-check_hugepages() {
-	[[ -d "${NODE0_HUGEPAGES_1G_DIR}" ]] || { fail "1 GiB hugepages missing (${NODE0_HUGEPAGES_1G_DIR})"; return; }
-	local total free
-	total="$(cat "${NODE0_HUGEPAGES_1G_DIR}/nr_hugepages")"
-	free="$(cat "${NODE0_HUGEPAGES_1G_DIR}/free_hugepages")"
-	if ((total >= HUGEPAGES_1G)); then
-		ok "NUMA node 0: ${total} x 1 GiB hugepages (${free} free; required >= ${HUGEPAGES_1G} for ${PLE_FORMAT})"
-	else
-		fail "NUMA node 0 has ${total} x 1 GiB hugepages (need >= ${HUGEPAGES_1G} for ${PLE_FORMAT})"
-	fi
+plan_kernel_parameters() {
+	local pages
+	pages="$(timeout 30 "$1" budget --pages)" || die 1 "Cannot read the hadal-tune page budget. Build the release target first."
+	[[ "${pages}" =~ ^([1-9][0-9]*)[[:blank:]]([1-9][0-9]*)$ ]] || die 1 "Invalid hadal-tune page budget"
+	# The command line check must keep each node reservation next to its page size.
+	DESIRED_KPARAMS=(
+		"iommu=pt" "pcie_aspm=off"
+		"hugepagesz=1G hugepages=0:${BASH_REMATCH[1]}" "hugepagesz=2M hugepages=0:${BASH_REMATCH[2]}"
+		"transparent_hugepage=always" "isolcpus=${ISOLCPUS}" "nohz_full=${ISOLCPUS}" "rcu_nocbs=${ISOLCPUS}"
+		"processor.max_cstate=${MAX_PROCESSOR_CSTATE}"
+	)
 }
 
 check_and_tune_gpus() {
 	command -v nvidia-smi >/dev/null 2>&1 || { fail "nvidia-smi not found"; return; }
-	local gpu_names gpu_count
-	gpu_names="$(nvidia-smi --query-gpu=name --format=csv,noheader)" || { fail "nvidia-smi failed"; return; }
-	gpu_count="$(printf '%s\n' "${gpu_names}" | grep -c '[^[:space:]]' || true)"
-	if ((gpu_count != EXPECTED_GPU_COUNT)); then fail "Expected ${EXPECTED_GPU_COUNT} RTX 3090 GPUs, found ${gpu_count}"
-	else ok "Detected ${EXPECTED_GPU_COUNT} NVIDIA GPUs"; fi
-
 	if command -v lspci >/dev/null 2>&1; then
 		local rebar_ok=0 bdf
 		while IFS= read -r bdf; do
@@ -246,32 +202,24 @@ check_and_tune_gpus() {
 		warn "lspci not installed; skipping BAR1 Resizable BAR check"
 	fi
 
-	local active_links
-	active_links="$(nvidia-smi nvlink --status 2>/dev/null | grep -cE "Link [0-${NVLINK_MAX_LINK_INDEX}]: [0-9]+\\.[0-9]+ GB/s" || true)"
-	if ((active_links >= EXPECTED_NVLINK_ACTIVE_LINKS)); then ok "NVLink4 active (${active_links} links)"
-	else fail "NVLink4 links inactive (found ${active_links}; expected ${EXPECTED_NVLINK_ACTIVE_LINKS})"; fi
-
-	if nvidia-smi topo -m 2>/dev/null | grep -q "NV${NVLINK_LINKS_PER_CARD}"; then ok "nvidia-smi topo confirms NV${NVLINK_LINKS_PER_CARD}"
-	else fail "nvidia-smi topo missing NV${NVLINK_LINKS_PER_CARD} between GPU0 and GPU1"; fi
-
 	local power_csv
 	power_csv="$(nvidia-smi --query-gpu=index,power.min_limit,power.default_limit,power.max_limit,power.limit --format=csv,noheader,nounits | tr -d ' \t')" || {
 		fail "nvidia-smi failed to query GPU VBIOS power limits"; return
 	}
-	local gpu_indices=() gpu_targets=() power_valid=1 idx pmin pdef pmax pcur target
+	local gpu_indices=() gpu_targets=() idx pmin pdef pmax pcur target
 	while IFS=',' read -r idx pmin pdef pmax pcur; do
 		[[ -z "${idx}" ]] && continue
 		if target="$(validate_power_limit_against_vbios "${idx}" "${POWER_LIMIT_W}" "${pmin}" "${pdef}" "${pmax}")"; then
 			gpu_indices+=("${idx}"); gpu_targets+=("${target}")
 			ok "GPU${idx}: VBIOS power [${pmin}, ${pmax}]W (def=${pdef}W cur=${pcur}W target=${target}W)"
 		else
-			FAILURES=$((FAILURES + 1)); power_valid=0
+			FAILURES=$((FAILURES + 1))
 		fi
 	done <<<"${power_csv}"
-	((${#gpu_indices[@]} > 0)) || { fail "nvidia-smi returned no GPU power records"; return; }
+	((${#gpu_indices[@]} == EXPECTED_GPU_COUNT)) || { fail "Expected ${EXPECTED_GPU_COUNT} valid GPU power records"; return; }
 
 	if ((APPLY == 1)); then
-		((power_valid == 1)) || { fail "Refusing to apply power limits after VBIOS range failure"; return; }
+		((FAILURES == 0)) || { fail "Refusing to apply power limits after host check failure"; return; }
 		nvidia-smi -pm 1
 		local i
 		for ((i = 0; i < ${#gpu_indices[@]}; ++i)); do
@@ -289,8 +237,6 @@ main() {
 		case "$1" in
 		--apply) APPLY=1; shift ;;
 		--check) APPLY=0; shift ;;
-		--ple-format) PLE_FORMAT="${2:?missing value for --ple-format}"; shift 2 ;;
-		--hugepages-1g) HUGEPAGES_1G_ARG="${2:?missing value for --hugepages-1g}"; shift 2 ;;
 		--power-limit-w) POWER_LIMIT_W="${2:?missing value for --power-limit-w}"; shift 2 ;;
 		--isolcpus) ISOLCPUS="${2:?missing value for --isolcpus}"; shift 2 ;;
 		-h | --help) usage; exit 0 ;;
@@ -298,7 +244,6 @@ main() {
 		esac
 	done
 
-	HUGEPAGES_1G="$(validate_hugepages_1g "${PLE_FORMAT}" "${HUGEPAGES_1G_ARG}")" || exit $?
 	if [[ -n "${POWER_LIMIT_W}" ]]; then validate_pos_decimal "--power-limit-w" "${POWER_LIMIT_W}" || exit $?; fi
 	if [[ -n "${ISOLCPUS}" ]]; then validate_cpulist_syntax "${ISOLCPUS}" || exit $?; fi
 	if [[ "$(uname -s)" != "Linux" || "$(uname -m)" != "x86_64" ]]; then
@@ -307,17 +252,10 @@ main() {
 	if ((APPLY == 1)) && [[ "${EUID}" -ne 0 ]]; then die 1 "--apply requires root privileges"; fi
 	if [[ -z "${ISOLCPUS}" ]]; then ISOLCPUS="$(detect_node0_isolcpus)" || exit 1; fi
 
-	# Keep iommu=pt (DMA passthrough) without contradictory amd_iommu=off.
-	DESIRED_KPARAMS=(
-		"iommu=pt" "pcie_aspm=off"
-		"hugepagesz=1G" "hugepages=${HUGEPAGES_1G}" "default_hugepagesz=1G" "transparent_hugepage=always"
-		"isolcpus=${ISOLCPUS}" "nohz_full=${ISOLCPUS}" "rcu_nocbs=${ISOLCPUS}"
-		"processor.max_cstate=${MAX_PROCESSOR_CSTATE}"
-	)
-	printf '=== [hadal] Linux Host Setup (mode=%s, power=%s, ple=%s, 1G-pages=%s, isolcpus=%s) ===\n' \
-		"$([[ ${APPLY} -eq 1 ]] && echo apply || echo check)" "${POWER_LIMIT_W:-vbios-max}" "${PLE_FORMAT}" "${HUGEPAGES_1G}" "${ISOLCPUS}"
-
-	configure_grub; check_cmdline; configure_modprobe; check_gpu_unlock; check_hugepages; check_and_tune_gpus
+	plan_kernel_parameters "${TUNER}"
+	configure_grub; check_cmdline; configure_modprobe; check_gpu_unlock
+	timeout 45 "${TUNER}" host || die 1 "Host readiness check failed. Verify live GPU topology and both node 0 page pools after reboot."
+	check_and_tune_gpus
 	if ((FAILURES > 0)); then
 		printf '\n[hadal] Host check completed with %d failure(s).\n' "${FAILURES}" >&2
 		exit 1

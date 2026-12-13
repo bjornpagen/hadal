@@ -30,8 +30,6 @@ namespace engine::engine {
 
 /** Explicit runtime configuration supplied by the caller; carries zero hidden library defaults. */
 export struct RuntimeConfig {
-	hugepage::AllocationPolicy ple_policy;
-	hugepage::AllocationPolicy host_slab_policy;
 	spec::SamConfig sam_config;
 	std::chrono::milliseconds step_deadline;
 };
@@ -46,7 +44,7 @@ export struct SpecHistogram {
 	[[nodiscard]] constexpr auto operator==(SpecHistogram const&) const -> bool = default;
 };
 
-/** Immutable runtime telemetry snapshot for `GET /status` and diagnostics. */
+/** Synchronous request diagnostics. */
 export struct RuntimeStatus {
 	model::WeightTier weight_tier;
 	model::DenseFormat dense_format;
@@ -155,9 +153,9 @@ static_assert(kv::Device<KvCollector>);
 	if (!probed) {
 		return std::unexpected(from_device_error(probed.error()));
 	}
-	if (probed->driver_version < required_cuda_driver_version) {
+	if (probed->driver_version < driver::required_cuda_driver_version) {
 		return refuse(EngineFault::WrongMachine,
-		              std::format("CUDA driver {} is older than required {}", probed->driver_version, required_cuda_driver_version));
+		              std::format("CUDA driver {} is older than required {}", probed->driver_version, driver::required_cuda_driver_version));
 	}
 	if (probed->cards.size() != model::cards) {
 		return refuse(EngineFault::WrongMachine,
@@ -168,6 +166,10 @@ static_assert(kv::Device<KvCollector>);
 	constexpr auto expected_sms = core::narrow<int>(model::sm86_sms);
 	auto const required_vram = vmm_slab_bytes(budget);
 	for (auto const& card : probed->cards) {
+		// A remote root would route the full snapshot over the socket interconnect. Unknown locality is also refused.
+		if (card.host_numa != 0) {
+			return refuse(EngineFault::WrongMachine, std::format("GPU {} reports host NUMA node {}, expected 0", card.ordinal, card.host_numa));
+		}
 		auto const cc = (card.compute_major * 10) + card.compute_minor;
 		if (cc != expected_sm) {
 			return refuse(EngineFault::WrongMachine,
@@ -200,7 +202,7 @@ static_assert(kv::Device<KvCollector>);
 		return std::unexpected(from_device_error(mgmt.error()));
 	}
 	auto const verify_links = [&](driver::CardFacts const& local, driver::CardFacts const& remote) -> core::Result<void, EngineError> {
-		for (auto link = std::uint32_t{0}; link < nvlink_links_per_card; ++link) {
+		for (auto link = std::uint32_t{0}; link < driver::nvlink_links_per_card; ++link) {
 			auto const reading = mgmt->link(local.pci, link);
 			if (!reading) {
 				return std::unexpected(from_device_error(reading.error()));
@@ -218,7 +220,6 @@ static_assert(kv::Device<KvCollector>);
 	return std::pair{std::move(*mgmt), std::array{c0, c1}};
 }
 
-template<kv::Geometry G>
 [[nodiscard]] auto bring_up_hardware(driver::Driver const& drv, RuntimeConfig const& config, model::VramBudget const& budget,
                                      BakedBundle& bundle) -> core::Result<DeviceHardware, EngineError> {
 	auto verified = verify_machine(drv, budget);
@@ -273,27 +274,28 @@ template<kv::Geometry G>
 	auto workspace_slabs = acquire([&](std::size_t c) { return contexts[c].allocate_vmm(model::workspace_bytes, contexts[1 - c]); });
 	if (!workspace_slabs) { return std::unexpected(workspace_slabs.error()); }
 
-	auto host_embed = contexts[0].allocate_mapped_slab(bundle.embed_bytes().size(), config.host_slab_policy);
-	if (!host_embed) { return std::unexpected(from_device_error(host_embed.error())); }
-	auto host_df2_pred = contexts[0].allocate_mapped_slab(bundle.df2_pred_codebook_bytes().size(), config.host_slab_policy);
-	if (!host_df2_pred) { return std::unexpected(from_device_error(host_df2_pred.error())); }
-
-	auto const ple_fmt = bundle.ple_format();
-	auto const ple_stage_bytes = model::prefill_max_chunk_tokens * ple::token_bytes(ple_fmt);
-	auto ple_slab = contexts[0].allocate_mapped_slab(ple_stage_bytes, config.ple_policy);
-	if (!ple_slab) { return std::unexpected(from_device_error(ple_slab.error())); }
-
-	constexpr auto kv_layout = make_kv_pool_layout<G>();
-	auto host_dma = contexts[0].allocate_mapped_slab(kv_layout.host_dma_total_bytes, config.host_slab_policy);
+	constexpr auto pinned = [](hugepage::PageSize size) {
+		return hugepage::AllocationPolicy{.page_size = size, .numa = hugepage::NumaPolicy::Node0, .lock = hugepage::MemoryLock::LockAll};
+	};
+	constexpr auto aux = pinned(hugepage::PageSize::Size2MiB);
+	static_assert(kv::host_ple_bytes == model::prefill_max_chunk_tokens * ple::token_bytes(ple::PleFormat::Fp8E4m3));
+	static_assert(model::divide_up(sizeof(HostControls), hugepage::page_bytes) == kv::host_control_pages);
+	static_assert(model::divide_up(sizeof(qwen4_mega::StepResults), hugepage::page_bytes) == kv::host_result_pages);
+	auto host_dma = contexts[0].allocate_mapped_slab(kv::host_dma_bytes, pinned(hugepage::PageSize::Size1GiB));
 	if (!host_dma) { return std::unexpected(from_device_error(host_dma.error())); }
-	auto host_ctrl = contexts[0].allocate_mapped<HostControls, 1>(config.host_slab_policy);
+	auto host_embed = contexts[0].allocate_mapped_slab(model::embed_host_bytes, aux);
+	if (!host_embed) { return std::unexpected(from_device_error(host_embed.error())); }
+	auto host_df2_pred = contexts[0].allocate_mapped_slab(kv::host_pred_bytes, aux);
+	if (!host_df2_pred) { return std::unexpected(from_device_error(host_df2_pred.error())); }
+	auto ple_slab = contexts[0].allocate_mapped_slab(kv::host_ple_bytes, aux);
+	if (!ple_slab) { return std::unexpected(from_device_error(ple_slab.error())); }
+	auto host_ctrl = contexts[0].allocate_mapped<HostControls, 1>(aux);
 	if (!host_ctrl) { return std::unexpected(from_device_error(host_ctrl.error())); }
-
-	auto results = contexts[0].allocate_mapped<qwen4_mega::StepResults, 1>(config.host_slab_policy);
+	auto results = contexts[0].allocate_mapped<qwen4_mega::StepResults, 1>(aux);
 	if (!results) { return std::unexpected(from_device_error(results.error())); }
 
 	// Startup owns the first window of the empty KV spill slab until both transfers complete.
-	static_assert(kv_layout.host_dma_total_bytes >= weight_upload_chunk_bytes);
+	static_assert(kv::host_dma_bytes >= weight_upload_chunk_bytes);
 	auto weight_tables = upload_bundle_weights(bundle, contexts, *transfer_streams, *completions, *weights_slabs, *state_slabs,
 	                                           *workspace_slabs, *host_embed, *host_df2_pred, *host_dma,
 	                                           std::max(config.step_deadline, std::chrono::milliseconds{30000}));
@@ -321,7 +323,6 @@ template<kv::Geometry G>
 	    .host_control_slab = std::move(*host_ctrl),
 	    .step_results = std::move(*results),
 	    .weight_tables = std::move(*weight_tables),
-	    .kv_layout = kv_layout,
 	    .ple_weight_scale = bundle.ple_weight_scale(),
 	};
 }
@@ -355,7 +356,7 @@ public:
 		if (!drv) {
 			return std::unexpected(from_device_error(drv.error()));
 		}
-		auto hw = bring_up_hardware<G>(*drv, config, model::tier_a_budget, bundle);
+		auto hw = bring_up_hardware(*drv, config, model::tier_a_budget, bundle);
 		if (!hw) {
 			return std::unexpected(hw.error());
 		}
@@ -423,23 +424,16 @@ public:
 		auto outputs = std::vector<RequestOutput>{};
 		auto all_events = std::move(planned.events);
 
-		record_kv_op_telemetry(pre_ops.ops);
 		for (auto const& ev : all_events) {
 			if (auto const admitted = core::alternative<sched::Admitted>(ev)) {
-				if (admitted->cached > 0) {
-					prefix_cache_hits_ += 1;
-				} else {
-					prefix_cache_misses_ += 1;
-				}
+				(admitted->cached > 0 ? prefix_cache_hits_ : prefix_cache_misses_) += 1;
 			} else if (auto const finished = core::alternative<sched::Finished>(ev)) {
 				emit_finished(*finished, outputs);
 			}
 		}
 
 		// A restored slot's draft ring must be in place before selecting proposals.
-		if (!pre_ops.ops.empty()) {
-			if (auto const applied = backend_.apply_kv(*hardware_, pre_ops.ops); !applied) { return std::unexpected(applied.error()); }
-		}
+		if (auto applied = apply_kv(pre_ops.ops); !applied) { return std::unexpected(std::move(applied.error())); }
 		if (!planned.cycle) {
 			return StepOutcome{.progress = StepProgress::Idle, .outputs = std::move(outputs), .events = std::move(all_events)};
 		}
@@ -522,12 +516,7 @@ public:
 		                                         : sched::Done{pre_out.value().done};
 		auto post_ops = KvCollector{};
 		auto settled_events = scheduler_->settle(post_ops, done);
-		record_kv_op_telemetry(post_ops.ops);
-		if (!post_ops.ops.empty()) {
-			if (auto const applied = backend_.apply_kv(*hardware_, post_ops.ops); !applied) {
-				return std::unexpected(applied.error());
-			}
-		}
+		if (auto applied = apply_kv(post_ops.ops); !applied) { return std::unexpected(std::move(applied.error())); }
 
 		auto const scores_for = [&](sched::RequestHandle request) -> std::span<RowScores const> {
 			if (prefill_request == request && pre_out && pre_out->scores) { return {&pre_out->scores.value(), 1}; }
@@ -608,9 +597,6 @@ public:
 	/** Returns an immutable telemetry snapshot of this runtime. */
 	[[nodiscard]] auto status() const -> RuntimeStatus {
 		auto const facts = scheduler_->facts();
-		auto const active = core::narrow<std::size_t>(std::ranges::count_if(facts.slots, [](auto const& slot) {
-			return !std::holds_alternative<sched::Vacant>(slot);
-		}));
 		auto const& host_slab = scheduler_->cache().host_slab();
 		return RuntimeStatus{
 		    .weight_tier = bundle_.weight_tier(),
@@ -618,7 +604,7 @@ public:
 		    .kv_format = bundle_.kv_format(),
 		    .dflash2_mode = bundle_.dflash2_mode(),
 		    .loaded_kernels_per_card = verified_kernels_per_card,
-		    .active_streams = active,
+		    .active_streams = slots_.size() - facts.queued,
 		    .queued_requests = facts.queued,
 		    .vram_blocks_total = facts.pool.blocks,
 		    .vram_blocks_used = facts.pool.used_blocks,
@@ -626,14 +612,14 @@ public:
 		    .vram_blocks_free = scheduler_->pool().free_blocks(),
 		    .host_slab_parked = host_slab.live_count(),
 		    .host_slab_capacity = host_slab.capacity(),
-		    .host_slab_parks_total = host_slab_parks_total_,
-		    .host_slab_restores_total = host_slab_restores_total_,
+		    .host_slab_parks_total = parked_.count,
+		    .host_slab_restores_total = restored_.count,
 		    .cumulative_cycles = facts.counters.cycles,
 		    .cumulative_drafted_tokens = facts.counters.drafted_tokens,
 		    .cumulative_accepted_tokens = facts.counters.accepted_tokens,
 		    .prefix_cache_hits = prefix_cache_hits_,
 		    .prefix_cache_misses = prefix_cache_misses_,
-		    .prefix_cache_host_hits = prefix_cache_host_hits_,
+		    .prefix_cache_host_hits = restored_.count,
 		    .spec_histogram = spec_histogram_,
 		};
 	}
@@ -641,32 +627,19 @@ public:
 	/** Projects scheduler state into an `openai::Snapshot` for `GET /status`. */
 	[[nodiscard]] auto openai_snapshot() const -> openai::Snapshot {
 		auto const facts = scheduler_->facts();
-		auto snap = openai::Snapshot{.slots = {}, .queued = facts.queued, .pool = facts.pool, .counters = facts.counters};
-		auto const tag_of = [this](sched::RequestHandle handle) -> std::string {
-			auto const found = slots_.find(handle.bits);
-			return found != slots_.end() ? found->second.tag : std::string{"unknown"};
-		};
-		for (auto idx = std::size_t{0}; idx < model::slots; ++idx) {
-			snap.slots[idx] = core::match(
-			    facts.slots[idx],
-			    [&](sched::Prefilling const& p) -> openai::SlotView<std::string> {
-				    return openai::Prefilling<std::string>{
-				        .tag = tag_of(p.request),
-				        .prompt_tokens = p.prompt_tokens,
-				        .cached_tokens = p.cached_tokens,
-				        .prefilled_tokens = p.prefilled_tokens,
-				    };
-			    },
-			    [&](sched::Decoding const& d) -> openai::SlotView<std::string> {
-				    return openai::Decoding<std::string>{
-				        .tag = tag_of(d.request),
-				        .prompt_tokens = d.prompt_tokens,
-				        .cached_tokens = d.cached_tokens,
-				        .generated_tokens = d.generated_tokens,
-				    };
-			    },
-			    [](sched::Vacant const&) -> openai::SlotView<std::string> { return openai::Vacant{}; },
-			    [](sched::Finishing const&) -> openai::SlotView<std::string> { return openai::Vacant{}; });
+		auto const& cache = scheduler_->cache();
+		auto const& slab = cache.host_slab();
+		auto snap = openai::Snapshot{.slots = {}, .queued = facts.queued, .pool = facts.pool, .counters = facts.counters,
+		    .host = {.blocks = kv::host_dma_blocks, .used_blocks = slab.used_blocks(), .snapshots = slab.live_count(),
+		             .capacity = slab.capacity(), .evictions = cache.host_evictions(), .parked = parked_, .restored = restored_}};
+		for (auto [out, slot] : std::views::zip(snap.slots, facts.slots)) {
+			if (auto p = core::alternative<sched::Prefilling>(slot)) {
+				out = openai::Prefilling<std::string>{.tag = slots_.at(p->request.bits).tag, .prompt_tokens = p->prompt_tokens,
+				                                       .cached_tokens = p->cached_tokens, .prefilled_tokens = p->prefilled_tokens};
+			} else if (auto d = core::alternative<sched::Decoding>(slot)) {
+				out = openai::Decoding<std::string>{.tag = slots_.at(d->request.bits).tag, .prompt_tokens = d->prompt_tokens,
+				                                     .cached_tokens = d->cached_tokens, .generated_tokens = d->generated_tokens};
+			}
 		}
 		return snap;
 	}
@@ -690,15 +663,19 @@ private:
 	      grammar_vocab_{std::move(vocab)},
 	      scheduler_{std::make_unique<SchedulerType>(bundle_.kv_format())} {}
 
-	auto record_kv_op_telemetry(std::span<kv::Command const> ops) -> void {
+	[[nodiscard]] auto apply_kv(std::span<kv::Command const> ops) -> core::Result<void, EngineError> {
+		auto applied = backend_.apply_kv(*hardware_, ops);
+		if (!applied) { return applied; }
+		// Account completed payload across both ranks, excluding padding and incomplete index groups.
+		auto const record = [](openai::HostTransfer& total, kv::SnapshotState state) {
+			total.count += 1;
+			total.bytes += model::cards * state.total_bytes_per_card();
+		};
 		for (auto const& op : ops) {
-			if (std::holds_alternative<kv::ParkSnapshot>(op)) {
-				host_slab_parks_total_ += 1;
-			} else if (std::holds_alternative<kv::RestoreSnapshot>(op)) {
-				host_slab_restores_total_ += 1;
-				prefix_cache_host_hits_ += 1;
-			}
+			if (auto const parked = core::alternative<kv::ParkSnapshot>(op)) { record(parked_, parked->state); }
+			else if (auto const restored = core::alternative<kv::RestoreSnapshot>(op)) { record(restored_, restored->state); }
 		}
+		return applied;
 	}
 
 	auto record_spec_source(spec::DraftSource source) -> void {
@@ -870,11 +847,9 @@ private:
 	grammar::Vocabulary grammar_vocab_;
 	std::unique_ptr<SchedulerType> scheduler_;
 	std::unordered_map<std::uint64_t, SlotExecution> slots_;
-	std::uint64_t host_slab_parks_total_ = 0;
-	std::uint64_t host_slab_restores_total_ = 0;
+	openai::HostTransfer parked_{}, restored_{};
 	std::uint64_t prefix_cache_hits_ = 0;
 	std::uint64_t prefix_cache_misses_ = 0;
-	std::uint64_t prefix_cache_host_hits_ = 0;
 	SpecHistogram spec_histogram_{.suffix_wide = 0, .grammar_jump_forward = 0, .dflash2 = 0, .no_draft = 0};
 };
 

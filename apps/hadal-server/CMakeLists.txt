@@ -5,7 +5,6 @@ target_link_libraries(hadal-server PRIVATE
 	engine_cli
 	engine_core
 	engine_engine
-	engine_hugepage
 	engine_model
 	engine_net
 	engine_openai

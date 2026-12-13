@@ -5,19 +5,10 @@ import std;
 import engine.bake;
 import engine.cli;
 import engine.core;
-import engine.hugepage;
 import engine.model;
 import :cli;
 
 namespace engine::bake_app {
-
-// @limitKind published; SI decimal GB divisor matching `linux/tune/setup_host.sh` conservative 1 GiB hugepage floors
-export inline constexpr std::size_t decimal_gb_bytes = 1'000'000'000;
-export inline constexpr std::size_t min_hugepages_1g_bf16 =
-    model::divide_up(model::ple_host_bytes_bf16, decimal_gb_bytes) + model::divide_up(model::embed_host_bytes, decimal_gb_bytes);
-export inline constexpr std::size_t min_hugepages_1g_fp8 =
-    model::divide_up(model::ple_host_bytes_fp8, decimal_gb_bytes) + model::divide_up(model::embed_host_bytes, decimal_gb_bytes);
-static_assert(min_hugepages_1g_bf16 == 43 && min_hugepages_1g_fp8 == 23);
 
 export enum class ContextFit : std::uint8_t { Fits1M, Below1M };
 
@@ -37,8 +28,6 @@ export struct PlanReport {
 	ContextFit context_fit;
 	std::size_t ple_host_bytes;
 	std::size_t embed_host_bytes;
-	std::size_t ple_exact_1gib_pages;
-	std::size_t min_1gib_hugepages;
 };
 
 /** Computes the complete offline TP2 shard plan and VRAM/host-RAM report with zero checkpoint I/O. */
@@ -62,8 +51,6 @@ export [[nodiscard]] auto build_plan(PlanOptions const& options) -> core::Result
 	    .split_cols_tensors = count_of(bake::Placement::SplitCols), .split_gdn_qkv_tensors = count_of(bake::Placement::SplitGdnQkv),
 	    .vram = budget, .context_fit = budget.max_kv_tokens >= model::max_positions ? ContextFit::Fits1M : ContextFit::Below1M,
 	    .ple_host_bytes = ple_bytes, .embed_host_bytes = model::embed_host_bytes,
-	    .ple_exact_1gib_pages = model::divide_up(ple_bytes, hugepage::page_bytes_1gib),
-	    .min_1gib_hugepages = bf16_ple ? min_hugepages_1g_bf16 : min_hugepages_1g_fp8,
 	};
 }
 
@@ -97,7 +84,7 @@ export [[nodiscard]] auto format_plan_report(PlanReport const& r) -> std::string
 	    "  Image Inventory:    {}\n\n"
 	    "TP2 Checkpoint Inventory (from engine.bake::expected_inventory):\n"
 	    "  Total Checkpoint:   {} tensors\n"
-	    "  Host-Pinned RAM:    {} tensors (embed_tokens + Layer-2 PLE table)\n"
+	    "  Host Image:         {} tensors\n"
 	    "  Per-Card Source:    {} tensors (replicated={}, split_rows={}, split_cols={}, split_gdn_qkv={})\n"
 	    "  Per-Card QW4I:      {} baked entries (128 B aligned, SHA-256 verified)\n\n"
 	    "Per-Card VRAM Breakdown (24.00 GiB physical / 2 MiB VMM pages, {} live slots):\n"
@@ -110,11 +97,10 @@ export [[nodiscard]] auto format_plan_report(PlanReport const& r) -> std::string
 	    "  Full 1M KV+Idx:     {:>10}  (per card)\n"
 	    "  Headroom @ 1M:      {:>10}  (per card)\n"
 	    "  1M Context Fit:     {}\n"
-	    "  Prefix Snapshots:   {} parked slots ({} blocks/snapshot)\n\n"
-	    "Host NUMA Node-0 RAM & 1 GiB Hugepage Requirements:\n"
-	    "  PLE Table ({}):   {:>10}  ({} bytes; {} exact 1 GiB pages)\n"
-	    "  embed_tokens (BF16):{:>10}  ({} bytes)\n"
-	    "  1 GiB Page Floor:   {} x 1 GiB hugepages (BF16 floor={}, FP8 floor={}; matches setup_host.sh)\n",
+	    "  GPU checkpoints:    {} state records ({} blocks each)\n\n"
+	    "Host image storage (see hadal-tune budget --pages for serving reservations)\n"
+	    "  PLE table ({}):     {:>10}  ({} file-backed bytes)\n"
+	    "  embed_tokens (BF16):{:>10}  ({} bytes)\n",
 	    tier_labels.name(r.options.tier), dense_labels.name(r.options.dense), kv_labels.name(r.options.kv), draft_labels.name(r.options.drafts),
 	    r.checkpoint_tensors, r.host_pinned_tensors, r.card_source_tensors, r.replicated_tensors, r.split_rows_tensors, r.split_cols_tensors,
 	    r.split_gdn_qkv_tensors, r.card_baked_entries, model::slots, cli::format_gib(weights), weights, cli::format_gib(r.vram.routed_experts),
@@ -125,8 +111,7 @@ export [[nodiscard]] auto format_plan_report(PlanReport const& r) -> std::string
 	    cli::format_gib(r.vram.full_context_bytes), cli::format_gib(r.vram.headroom_at_1m),
 	    r.context_fit == ContextFit::Fits1M ? "PASS (fits full 1,048,576 tokens)" : "BELOW 1M (partial context window)",
 	    r.vram.snapshot_capacity, r.vram.snapshot_blocks, r.options.ple == bake::PleFormat::Bf16 ? "BF16" : "FP8 E4M3",
-	    cli::format_gib(r.ple_host_bytes), r.ple_host_bytes, r.ple_exact_1gib_pages, cli::format_gib(r.embed_host_bytes), r.embed_host_bytes,
-	    r.min_1gib_hugepages, min_hugepages_1g_bf16, min_hugepages_1g_fp8);
+	    cli::format_gib(r.ple_host_bytes), r.ple_host_bytes, cli::format_gib(r.embed_host_bytes), r.embed_host_bytes);
 }
 
 }

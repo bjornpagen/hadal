@@ -4,6 +4,7 @@ export module engine.kv:geometry;
 import std;
 import engine.core;
 import engine.handle;
+import engine.hugepage;
 import engine.model;
 
 namespace engine::kv {
@@ -11,10 +12,20 @@ namespace engine::kv {
 export using handle::generation_bits_for;
 export using model::Count;
 
-// @limitKind provisional
-// @guards Pinned host-RAM LRU slab slot count for parked 4-state snapshots on >= 128 GiB DDR4 dual-EPYC host.
-// @measure Measure warm TTFT hit rate and 1 GiB/2 MiB hugetlbfs footprint across coding-agent multi-turn traces on Linux.
-export inline constexpr Count model_host_slab_capacity = 256;
+// Both PCIe roots are on socket 0. Leave 64 GiB local for the file-backed PLE table, staging and the OS.
+export inline constexpr Count host_snapshot_pages_1g = 192;
+constexpr Count host_reservation = host_snapshot_pages_1g * hugepage::page_bytes_1gib;
+constexpr Count paired_bytes = model::cards * model::kv_block_bytes;
+export inline constexpr Count host_dma_blocks = host_reservation / paired_bytes;
+export inline constexpr Count host_dma_bytes = host_dma_blocks * paired_bytes;
+export inline constexpr Count host_ple_bytes = model::prefill_max_chunk_tokens * model::hidden;
+export inline constexpr Count host_pred_bytes = model::vocab * model::df2_sel_rank * 2;
+export inline constexpr Count host_control_pages = 2, host_result_pages = 1;
+export inline constexpr Count host_aux_pages_2m = model::divide_up(model::embed_host_bytes, hugepage::page_bytes) +
+    model::divide_up(host_pred_bytes, hugepage::page_bytes) + model::divide_up(host_ple_bytes, hugepage::page_bytes) +
+    host_control_pages + host_result_pages;
+static_assert(host_dma_bytes <= host_reservation && host_reservation - host_dma_bytes < paired_bytes);
+static_assert(model::divide_up(host_dma_bytes, hugepage::page_bytes_1gib) == host_snapshot_pages_1g);
 
 export struct Geometry {
 	Count block_tokens;
@@ -22,7 +33,7 @@ export struct Geometry {
 	Count table_blocks;
 	Count snapshot_blocks;
 	Count snapshot_capacity;
-	Count host_slab_capacity = model_host_slab_capacity;
+	Count host_slab_capacity = 256;
 
 	[[nodiscard]] constexpr auto operator==(Geometry const&) const -> bool = default;
 };
@@ -37,15 +48,6 @@ export [[nodiscard]] constexpr auto sound(Geometry g) -> bool {
 
 export [[nodiscard]] constexpr auto table_positions(Geometry g) -> Count { return g.table_blocks * g.block_tokens; }
 
-// One independent prefix per live slot can cover the entire device pool. Each also has its own recurrent state.
-export [[nodiscard]] consteval auto host_dma_blocks(Geometry g) -> Count {
-	return g.pool_blocks + std::min(model::slots, g.host_slab_capacity) * g.snapshot_blocks;
-}
-
-export [[nodiscard]] consteval auto host_dma_bytes(Geometry g) -> Count {
-	return model::cards * host_dma_blocks(g) * model::tier_a_budget.kv_block_bytes;
-}
-
 export [[nodiscard]] constexpr auto geometry_for(model::VramBudget const& budget) -> Geometry {
 	return {.block_tokens = model::kv_block_tokens,
 	        .pool_blocks = budget.pool_blocks,
@@ -57,12 +59,12 @@ export [[nodiscard]] constexpr auto geometry_for(model::VramBudget const& budget
 export inline constexpr auto model_geometry = geometry_for(model::tier_a_budget);
 
 static_assert(sound(model_geometry) && table_positions(model_geometry) >= model::max_positions);
-static_assert(host_dma_blocks(model_geometry) >= model_geometry.table_blocks + model_geometry.snapshot_blocks);
-static_assert(model_geometry.host_slab_capacity >= model::slots);
-static_assert(host_dma_blocks(model_geometry) >= model_geometry.pool_blocks + model::slots * model_geometry.snapshot_blocks);
+// A protected restore can coexist with a full-depth checkpoint for every execution slot.
+static_assert(model_geometry.host_slab_capacity > model::slots);
+static_assert(host_dma_blocks >= (model::slots + 1) * (model_geometry.table_blocks + model_geometry.snapshot_blocks));
 
 export using BlockIndex = std::uint32_t;
-export using HostSlotIndex = std::uint32_t;
+export using HostBlockIndex = std::uint32_t;
 
 export struct BlockHandle {
 	std::uint64_t bits;

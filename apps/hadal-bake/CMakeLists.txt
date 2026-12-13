@@ -16,7 +16,6 @@ target_link_libraries(engine_bake_app PUBLIC
 	engine_sha256
 	engine_file
 	engine_file_write
-	engine_hugepage
 	engine_thread_pool
 )
 

@@ -184,6 +184,7 @@ export struct Counters {
 	std::uint64_t prefill_tokens;
 	std::uint64_t preemptions;
 	std::uint64_t snapshots_refused;
+	std::uint64_t replayed_tokens = 0;
 	[[nodiscard]] constexpr auto operator==(Counters const&) const -> bool = default;
 };
 

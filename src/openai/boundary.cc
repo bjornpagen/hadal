@@ -58,12 +58,24 @@ struct Decoding {
 
 export template<class Tag> using SlotView = std::variant<Vacant, Prefilling<Tag>, Decoding<Tag>>;
 
+export struct HostTransfer {
+	std::uint64_t count, bytes;
+	[[nodiscard]] constexpr auto operator==(HostTransfer const&) const -> bool = default;
+};
+
+export struct HostCache {
+	std::uint64_t blocks, used_blocks, snapshots, capacity, evictions;
+	HostTransfer parked, restored;
+	[[nodiscard]] constexpr auto operator==(HostCache const&) const -> bool = default;
+};
+
 export template<class Tag>
 struct SnapshotView {
 	std::array<SlotView<Tag>, model::slots> slots;
 	std::uint64_t queued;
 	sched::PoolFacts pool;
 	sched::Counters counters;
+	HostCache host{};
 	[[nodiscard]] auto operator==(SnapshotView const&) const -> bool = default;
 };
 

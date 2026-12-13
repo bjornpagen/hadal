@@ -89,12 +89,20 @@ export [[nodiscard]] auto status_body(std::optional<Snapshot> const& snapshot) -
 					p.integer("used_blocks", snapshot->pool.used_blocks);
 					p.integer("cached_blocks", snapshot->pool.cached_blocks);
 				});
+				auto const& h = snapshot->host;
+				engine.object("host_cache", [&h](json::Members<O>& w) {
+					w.integer("blocks", h.blocks); w.integer("used_blocks", h.used_blocks);
+					w.integer("snapshots", h.snapshots); w.integer("capacity", h.capacity);
+					w.integer("evictions", h.evictions);
+					w.integer("parks", h.parked.count); w.integer("parked_bytes", h.parked.bytes);
+					w.integer("restores", h.restored.count); w.integer("restored_bytes", h.restored.bytes);
+				});
 				auto const& c = snapshot->counters;
 				engine.object("counters", [&c](json::Members<O>& w) {
 					w.integer("cycles", c.cycles); w.integer("drafted_tokens", c.drafted_tokens);
 					w.integer("accepted_tokens", c.accepted_tokens); w.integer("prefill_chunks", c.prefill_chunks);
 					w.integer("prefill_tokens", c.prefill_tokens); w.integer("preemptions", c.preemptions);
-					w.integer("snapshots_refused", c.snapshots_refused);
+					w.integer("snapshots_refused", c.snapshots_refused); w.integer("replayed_tokens", c.replayed_tokens);
 				});
 			});
 		});

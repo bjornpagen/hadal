@@ -8,6 +8,9 @@ import :error;
 
 namespace engine::driver {
 
+export inline constexpr int required_cuda_driver_version = 13030;
+export inline constexpr std::uint32_t nvlink_links_per_card = 4;
+
 export struct CardFacts {
 	CUdevice ordinal;
 	int compute_major;
@@ -15,6 +18,7 @@ export struct CardFacts {
 	int sm_count;
 	std::uint64_t memory_bytes;
 	PciAddress pci;
+	int host_numa;
 
 	[[nodiscard]] constexpr auto operator==(CardFacts const&) const -> bool = default;
 };
@@ -59,7 +63,7 @@ template<Attribute... Which>
 		return std::unexpected(got.error());
 	}
 	return attributes<Attribute::ComputeCapabilityMajor, Attribute::ComputeCapabilityMinor, Attribute::MultiprocessorCount,
-	                  Attribute::PciDomainId, Attribute::PciBusId, Attribute::PciDeviceId>(api, device)
+	                  Attribute::PciDomainId, Attribute::PciBusId, Attribute::PciDeviceId, Attribute::HostNumaId>(api, device)
 	    .transform([&](auto const& a) {
 		    return CardFacts{
 		        .ordinal = device,
@@ -70,6 +74,7 @@ template<Attribute... Which>
 		        .pci = {.domain = core::narrow<std::uint32_t>(a[3]),
 		                .bus = core::narrow<std::uint32_t>(a[4]),
 		                .device = core::narrow<std::uint32_t>(a[5])},
+		        .host_numa = a[6],
 		    };
 	    });
 }

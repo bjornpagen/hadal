@@ -34,6 +34,7 @@ struct Request {
 	Count draft_depth;
 	Count limit;
 	std::optional<Count> parked;
+	Count replay_until;
 	std::optional<Count> cached;
 	std::uint64_t arrival;
 	std::optional<std::uint64_t> admitted;
@@ -108,6 +109,7 @@ public:
 		    .draft_depth = VerifyRows - 1,
 		    .limit = limit,
 		    .parked = std::nullopt,
+		    .replay_until = 0,
 		    .cached = std::nullopt,
 		    .arrival = ++arrivals_,
 		    .admitted = std::nullopt,
@@ -259,41 +261,40 @@ private:
 	}
 
 	template<kv::Device D>
-	[[nodiscard]] auto vacate(D& device, kv::Slot slot) -> std::optional<Count> {
-		auto const occ = slots_[slot.index()];
+	[[nodiscard]] auto vacate(D& device, kv::Slot slot) -> RequestHandle {
+		auto const occ = std::exchange(slots_[slot.index()], Idle{});
 		auto const read = read_of(occ);
 		auto const handle = occupant(occ);
 		core::invariant(handle.has_value());
-		auto const& req = requests_.get(*handle);
-		slots_[slot.index()] = Idle{};
+		auto& req = requests_.get(*handle);
+		// Repeated pauses can interrupt replay. Only the latest successful save is returnable on cancellation.
+		req.replay_until = std::max(req.replay_until, read);
+		req.parked.reset();
 		if (read == 0) {
 			cache_->abandon(*pool_, slot);
-			return std::nullopt;
-		}
-		if (!cache_->close(device, *pool_, slot, std::span{req.context}.first(read))) {
+		} else if (cache_->close(device, *pool_, slot, std::span{req.context}.first(read))) {
+			req.parked = read;
+		} else {
 			counters_.snapshots_refused += 1;
-			return std::nullopt;
 		}
-		return read;
+		return *handle;
 	}
 
 	[[nodiscard]] static auto usage(Request const& req) -> Usage {
 		return {.prompt_tokens = req.prompt_tokens, .cached_tokens = req.cached.value_or(0), .generated_tokens = generated(req)};
 	}
 
-	[[nodiscard]] static auto cancelled(Request const& req, std::optional<Count> cached) -> Ending {
-		if (!cached) {
+	[[nodiscard]] static auto cancelled(Request const& req) -> Ending {
+		if (!req.parked) {
 			return Cancelled{.state = Dropped{}};
 		}
-		return Cancelled{.state = Kept{.sequence = {req.context.begin(), req.context.begin() + core::narrow<std::ptrdiff_t>(*cached)}}};
+		return Cancelled{.state = Kept{.sequence = {req.context.begin(), req.context.begin() + core::narrow<std::ptrdiff_t>(*req.parked)}}};
 	}
 
 	template<kv::Device D>
 	auto finish(D& device, kv::Slot slot, Reason reason, std::vector<Event>& events) -> void {
-		auto const handle = occupant(slots_[slot.index()]);
-		core::invariant(handle.has_value());
-		auto const cached = vacate(device, slot);
-		auto& req = requests_.get(*handle);
+		auto const handle = vacate(device, slot);
+		auto& req = requests_.get(handle);
 		auto const counts = usage(req);
 		auto ending = [&] -> Ending {
 			switch (reason) {
@@ -302,12 +303,12 @@ private:
 			case Reason::Length:
 				return Truncated{.sequence = std::move(req.context)};
 			case Reason::Cancelled:
-				return cancelled(req, cached);
+				return cancelled(req);
 			}
 			std::unreachable();
 		}();
-		events.emplace_back(Finished{.request = *handle, .ending = std::move(ending), .usage = counts});
-		requests_.release(*handle);
+		events.emplace_back(Finished{.request = handle, .ending = std::move(ending), .usage = counts});
+		requests_.release(handle);
 	}
 
 	template<kv::Device D>
@@ -322,7 +323,7 @@ private:
 			if (req.wanted == Wanted::Run) {
 				return false;
 			}
-			events.emplace_back(Finished{.request = handle, .ending = cancelled(req, req.parked), .usage = usage(req)});
+			events.emplace_back(Finished{.request = handle, .ending = cancelled(req), .usage = usage(req)});
 			requests_.release(handle);
 			return true;
 		});
@@ -385,13 +386,10 @@ private:
 
 	template<kv::Device D>
 	auto pause(D& device, kv::Slot slot, std::vector<Event>& events) -> void {
-		auto const handle = occupant(slots_[slot.index()]);
-		core::invariant(handle.has_value());
-		auto& req = requests_.get(*handle);
-		req.parked = vacate(device, slot);
-		queue_.push_front(*handle);
+		auto const handle = vacate(device, slot);
+		queue_.push_front(handle);
 		counters_.preemptions += 1;
-		events.emplace_back(Paused{.request = *handle});
+		events.emplace_back(Paused{.request = handle});
 	}
 
 	[[nodiscard]] auto select_chunk(Count decoding) const -> std::optional<Chunk> {
@@ -549,6 +547,8 @@ private:
 		counters_.prefill_tokens += chunk.tokens.size();
 		auto const read = chunk.from + chunk.tokens.size();
 		auto& req = requests_.get(chunk.request);
+		// Charge only settled overlap. An unconsumed anchor has no KV to replay.
+		counters_.replayed_tokens += std::clamp(req.replay_until, chunk.from, read) - chunk.from;
 		auto leaving = core::alternative<Leaving>(slots_[chunk.slot.index()]);
 		if (leaving) {
 			leaving->read = read;

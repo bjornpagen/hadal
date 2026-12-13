@@ -301,7 +301,7 @@ export [[nodiscard]] auto format_help() -> std::string {
 	    "Usage:\n  {0} plan [options]\n  {0} bake --input <hf-model-dir> --output <path.qw4i> [options]\n"
 	    "  {0} verify --image <path.qw4i> [--inventory <auto|core|mtp|all|manifest-only>]\n\n"
 	    "Subcommands:\n"
-	    "  plan    Print TP2 shard plan, per-card VRAM budget, 1M-context fit, and host 1 GiB PLE sizing.\n"
+	    "  plan    Print TP2 shard plan, per-card VRAM budget, 1M-context fit, and host image sizing.\n"
 	    "  bake    Validate safetensors, repack TP2 slices & MMA tiles, and commit SHA-256 \"QW4I\" files.\n"
 	    "  verify  Verify \"QW4I\" framing, 128 B alignment, Qwen4 inventory, and SHA-256 content digest.\n\n"
 	    "Common Options (plan / bake):\n"

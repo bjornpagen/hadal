@@ -63,7 +63,7 @@ export enum class Status : int {
 export enum class Attribute : int {
 	MultiprocessorCount = 16, PciBusId = 33, PciDeviceId = 34, PciDomainId = 50,
 	ComputeCapabilityMajor = 75, ComputeCapabilityMinor = 76,
-	MaxPersistingL2CacheSize = 108, MaxAccessPolicyWindowSize = 109,
+	MaxPersistingL2CacheSize = 108, MaxAccessPolicyWindowSize = 109, HostNumaId = 134,
 };
 
 export enum class PeerAttribute : int { PerformanceRank = 0x01, AccessSupported = 0x02, NativeAtomicSupported = 0x03 };

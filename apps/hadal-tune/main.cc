@@ -2,6 +2,7 @@
 import std;
 import engine.cli;
 import engine.core;
+import engine.kv;
 import engine.tune_app;
 
 namespace {
@@ -21,9 +22,18 @@ auto main(int argc, char** argv) -> int {
 	    *parsed,
 	    [](app::HelpRequested) { std::print("{}", app::format_help()); return 0; },
 	    [](app::VersionRequested) { std::print("{}", app::format_version()); return 0; },
-	    [](app::BudgetOptions const& o) {
-		    if (o.format == app::OutputFormat::Json) { std::println("{}", app::format_budget_json(app::compiled_budget)); }
-		    else { std::print("{}", app::format_budget_text(app::compiled_budget)); }
+	    [](app::SetupCommand action) {
+		    if (action == app::SetupCommand::PageCounts) {
+			    std::println("{} {}", engine::kv::host_snapshot_pages_1g, engine::kv::host_aux_pages_2m);
+			    return 0;
+		    }
+		    auto const [driver, pages] = app::probe_host();
+		    std::println("{}\n{}", driver.summary, pages.summary);
+		    return driver.status == app::CheckStatus::Pass && pages.status == app::CheckStatus::Pass ? 0 : 1;
+	    },
+	    [](app::BudgetOptions o) {
+		    if (o.format == app::OutputFormat::Json) { std::println("{}", app::format_budget_json()); }
+		    else { std::print("{}", app::format_budget_text()); }
 		    return 0;
 	    },
 	    [](app::CheckOptions const& o) {

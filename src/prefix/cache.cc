@@ -79,6 +79,7 @@ public:
 	[[nodiscard]] auto kv_format() const -> model::KvFormat { return kv_format_; }
 	[[nodiscard]] auto pending(Wait wait) const -> bool { return prefills_.pending(wait); }
 	[[nodiscard]] auto host_slab() const -> HostSlabType const& { return host_slab_; }
+	[[nodiscard]] auto host_evictions() const -> std::uint64_t { return host_evictions_; }
 	[[nodiscard]] auto nodes() const -> Count { return tree_.size(); }
 
 	/** Prefill must still read the last prompt token to sample a reply. */
@@ -108,21 +109,20 @@ public:
 	template<kv::Device D>
 	[[nodiscard]] auto restore(D& device, kv::BasicPool<G>& pool, kv::Slot slot, HostHit const& hit)
 	    -> core::Result<Count, kv::Exhausted> {
-		auto const host = host_slab_.get(hit.snapshot);
-		core::invariant(host.state == hit.state && host.state.positions == hit.length);
-		auto restored = pool.restore_snapshot(device, slot, host);
+		core::invariant(host_slab_.get(hit.snapshot).state == hit.state && hit.state.positions == hit.length);
+		auto restored = pool.restore_snapshot(device, slot, host_slab_.get(hit.snapshot));
 		while (!restored && evict_one(device, pool, hit.snapshot)) {
-			restored = pool.restore_snapshot(device, slot, host);
+			restored = pool.restore_snapshot(device, slot, host_slab_.get(hit.snapshot));
 		}
 		if (!restored) { return std::unexpected(restored.error()); }
 		// Cache promotion is optional. A live reader never owes the extra pages for a second copy of its state.
-		if (auto saved = pool.save_snapshot(device, slot, host.state)) {
+		if (auto saved = pool.save_snapshot(device, slot, hit.state)) {
 			auto const entry = extract_host_entry(hit.snapshot);
 			mount(pool, slot, entry.tokens, *saved, entry.mark);
 		} else {
 			host_slab_.touch(hit.snapshot);
 		}
-		return host.state.positions;
+		return hit.length;
 	}
 
 	auto announce(kv::Slot slot, std::span<Token const> prompt, Points const& points, Count from) -> void {
@@ -141,14 +141,20 @@ public:
 			return Insertion::Present;
 		}
 		auto saved = pool.save_snapshot(device, slot, state);
-		while (!saved) {
-			if (!evict_one(device, pool, std::nullopt)) {
-				return std::unexpected(saved.error());
-			}
+		while (!saved && evict_one(device, pool, std::nullopt)) {
 			saved = pool.save_snapshot(device, slot, state);
 		}
 		erase_host_sequence(sequence);
-		mount(pool, slot, sequence, *saved, mark);
+		// A prompt boundary can exhaust VRAM just as a suspended or finished sequence can.
+		if (saved) {
+			mount(pool, slot, sequence, *saved, mark);
+		} else {
+			auto const handle = reserve_host(state, std::nullopt);
+			if (!handle) { return std::unexpected(saved.error()); }
+			device.apply(kv::Command{kv::ParkSnapshot{.kv_blocks = pool.prefix_indices(slot, state), .source = slot,
+			                                         .host_pages = host_slab_.get(*handle).pages, .state = state}});
+			host_entries_.push_back({.tokens = {sequence.begin(), sequence.end()}, .handle = *handle, .mark = mark});
+		}
 		return Insertion::Saved;
 	}
 
@@ -156,17 +162,6 @@ public:
 	[[nodiscard]] auto close(D& device, kv::BasicPool<G>& pool, kv::Slot slot, std::span<Token const> sequence)
 	    -> core::Result<Insertion, kv::SnapshotRefused> {
 		auto kept = insert(device, pool, slot, sequence, SequenceEnd{});
-		// Under pressure the outgoing slot itself is the only complete state left on the device.
-		if (!kept) {
-			auto const state = kv::SnapshotState{.positions = sequence.size(), .kv_format = kv_format_};
-			erase_host_sequence(sequence);
-			if (auto handle = reserve_host(state, std::nullopt)) {
-				device.apply(kv::Command{kv::ParkSnapshot{.kv_blocks = pool.prefix_indices(slot, state), .source = slot,
-				                                         .host_slot = host_slab_.get(*handle).slot, .state = state}});
-				host_entries_.push_back({.tokens = {sequence.begin(), sequence.end()}, .handle = *handle, .mark = SequenceEnd{}});
-				kept = Insertion::Saved;
-			}
-		}
 		abandon(pool, slot);
 		return kept;
 	}
@@ -205,7 +200,7 @@ public:
 		auto views = std::vector<HostEntryView>{};
 		views.reserve(host_entries_.size());
 		for (auto const& each : host_entries_) {
-			auto const info = host_slab_.get(each.handle);
+			auto const& info = host_slab_.get(each.handle);
 			views.push_back({.tokens = each.tokens, .snapshot = each.handle, .state = info.state, .mark = each.mark, .stamp = info.stamp});
 		}
 		return views;
@@ -259,12 +254,11 @@ private:
 	[[nodiscard]] auto reserve_host(kv::SnapshotState state, std::optional<kv::HostSnapshotHandle> held)
 	    -> core::Result<kv::HostSnapshotHandle, kv::HostSlabFull> {
 		auto handle = host_slab_.reserve(state);
-		// A protected restore can split the slab. Evicting smaller entries cannot join the two spans.
-		auto const largest = host_slab_.largest_after_eviction(held);
-		while (!handle && state.kv_blocks(G.block_tokens) + G.snapshot_blocks <= largest) {
+		while (!handle) {
 			auto const oldest = host_slab_.oldest(held);
 			if (!oldest) { break; }
 			std::ignore = extract_host_entry(*oldest);
+			++host_evictions_;
 			handle = host_slab_.reserve(state);
 		}
 		return handle;
@@ -325,6 +319,7 @@ private:
 	Tree<G> tree_;
 	Prefills prefills_;
 	HostSlabType host_slab_;
+	std::uint64_t host_evictions_ = 0;
 	std::vector<ParkedRecord> host_entries_;
 	std::vector<NodeHandle> recency_;
 };

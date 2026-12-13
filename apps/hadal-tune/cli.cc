@@ -34,7 +34,7 @@ export [[nodiscard]] auto fail(Failure failure, std::string detail) -> std::unex
 	return std::unexpected(Error{.failure = failure, .detail = std::move(detail)});
 }
 
-export enum class TuneCommand : std::uint8_t { Check, Budget };
+export enum class TuneCommand : std::uint8_t { Host, Check, Budget };
 export enum class OutputFormat : std::uint8_t { Text, Json };
 
 export struct CheckOptions {
@@ -43,16 +43,16 @@ export struct CheckOptions {
 	[[nodiscard]] auto operator==(CheckOptions const&) const -> bool = default;
 };
 
-export struct BudgetOptions {
-	OutputFormat format;
-	[[nodiscard]] constexpr auto operator==(BudgetOptions const&) const -> bool = default;
-};
+export enum class SetupCommand : std::uint8_t { CheckHost, PageCounts };
+export struct BudgetOptions { OutputFormat format; };
 
 export using cli::HelpRequested;
 export using cli::VersionRequested;
-export using CliAction = std::variant<HelpRequested, VersionRequested, CheckOptions, BudgetOptions>;
+export using CliAction = std::variant<HelpRequested, VersionRequested, CheckOptions, BudgetOptions, SetupCommand>;
 
-constexpr auto command_map = core::EnumMap<TuneCommand, 2>{{{{"check", TuneCommand::Check}, {"budget", TuneCommand::Budget}}}};
+constexpr auto command_map = core::EnumMap<TuneCommand, 3>{{{
+    {"host", TuneCommand::Host}, {"check", TuneCommand::Check}, {"budget", TuneCommand::Budget},
+}}};
 constexpr auto format_map = core::EnumMap<OutputFormat, 2>{{{{"text", OutputFormat::Text}, {"json", OutputFormat::Json}}}};
 static_assert(command_map.valid_unique() && format_map.valid_unique());
 
@@ -62,13 +62,15 @@ static_assert(command_map.valid_unique() && format_map.valid_unique());
 
 /** Pure, fail-closed CLI parser for `hadal-tune`. */
 export [[nodiscard]] auto parse_cli(std::span<std::string_view const> args) -> core::Result<CliAction, Error> {
-	if (args.empty()) { return fail(Failure::InvalidArguments, "missing subcommand (expected 'check', 'budget', '--help', or '--version')"); }
+	if (args.empty()) { return fail(Failure::InvalidArguments, "missing subcommand (expected 'host', 'check' or 'budget')"); }
 	auto const head = args[0];
 	if (cli::is_help_flag(head)) { return HelpRequested{}; }
 	if (cli::is_version_flag(head)) { return VersionRequested{}; }
 	auto const cmd = command_map.parse(head);
-	if (!cmd) { return fail(Failure::InvalidArguments, std::format("unknown subcommand '{}' (expected 'check' or 'budget')", head)); }
+	if (!cmd) { return fail(Failure::InvalidArguments, std::format("unknown subcommand '{}' (expected 'host', 'check' or 'budget')", head)); }
 
+	// The boot script consumes one unadorned pair of decimal counts.
+	if (*cmd == TuneCommand::Budget && args.size() == 2 && args[1] == "--pages") { return SetupCommand::PageCounts; }
 	auto format = std::optional<OutputFormat>{};
 	auto bar0_root = std::optional<std::filesystem::path>{};
 	auto cursor = cli::ArgCursor{args.subspan(1)};
@@ -77,7 +79,7 @@ export [[nodiscard]] auto parse_cli(std::span<std::string_view const> args) -> c
 		if (cli::is_help_flag(flag)) { return HelpRequested{}; }
 		if (cli::is_version_flag(flag)) { return VersionRequested{}; }
 		auto step = core::Result<void, Error>{};
-		if (flag == "--format") {
+		if (*cmd != TuneCommand::Host && flag == "--format") {
 			step = map_cli(cli::parse_enum_flag(cursor, flag, format_map, format, cli::RepeatPolicy::Once, "'text' or 'json'"));
 		} else if (*cmd == TuneCommand::Check && flag == "--bar0-root") {
 			step = map_cli(cli::parse_flag_value(cursor, flag, bar0_root, cli::RepeatPolicy::Once, cli::parse_non_empty_path, "non-empty directory path"));
@@ -86,6 +88,7 @@ export [[nodiscard]] auto parse_cli(std::span<std::string_view const> args) -> c
 		}
 		if (!step) { return std::unexpected(std::move(step.error())); }
 	}
+	if (*cmd == TuneCommand::Host) { return SetupCommand::CheckHost; }
 	auto const fmt = format.value_or(OutputFormat::Text);
 	if (*cmd == TuneCommand::Budget) { return BudgetOptions{.format = fmt}; }
 	return CheckOptions{.format = fmt, .bar0_root = std::move(bar0_root).value_or(std::filesystem::path{default_bar0_root})};
@@ -95,15 +98,17 @@ export [[nodiscard]] auto format_help() -> std::string {
 	return std::format(
 	    "{0} {1} — Bare-Metal 2x RTX 3090 (sm_86, NVLink4) Readiness, Budget & BAR0 Telemetry Tool\n\n"
 	    "Usage:\n"
+	    "  {0} host\n"
 	    "  {0} check [--format <text|json>] [--bar0-root <dir>]\n"
-	    "  {0} budget [--format <text|json>]\n\n"
+	    "  {0} budget [--format <text|json> | --pages]\n\n"
 	    "Subcommands:\n"
-	    "  check                   Probe GPU driver/topology (2x sm_86, NVLink4 P2P, >= 24 GiB/card),\n"
-	    "                          1 GiB hugepages & NUMA node-0 floors, and BAR0 GDDR6X temperatures.\n"
+	    "  host                    Require both GPUs and sufficient free 1 GiB and 2 MiB pages on node 0.\n"
+	    "  check                   Include BAR0 GDDR6X temperatures in the host report.\n"
 	    "  budget                  Print exact consteval Qwen4-35B-A3B hardware, VRAM, workspace,\n"
-	    "                          1M-context KV, and host 1 GiB hugepage budgets from engine.model.\n\n"
+	    "                          1M-context KV, and pinned host memory requirements.\n\n"
 	    "Options:\n"
-	    "  --format <text|json>    Output format: human table (default) or structured JSON.\n"
+	    "  --pages                 Print the node 0 page counts in order (1 GiB then 2 MiB).\n"
+	    "  --format <text|json>    Human table (default) or structured JSON.\n"
 	    "  --bar0-root <dir>       Override sysfs root for BAR0 telemetry (default: {2}).\n"
 	    "  -h, --help              Show this help and exit 0.\n"
 	    "  -V, --version           Print version and exit 0.\n",
