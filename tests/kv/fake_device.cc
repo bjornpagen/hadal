@@ -110,7 +110,9 @@ public:
 			    loaded_states_[load.slot.index()] = load.state;
 		    },
 		    [&](kv::ParkSnapshot const& park) {
-			    auto const state_hash = snapshot_intact(park.state_blocks, park.state);
+			    auto const state_hash = core::match(park.source,
+			        [&](Slot slot) { return std::optional{states_[slot.index()]}; },
+			        [&](std::vector<BlockIndex> const& parts) { return snapshot_intact(parts, park.state); });
 			    if (park.kv_blocks.size() != park.state.kv_blocks(G.block_tokens) || !state_hash) {
 				    return violation(std::format("park snapshot to host slot {} invalid or not intact", park.host_slot));
 			    }
@@ -125,14 +127,13 @@ public:
 		    },
 		    [&](kv::RestoreSnapshot const& restore) {
 			    auto const found = host_slots_.find(restore.host_slot);
-			    if (found == host_slots_.end() || restore.state_blocks.size() != G.snapshot_blocks ||
+			    if (found == host_slots_.end() ||
 			        found->second.snapshot_state != restore.state || found->second.kv_blocks.size() != restore.kv_blocks.size()) {
 				    return violation(std::format("restore snapshot from host slot {} invalid or mismatched", restore.host_slot));
 			    }
 			    for (auto i = Count{0}; i < restore.kv_blocks.size(); ++i) { block(restore.kv_blocks[i]) = found->second.kv_blocks[i]; }
-			    for (auto part = Count{0}; part < G.snapshot_blocks; ++part) {
-				    block(restore.state_blocks[part]) = Part{.state = found->second.state, .snapshot_state = restore.state, .part = part};
-			    }
+			    states_[restore.slot.index()] = found->second.state;
+			    loaded_states_[restore.slot.index()] = restore.state;
 		    });
 	}
 

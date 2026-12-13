@@ -798,17 +798,17 @@ auto cuda_backend_apply_kv_all_seven_commands(t::Context& ctx) -> void {
 		}
 
 		auto const park_restore = std::array<kv::Command, 2>{
-		    kv::ParkSnapshot{.kv_blocks = {1}, .state_blocks = {4, 5}, .host_slot = 0, .state = snap_state},
-		    kv::RestoreSnapshot{.host_slot = 0, .kv_blocks = {6}, .state_blocks = {7, 8}, .state = snap_state},
+		    kv::ParkSnapshot{.kv_blocks = {1}, .source = std::vector<kv::BlockIndex>{4, 5}, .host_slot = 0, .state = snap_state},
+		    kv::RestoreSnapshot{.host_slot = 0, .kv_blocks = {6}, .slot = kv::Slot::at(2), .state = snap_state},
 		};
 		ctx.expect(cuda.apply_kv(hw, park_restore).has_value(), "ParkSnapshot + RestoreSnapshot applied");
 		for (auto c = std::size_t{0}; c < model::cards; ++c) {
 			auto const want_kv = static_cast<std::byte>(0x31U + c);
 			auto const want_st = static_cast<std::byte>(0x77U + c);
 			auto const r_kv = fake.read_vmm(hw.kv_pool_slabs[c].address() + (6 * lay.kv_block_kv_bytes), 512);
-			auto const r_st = fake.read_vmm(hw.kv_pool_slabs[c].address() + (7 * lay.kv_block_kv_bytes), 4096);
+			auto const r_st = fake.read_vmm(hw.state_slabs[c].address() + eng::device_state_layout.gdn_states + 2 * gdn_slot_b, 4096);
 			ctx.expect(r_kv && std::ranges::all_of(*r_kv, [&](std::byte v) { return v == want_kv; }), "RestoreSnapshot restored KV block");
-			ctx.expect(r_st && std::ranges::all_of(*r_st, [&](std::byte v) { return v == want_st; }), "RestoreSnapshot restored state block");
+			ctx.expect(r_st && std::ranges::all_of(*r_st, [&](std::byte v) { return v == want_st; }), "RestoreSnapshot restored slot state");
 		}
 		ctx.expect_gt(fake.transfers().size(), std::size_t{10});
 	}

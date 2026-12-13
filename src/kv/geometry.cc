@@ -37,11 +37,13 @@ export [[nodiscard]] constexpr auto sound(Geometry g) -> bool {
 
 export [[nodiscard]] constexpr auto table_positions(Geometry g) -> Count { return g.table_blocks * g.block_tokens; }
 
-// @limitKind provisional
-// @guards Host DMA pages for snapshot state plus a shared KV budget on the dual-EPYC machine.
-// @measure Resident bytes and host hits under long-context sessions.
+// One independent prefix per live slot can cover the entire device pool. Each also has its own recurrent state.
 export [[nodiscard]] consteval auto host_dma_blocks(Geometry g) -> Count {
-	return g.host_slab_capacity * g.snapshot_blocks + std::min(g.pool_blocks, Count{2048});
+	return g.pool_blocks + std::min(model::slots, g.host_slab_capacity) * g.snapshot_blocks;
+}
+
+export [[nodiscard]] consteval auto host_dma_bytes(Geometry g) -> Count {
+	return model::cards * host_dma_blocks(g) * model::tier_a_budget.kv_block_bytes;
 }
 
 export [[nodiscard]] constexpr auto geometry_for(model::VramBudget const& budget) -> Geometry {
@@ -56,6 +58,8 @@ export inline constexpr auto model_geometry = geometry_for(model::tier_a_budget)
 
 static_assert(sound(model_geometry) && table_positions(model_geometry) >= model::max_positions);
 static_assert(host_dma_blocks(model_geometry) >= model_geometry.table_blocks + model_geometry.snapshot_blocks);
+static_assert(model_geometry.host_slab_capacity >= model::slots);
+static_assert(host_dma_blocks(model_geometry) >= model_geometry.pool_blocks + model::slots * model_geometry.snapshot_blocks);
 
 export using BlockIndex = std::uint32_t;
 export using HostSlotIndex = std::uint32_t;

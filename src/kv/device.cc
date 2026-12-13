@@ -35,19 +35,19 @@ export struct LoadSnapshot {
 	SnapshotState state;
 };
 
-/** Demotes a 4-state VRAM snapshot (`kv_blocks` + `state_blocks`) into pinned host-RAM `host_slot`. */
+// The last live page may belong to the victim. Its recurrent state already has a home in the slot.
 export struct ParkSnapshot {
 	std::vector<BlockIndex> kv_blocks;
-	std::vector<BlockIndex> state_blocks;
+	std::variant<Slot, std::vector<BlockIndex>> source;
 	HostSlotIndex host_slot;
 	SnapshotState state;
 };
 
-/** Promotes a parked 4-state snapshot from pinned host-RAM `host_slot` back into VRAM `kv_blocks` + `state_blocks`. */
+// Restoring into the live slot needs only the prefix pages, even when the cache cannot retain a copy.
 export struct RestoreSnapshot {
 	HostSlotIndex host_slot;
 	std::vector<BlockIndex> kv_blocks;
-	std::vector<BlockIndex> state_blocks;
+	Slot slot;
 	SnapshotState state;
 };
 

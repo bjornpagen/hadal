@@ -5,6 +5,7 @@ import std;
 import engine.cli;
 import engine.hugepage;
 import engine.json;
+import engine.kv;
 import engine.model;
 
 namespace engine::tune_app {
@@ -76,6 +77,7 @@ export [[nodiscard]] consteval auto build_budget_report() -> BudgetReport {
 	};
 }
 
+constexpr auto snapshot_bytes = kv::host_dma_bytes(kv::model_geometry);
 export inline constexpr BudgetReport compiled_budget = build_budget_report();
 
 export [[nodiscard]] auto format_budget_text(BudgetReport const& r) -> std::string {
@@ -88,11 +90,11 @@ export [[nodiscard]] auto format_budget_text(BudgetReport const& r) -> std::stri
 	    "  Native Context:      {} tokens ({} blocks x {} tok/block)\n"
 	    "  Workspace / Card:    {} ({} bytes)\n"
 	    "  Driver Reserve:      {} (cudaLimitStackSize=0)\n\n"
-	    "Host NUMA Node-0 RAM & 1 GiB Hugepage Sizing:\n"
+	    "Host NUMA Node-0 RAM & Hugepage Sizing:\n"
 	    "  PLE Table (BF16):    {} ({} bytes; {} exact 1 GiB pages; floor={} x 1 GiB)\n"
 	    "  PLE Table (FP8):     {} ({} bytes; {} exact 1 GiB pages; floor={} x 1 GiB)\n"
 	    "  embed_tokens (BF16): {} ({} bytes)\n"
-	    "  NUMA Node-0 Minimum: {} GiB reserved for BF16 PLE / {} GiB reserved for FP8 PLE\n\n"
+	    "  Tier A snapshot RAM: {} ({} x 2 MiB pages for both cards)\n\n"
 	    "Per-Card VRAM Tier Comparison:\n"
 	    "  {:<52} {:>10} {:>10} {:>10} {:>10} {:>7}\n"
 	    "  {:-<52} {:-<10} {:-<10} {:-<10} {:-<10} {:-<7}\n",
@@ -100,7 +102,7 @@ export [[nodiscard]] auto format_budget_text(BudgetReport const& r) -> std::stri
 	    r.kv_table_blocks, r.kv_block_tokens, cli::format_mib(r.workspace_bytes), r.workspace_bytes, cli::format_mib(r.driver_reserve_bytes),
 	    cli::format_gib(r.ple_host_bytes_bf16), r.ple_host_bytes_bf16, r.exact_1gib_pages_ple_bf16, r.min_1gib_hugepages_bf16,
 	    cli::format_gib(r.ple_host_bytes_fp8), r.ple_host_bytes_fp8, r.exact_1gib_pages_ple_fp8, r.min_1gib_hugepages_fp8,
-	    cli::format_gib(r.embed_host_bytes), r.embed_host_bytes, r.min_1gib_hugepages_bf16, r.min_1gib_hugepages_fp8, "Tier Profile",
+	    cli::format_gib(r.embed_host_bytes), r.embed_host_bytes, cli::format_gib(snapshot_bytes), model::divide_up(snapshot_bytes, hugepage::page_bytes), "Tier Profile",
 	    "Fixed", "Free KV", "Max KV", "1M Headrm", "1M Fit", "", "", "", "", "", "");
 	for (auto const& p : r.profiles) {
 		out.append(std::format("  {:<52} {:>10} {:>10} {:>10} {:>10} {:>7}\n", p.label, cli::format_gib(p.vram.fixed_total),
@@ -120,6 +122,7 @@ export [[nodiscard]] auto format_budget_json(BudgetReport const& r) -> std::stri
 			root.integer("workspace_bytes", r.workspace_bytes); root.integer("driver_reserve_bytes", r.driver_reserve_bytes);
 			root.integer("kv_block_tokens", r.kv_block_tokens); root.integer("kv_table_blocks", r.kv_table_blocks);
 			root.object("host_numa_node0", [&](auto& h) {
+				h.integer("tier_a_snapshot_bytes", snapshot_bytes);
 				h.integer("ple_host_bytes_bf16", r.ple_host_bytes_bf16); h.integer("ple_host_bytes_fp8", r.ple_host_bytes_fp8);
 				h.integer("embed_host_bytes", r.embed_host_bytes); h.integer("min_1gib_hugepages_bf16", r.min_1gib_hugepages_bf16);
 				h.integer("min_1gib_hugepages_fp8", r.min_1gib_hugepages_fp8);

@@ -72,6 +72,8 @@ The [40 layers](device/model.h) repeat a pattern of three Gated DeltaNet (GDN) l
 
 **Capacity is shared.** Tier A budgets 19,392 pages of 64 tokens per card. One 1,048,576-token sequence takes 16,384 pages on each card. The limit includes prompt and generated tokens. Other sequences and cached prefixes compete for the remaining pool.
 
+When a step cannot fit, the [scheduler](src/sched/scheduler.cc) reclaims cached pages, retries without speculative lookahead and then pauses the newest admission if necessary. A live slot can [park directly in pinned RAM](src/prefix/cache.cc) even at zero free pages. The [host pool](src/kv/geometry.cc) budgets 25.79 GiB for both cards together, enough for all live pages and eight independent slot states. Reserve 13,207 locked 2 MiB pages for this pool alone. If a snapshot ages out, Hadal recomputes the missing prefix from retained token IDs. Watch `queued`, `kv_pool` and `counters.preemptions` under `engine` in `GET /status`.
+
 ## Measure performance
 
 ```sh

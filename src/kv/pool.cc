@@ -24,30 +24,17 @@ export struct [[nodiscard]] Exhausted {
 /** Why a VRAM snapshot was refused; the prefix cache can demote or evict and retry. */
 export enum class SnapshotShortage : std::uint8_t { Capacity, Blocks };
 
-[[nodiscard]] constexpr auto retry_of(SnapshotShortage shortage) -> core::Retry {
-	switch (shortage) {
-	case SnapshotShortage::Capacity:
-	case SnapshotShortage::Blocks:
-		return core::Retry::Transient;
-	}
-	std::unreachable();
-}
-
 export struct [[nodiscard]] SnapshotRefused {
 	SnapshotShortage shortage;
 
-	[[nodiscard]] constexpr auto retry() const -> core::Retry { return retry_of(shortage); }
+	[[nodiscard]] constexpr auto retry() const -> core::Retry {
+		switch (shortage) {
+		case SnapshotShortage::Capacity:
+		case SnapshotShortage::Blocks: return core::Retry::Transient;
+		}
+		std::unreachable();
+	}
 	[[nodiscard]] constexpr auto operator==(SnapshotRefused const&) const -> bool = default;
-};
-
-/** Why promoting a parked 4-state snapshot from `HostSlab` back into VRAM was refused. */
-export struct [[nodiscard]] RestoreRefused {
-	SnapshotShortage shortage;
-	Count needed_blocks;
-	Count free_blocks;
-
-	[[nodiscard]] constexpr auto retry() const -> core::Retry { return retry_of(shortage); }
-	[[nodiscard]] constexpr auto operator==(RestoreRefused const&) const -> bool = default;
 };
 
 export struct References {
@@ -64,12 +51,6 @@ export struct Extend {
 	Count until;
 };
 
-export struct RestoredSnapshot {
-	SnapshotHandle snapshot;
-	std::vector<BlockHandle> kv_blocks;
-	SnapshotState state;
-};
-
 // The snapshot record already owns the page order. Only ordinary KV pages carry independent references.
 using BlockUse = std::variant<References, std::monostate>;
 enum class Holder : std::uint8_t { Table, Reference };
@@ -80,11 +61,7 @@ struct SnapshotRecord {
 	SnapshotState state;
 };
 
-/**
- * Host-side bookkeeping of the unified VRAM pool shared by QSA KV + compressed Indexer K blocks and atomic 4-state
- * Qwen4 snapshots, backed by `HostSlab` spill/restore. Shared kv blocks are copy-on-write before mutation; snapshots
- * draw from the same free list under a compile-time `snapshot_capacity` cap.
- */
+/** Cached state and copy-on-write KV pages compete for one free list. Live state stays in its slot. */
 export template<Geometry G>
 class BasicPool {
 	static_assert(sound(G));
@@ -125,7 +102,11 @@ public:
 	}
 
 	[[nodiscard]] auto snapshot_blocks(SnapshotHandle snapshot) const -> std::optional<SnapshotBlocks> {
-		return snapshots_.try_get(snapshot).transform([](SnapshotRecord<G> const& rec) { return indices(rec.parts); });
+		return snapshots_.try_get(snapshot).transform([](SnapshotRecord<G> const& rec) {
+			auto result = SnapshotBlocks{};
+			std::ranges::transform(rec.parts, result.begin(), index_of);
+			return result;
+		});
 	}
 
 	[[nodiscard]] auto snapshot_state(SnapshotHandle snapshot) const -> std::optional<SnapshotState> {
@@ -179,7 +160,7 @@ public:
 					continue;
 				}
 				auto const idx = extend.length / G.block_tokens + core::narrow<Count>(offset);
-				auto const copy = allocate_kv({.tables = 1, .held = 0});
+				auto const copy = allocate_kv();
 				device.apply(Command{CopyPrefix{
 				    .source = index_of(shared),
 				    .target = index_of(copy),
@@ -190,8 +171,7 @@ public:
 				first = std::min(first, idx);
 			}
 			// Both attention schedules publish every new row before reading it, even on a partial page.
-			for (auto idx = blocks.size; idx < want; ++idx) { blocks.entries[idx] = allocate_kv({.tables = 1, .held = 0}); }
-			blocks.size = std::max(blocks.size, want);
+			grow(blocks, want);
 			publish(device, extend.slot, first, want);
 		}
 		return {};
@@ -235,12 +215,18 @@ public:
 	template<Device D>
 	[[nodiscard]] auto save_snapshot(D& device, Slot slot, SnapshotState const& state)
 	    -> core::Result<SnapshotHandle, SnapshotRefused> {
-		if (auto const shortage = snapshot_shortage(G.snapshot_blocks)) {
-			return std::unexpected(SnapshotRefused{.shortage = *shortage});
+		if (snapshots_.free_count() == 0) { return std::unexpected(SnapshotRefused{.shortage = SnapshotShortage::Capacity}); }
+		if (free_blocks() < G.snapshot_blocks) { return std::unexpected(SnapshotRefused{.shortage = SnapshotShortage::Blocks}); }
+		auto record = SnapshotRecord<G>{.parts = {}, .state = state};
+		for (auto& part : record.parts) {
+			auto const taken = blocks_.insert(std::monostate{});
+			core::invariant(taken.has_value());
+			part = *taken;
 		}
-		auto [snapshot, state_blocks] = allocate_snapshot(state);
-		device.apply(Command{SaveSnapshot{.slot = slot, .state_blocks = std::move(state_blocks), .state = state}});
-		return snapshot;
+		auto const snapshot = snapshots_.insert(record);
+		core::invariant(snapshot.has_value());
+		device.apply(Command{SaveSnapshot{.slot = slot, .state_blocks = indices_vec(record.parts), .state = state}});
+		return *snapshot;
 	}
 
 	template<Device D>
@@ -256,47 +242,33 @@ public:
 		snapshots_.release(snapshot);
 	}
 
-	template<Device D>
-	[[nodiscard]] auto park_snapshot(D& device, BasicHostSlab<G>& slab, SnapshotHandle snapshot,
-	                                 std::span<BlockHandle const> kv_blocks) -> core::Result<HostSnapshotHandle, HostSlabFull> {
-		auto const& record = snapshots_.get(snapshot);
-		core::invariant(kv_blocks.size() == record.state.kv_blocks(G.block_tokens));
-		auto const host_handle = slab.reserve(record.state);
-		if (!host_handle) { return std::unexpected(host_handle.error()); }
-		auto const kv_index = [&](BlockHandle block) { std::ignore = kv(block); return index_of(block); };
-		device.apply(Command{ParkSnapshot{
-		    .kv_blocks = kv_blocks | std::views::transform(kv_index) | std::ranges::to<std::vector>(),
-		    .state_blocks = indices_vec(record.parts),
-		    .host_slot = slab.get(*host_handle).slot,
-		    .state = record.state,
-		}});
-		drop_snapshot(snapshot);
-		return *host_handle;
+	[[nodiscard]] auto prefix_indices(Slot slot, SnapshotState state) const -> std::vector<BlockIndex> {
+		auto const pages = state.kv_blocks(G.block_tokens);
+		core::invariant(pages <= table_size(slot));
+		return indices_vec(std::span{tables_[slot.index()].entries}.first(pages));
 	}
 
 	template<Device D>
-	[[nodiscard]] auto restore_snapshot(D& device, BasicHostSlab<G>& slab, HostSnapshotHandle host_handle)
-	    -> core::Result<RestoredSnapshot, RestoreRefused> {
-		auto const info = slab.get(host_handle);
-		auto const kv_count = info.state.kv_blocks(G.block_tokens);
-		auto const needed = kv_count + G.snapshot_blocks;
-		if (auto const shortage = snapshot_shortage(needed)) {
-			return std::unexpected(RestoreRefused{.shortage = *shortage, .needed_blocks = needed, .free_blocks = free_blocks()});
-		}
-		auto kv_handles = std::vector<BlockHandle>{};
-		kv_handles.reserve(kv_count);
-		for (auto block = Count{0}; block < kv_count; ++block) {
-			kv_handles.push_back(allocate_kv({.tables = 0, .held = 1}));
-		}
-		auto [snapshot, state_blocks] = allocate_snapshot(info.state);
-		device.apply(Command{RestoreSnapshot{
-		    .host_slot = info.slot,
-		    .kv_blocks = indices_vec(kv_handles),
-		    .state_blocks = std::move(state_blocks),
-		    .state = info.state,
-		}});
-		slab.release(host_handle);
-		return RestoredSnapshot{.snapshot = snapshot, .kv_blocks = std::move(kv_handles), .state = info.state};
+	auto park_snapshot(D& device, HostSlotInfo host, SnapshotHandle snapshot, std::span<BlockHandle const> blocks) -> void {
+		auto const& record = snapshots_.get(snapshot);
+		core::invariant(host.state == record.state && blocks.size() == host.state.kv_blocks(G.block_tokens));
+		for (auto block : blocks) { std::ignore = kv(block); }
+		device.apply(Command{ParkSnapshot{.kv_blocks = indices_vec(blocks), .source = indices_vec(record.parts),
+		                                  .host_slot = host.slot, .state = host.state}});
+		drop_snapshot(snapshot);
+	}
+
+	template<Device D>
+	[[nodiscard]] auto restore_snapshot(D& device, Slot slot, HostSlotInfo host) -> core::Result<void, Exhausted> {
+		auto& table = tables_[slot.index()];
+		core::invariant(table.size == 0);
+		auto const pages = host.state.kv_blocks(G.block_tokens);
+		if (pages > free_blocks()) { return std::unexpected(Exhausted{.needed = pages, .free = free_blocks()}); }
+		grow(table, pages);
+		device.apply(Command{RestoreSnapshot{.host_slot = host.slot, .kv_blocks = prefix_indices(slot, host.state),
+		                                     .slot = slot, .state = host.state}});
+		publish(device, slot, 0, pages);
+		return {};
 	}
 
 private:
@@ -314,49 +286,26 @@ private:
 	[[nodiscard]] static auto index_of(BlockHandle block) -> BlockIndex { return core::narrow<BlockIndex>(Blocks::index(block)); }
 	[[nodiscard]] static constexpr auto held_only(References h) -> bool { return h.tables == 0 && h.held > 0; }
 
-	[[nodiscard]] static auto indices(std::array<BlockHandle, G.snapshot_blocks> const& parts) -> SnapshotBlocks {
-		auto result = SnapshotBlocks{};
-		std::ranges::transform(parts, result.begin(), index_of);
-		return result;
-	}
-
 	[[nodiscard]] static auto indices_vec(std::span<BlockHandle const> parts) -> std::vector<BlockIndex> {
 		return parts | std::views::transform(index_of) | std::ranges::to<std::vector>();
 	}
 
-	template<class Self>
-	    requires std::is_lvalue_reference_v<Self&&>
-	[[nodiscard]] auto kv(this Self&& self, BlockHandle block) -> auto& {
-		auto& use = std::forward<Self>(self).blocks_.get(block);
+	[[nodiscard]] auto kv(this auto& self, BlockHandle block) -> auto& {
+		auto& use = self.blocks_.get(block);
 		core::invariant(std::holds_alternative<References>(use));
 		return std::get<References>(use);
 	}
 
-	[[nodiscard]] auto snapshot_shortage(Count needed) const -> std::optional<SnapshotShortage> {
-		if (snapshots_.free_count() == 0) {
-			return SnapshotShortage::Capacity;
-		}
-		return free_blocks() < needed ? std::optional{SnapshotShortage::Blocks} : std::nullopt;
-	}
-
-	[[nodiscard]] auto allocate_kv(References refs) -> BlockHandle {
-		auto const block = blocks_.insert(refs);
+	// Every new page starts in one live table. Cache ownership can arise only by retaining that page.
+	[[nodiscard]] auto allocate_kv() -> BlockHandle {
+		auto const block = blocks_.insert(References{.tables = 1, .held = 0});
 		core::invariant(block.has_value());
-		held_only_ += held_only(refs) ? 1 : 0;
 		return *block;
 	}
 
-	[[nodiscard]] auto allocate_snapshot(SnapshotState const& state) -> std::pair<SnapshotHandle, std::vector<BlockIndex>> {
-		auto record = SnapshotRecord<G>{.parts = {}, .state = state};
-		for (auto part = Count{0}; part < G.snapshot_blocks; ++part) {
-			auto const taken = blocks_.insert(std::monostate{});
-			core::invariant(taken.has_value());
-			record.parts[part] = *taken;
-		}
-		auto state_blocks = indices_vec(record.parts);
-		auto const snapshot = snapshots_.insert(record);
-		core::invariant(snapshot.has_value());
-		return {*snapshot, std::move(state_blocks)};
+	auto grow(SlotBlocks& table, Count pages) -> void {
+		core::invariant(pages <= G.table_blocks);
+		while (table.size < pages) { table.entries[table.size++] = allocate_kv(); }
 	}
 
 	template<Device D>

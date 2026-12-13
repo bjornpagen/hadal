@@ -11,6 +11,7 @@ target_link_libraries(engine_tune_app PUBLIC
 	engine_language_profile
 	engine_core
 	engine_cli
+	engine_kv
 	engine_model
 	engine_driver
 	engine_hugepage
