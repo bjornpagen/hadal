@@ -325,6 +325,8 @@ static_assert(std::is_trivially_copyable_v<Position>, "Position stays trivially 
 /** Incremental byte-by-byte Earley parser with Leo right-recursion compression and iterative longest-match replay. */
 class Parser {
 public:
+	struct Frontier { std::optional<Position> origin; std::vector<LexerState> states; };
+
 	explicit Parser(Grammar const& grammar) : predicted_(grammar.nonterminal_count(), 0), scanned_(grammar.lexeme_count(), 0) {}
 
 	[[nodiscard]] auto begin(Grammar const& grammar) -> Position {
@@ -337,11 +339,7 @@ public:
 	                           std::ranges::random_access_range auto const& input) -> std::optional<Position> {
 		auto const step = lexer_.step_tick(grammar, from.lexer, byte);
 		if (step.state != dead_lexer) { return consume(grammar, from, step); }
-		// Any shorter split must consume this byte from a lexer reached at the committed end.
-		if (frontier_.origin == from && std::ranges::none_of(frontier_.states, [&](LexerState state) {
-			    return lexer_.step(grammar, state, byte) != dead_lexer;
-		    })) { return std::nullopt; }
-		return replay(grammar, from, byte, input);
+		return replay(grammar, from, byte, input, std::nullopt);
 	}
 
 	[[nodiscard]] auto inside(Grammar const& grammar, Position const& from, LexerState next, std::uint32_t units) const -> Position {
@@ -386,8 +384,7 @@ public:
 	}
 
 	[[nodiscard]] auto finalize(Grammar const& grammar, Position const& at, std::string_view input) -> std::optional<std::uint32_t> {
-		frontier_.origin.reset();
-		auto const closed = at.boundary == Boundary::Between ? std::optional{at} : replay(grammar, at, std::nullopt, input);
+		auto const closed = at.boundary == Boundary::Between ? std::optional{at} : replay(grammar, at, std::nullopt, input, frontier_);
 		if (!closed || rows_[closed->top - 1].completion != Completion::Complete) { return std::nullopt; }
 		return closed->top - 1;
 	}
@@ -470,12 +467,21 @@ private:
 		        .byte_offset = byte_offset, .accept = std::nullopt};
 	}
 
+public:
 	[[nodiscard]] auto replay(Grammar const& grammar, Position at, std::optional<std::uint8_t> delimiter,
-	                          std::ranges::random_access_range auto const& input) -> std::optional<Position> {
+	                          std::ranges::random_access_range auto const& input, std::optional<Frontier&> frontier) -> std::optional<Position> {
 		auto const end = at.byte_offset;
 		core::invariant(end <= std::ranges::size(input));
+		if (!at.accept) { return std::nullopt; }
+		if (at.accept->end == end) { frontier.reset(); }
+		if (frontier_.origin == at) { frontier = frontier_; }
+		if (delimiter && frontier && frontier->origin == at) {
+			auto const live = [&](LexerState state) { return lexer_.step(grammar, state, *delimiter) != dead_lexer; };
+			if (std::ranges::none_of(frontier->states, live)) { return std::nullopt; }
+			frontier.reset();
+		}
+		if (frontier) { frontier->origin = at; frontier->states.clear(); }
 		visited_.clear();
-		if (!delimiter && at.accept && at.accept->end < end) { frontier_.origin = at; frontier_.states.clear(); }
 		while (at.accept) {
 			auto const point = *at.accept;
 			core::invariant(point.end > rows_[at.top - 1].byte_offset && point.end <= at.byte_offset);
@@ -498,16 +504,22 @@ private:
 			if (at.byte_offset != end) { continue; }
 			if (delimiter) {
 				auto const step = lexer_.step_tick(grammar, at.lexer, *delimiter);
-				if (step.state != dead_lexer) { return consume(grammar, at, step); }
-			} else {
+				if (step.state != dead_lexer) {
+					// A live delimiter may skip later splits even when a counted or lazy ending then refuses it.
+					if (frontier) { frontier->origin.reset(); }
+					return consume(grammar, at, step);
+				}
+			}
+			if (frontier) { frontier->states.push_back(at.lexer); }
+			if (!delimiter) {
 				if (point.end < end && at.top == start.top) { run_ = {.start = start, .finish = at}; }
-				if (frontier_.origin) { frontier_.states.push_back(at.lexer); }
 				if (at.boundary == Boundary::Between) { return at; }
 			}
 		}
 		return std::nullopt;
 	}
 
+private:
 	[[nodiscard]] auto push(Grammar const& grammar, std::uint32_t top, ScanKey key, std::span<Lexeme const> lexemes,
 	                        std::optional<Guard> guard, std::uint32_t end_byte) -> std::uint32_t {
 		// Counted endings can select different subsets at the same DFA state. The row already owns the exact scan.
@@ -673,7 +685,6 @@ private:
 	std::vector<Row> rows_;
 	struct LexicalRun { Position start; Position finish; };
 	std::optional<LexicalRun> run_;
-	struct Frontier { std::optional<Position> origin; std::vector<LexerState> states; };
 	Frontier frontier_;
 	std::vector<Item> items_;
 	std::vector<Wait> waits_;

@@ -232,15 +232,10 @@ private:
 		if (slot.gen == mask_gen_) [[likely]] { return slot; }
 		auto const next = parser_.advance(grammar_, committed_, byte, std::string_view{committed_bytes_});
 		slot.gen = mask_gen_;
-		if (!next) {
-			slot.kind = FirstByteKind::Refused;
-		} else if (next->boundary == Boundary::Inside) {
-			slot.kind = FirstByteKind::Inside;
-			slot.lexer = next->lexer;
-			slot.units = next->units;
-		} else {
-			slot.kind = FirstByteKind::Crossed;
-		}
+		if (!next) { slot.kind = FirstByteKind::Refused; return slot; }
+		slot.kind = next->boundary == Boundary::Inside ? FirstByteKind::Inside : FirstByteKind::Crossed;
+		slot.lexer = next->lexer;
+		slot.units = next->units;
 		return slot;
 	}
 
@@ -251,32 +246,25 @@ private:
 		// A traversed spelling contributes one byte per non-root frame, including partial UTF-8 sequences.
 		auto const path = frames_ | std::views::drop(1) | std::views::transform(&Frame::byte);
 		auto const input = std::views::concat(std::string_view{committed_bytes_}, path);
+		auto siblings = Parser::Frontier{};
 		for (auto at = begin; at < end;) {
-			while (at >= frames_.back().end) { frames_.pop_back(); }
+			// A descent changes the byte offset. A pop can expose a different prefix at the same offset.
+			while (at >= frames_.back().end) { frames_.pop_back(); siblings.origin.reset(); }
 			auto const& f = frames_.back().position;
 			auto const& node = trie.nodes[at];
-			auto const [next, tick] = lexer.step_tick(grammar_, f.lexer, node.byte);
-			if (next == dead_lexer && f.boundary == Boundary::Between) { at += node.subtree; continue; }
-			if (next != dead_lexer) [[likely]] {
-				auto const fl = lexer.flags(next);
-				if ((fl & Lexer::flag_lazy) == 0) [[likely]] {
-					auto const units = f.units + tick;
-					if ((fl & Lexer::flag_all_counted) != 0 && !Parser::feasible(grammar_, lexer.info(next), units)) {
-						at += node.subtree;
-						continue;
-					}
-					for (auto leaf = node.leaves_begin; leaf < node.leaves_end; ++leaf) { bits_.set(trie.leaves[leaf]); }
-					if (node.subtree == 1) { ++at; continue; }
-					frames_.push_back({.end = at + node.subtree, .position = parser_.inside(grammar_, f, next, units),
-					                   .byte = std::bit_cast<char>(node.byte)});
-					++at;
-					continue;
-				}
+			auto const step = lexer.step_tick(grammar_, f.lexer, node.byte);
+			if (step.state != dead_lexer && lexer.ending(step.state) == Ending::Open) [[likely]] {
+				auto const units = f.units + step.tick;
+				if ((lexer.flags(step.state) & Lexer::flag_all_counted) != 0 && !Parser::feasible(grammar_, lexer.info(step.state), units)) { at += node.subtree; continue; }
+				if (node.subtree > 1) { frames_.push_back({.end = at + node.subtree, .position = parser_.inside(grammar_, f, step.state, units),
+				                                         .byte = std::bit_cast<char>(node.byte)}); }
+			} else {
+				auto const advanced = step.state == dead_lexer ? parser_.replay(grammar_, f, node.byte, input, siblings)
+				                                                : parser_.consume(grammar_, f, step);
+				if (!advanced) { at += node.subtree; continue; }
+				if (node.subtree > 1) { frames_.push_back({.end = at + node.subtree, .position = *advanced, .byte = std::bit_cast<char>(node.byte)}); }
 			}
-			auto const advanced = parser_.advance(grammar_, f, node.byte, input);
-			if (!advanced) { at += node.subtree; continue; }
 			for (auto leaf = node.leaves_begin; leaf < node.leaves_end; ++leaf) { bits_.set(trie.leaves[leaf]); }
-			if (node.subtree > 1) { frames_.push_back({.end = at + node.subtree, .position = *advanced, .byte = std::bit_cast<char>(node.byte)}); }
 			++at;
 		}
 	}
