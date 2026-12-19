@@ -12,13 +12,15 @@ import engine.store;
 import :boundary;
 import :error;
 import :validate;
+import :compilation;
 import :assembly;
 import :stream;
 import :routes;
 
 namespace engine::openai {
 
-export inline constexpr http::BodyBounds body_bounds{.bytes = json::request_bounds.document_bytes, .padding = json::padding};
+export inline constexpr http::BodyBounds body_bounds{.bytes = json::request_bounds.document_bytes, .padding = json::padding,
+                                               .grammar_bytes = grammar::typecomb_max_bytes};
 // @limitKind provisional: 60s request read / keep-alive idle timeout and 30s outbound write-stall timeout.
 export inline constexpr auto read_timeout = std::chrono::milliseconds{60'000};
 export inline constexpr auto write_timeout = std::chrono::milliseconds{30'000};
@@ -54,10 +56,18 @@ struct ResponseLive {
 	PhaseOf<ResponsesWire> phase;
 };
 
+using Session = std::variant<ResponseLive, ChatSession>;
+
+struct Pending {
+	http::Exchange exchange;
+	net::Deadline deadline;
+	std::optional<Session> session;
+};
+
 struct Live {
 	http::Exchange exchange;
 	Producer producer;
-	std::variant<ResponseLive, ChatSession> session;
+	Session session;
 };
 
 export [[nodiscard]] auto terminal(Output const& o) -> bool {
@@ -139,8 +149,8 @@ auto push_stream_error(Live& live, ApiError error) -> void {
 export template<Engine E, Sources S, Limits L>
 class BasicService {
 public:
-	[[nodiscard]] static auto open(E engine, S sources) -> core::Result<BasicService, json::ReadError> {
-		return Gate::make().transform([&](Gate gate) { return BasicService{std::move(engine), std::move(sources), std::move(gate)}; });
+	[[nodiscard]] static auto open(E engine, S sources, http::Poster<Update> poster) -> core::Result<BasicService, json::ReadError> {
+		return Gate::make().transform([&](Gate gate) { return BasicService{std::move(engine), std::move(sources), std::move(gate), poster}; });
 	}
 
 	[[nodiscard]] auto serve(http::Exchange exchange, http::Request<body_bounds> request) -> http::Answer {
@@ -152,6 +162,7 @@ public:
 	auto deliver(Update update, Port& port) -> void {
 		core::match(
 		    update,
+		    [&](Compiled& done) { compiled(std::move(done), port); },
 		    [&](Outputs& outputs) {
 			    for (auto& item : outputs.items) { advance(item, port); }
 		    },
@@ -168,6 +179,8 @@ public:
 	}
 
 	auto abandoned(http::Exchange exchange) -> void {
+		// A job retains its queue credit until the worker acknowledges this exchange generation.
+		if (std::erase_if(pending_, [&](Pending const& p) { return p.exchange == exchange; }) != 0) { return; }
 		auto const index = find(exchange);
 		if (!index) { return; }
 		if (live_[*index].producer != Producer::Done) { cancel(live_[*index]); }
@@ -177,28 +190,71 @@ public:
 	[[nodiscard]] auto engine() -> E& { return engine_; }
 
 private:
-	BasicService(E engine, S sources, Gate gate)
-	    : engine_{std::move(engine)}, sources_{std::move(sources)}, gate_{std::move(gate)}, started_{sources_.unix_seconds()} {
+	BasicService(E engine, S sources, Gate gate, http::Poster<Update> poster)
+	    : engine_{std::move(engine)}, sources_{std::move(sources)}, gate_{std::move(gate)}, started_{sources_.unix_seconds()},
+	      compiler_{std::make_unique<CompilationWorker>(Compiler{poster})} {
+		pending_.reserve(L.requests);
 		live_.reserve(http::max_connections);
 		orphans_.reserve(L.requests);
 	}
 
+	[[nodiscard]] auto busy() const -> bool { return outstanding_ + compiling_ >= L.requests; }
+
+	[[nodiscard]] static auto overloaded() -> http::Response {
+		return error_response(ApiError{.code = Code::EngineBusy, .message = "the engine is at capacity", .param = std::nullopt});
+	}
+
+	[[nodiscard]] auto enqueue(http::Exchange ex, std::variant<std::string, Binding> input, std::optional<Session> session) -> http::Answer {
+		auto const deadline = net::Clock::now() + read_timeout;
+		pending_.push_back(Pending{.exchange = ex, .deadline = deadline, .session = std::move(session)});
+		++compiling_;
+		compiler_->post(Compile{.exchange = ex, .deadline = deadline, .input = std::move(input)});
+		return http::Deferred{};
+	}
+
+	auto compiled(Compiled done, Port& port) -> void {
+		--compiling_;
+		auto const found = std::ranges::find(pending_, done.exchange, &Pending::exchange);
+		if (found == pending_.end()) { return; }
+		auto pending = std::move(*found);
+		pending_.erase(found);
+		auto const respond = [&](http::Response const& response) { std::ignore = port.respond(done.exchange, response); };
+		if (auto const refused = unready(readiness_)) { return respond(error_response(*refused)); }
+		if (net::Clock::now() >= pending.deadline) { return respond(overloaded()); }
+		if (!done.result) { return respond(error_response(done.result.error())); }
+		if (auto const id = core::alternative<std::string>(*done.result)) {
+			return respond(ok(std::format(R"({{"id":"{}"}})", *id)));
+		}
+		core::invariant(pending.session.has_value());
+		start(done.exchange, *std::move(pending.session), std::get<Submission>(*std::move(done.result)));
+	}
+
+	auto start(http::Exchange exchange, Session session, Submission submission) -> void {
+		core::invariant(live_.size() < http::max_connections);
+		live_.push_back(Live{.exchange = exchange, .producer = Producer::Running, .session = std::move(session)});
+		++outstanding_;
+		engine_.submit(exchange, std::move(submission));
+	}
+
 	template<class AdmitFn, class MakeSession>
 	[[nodiscard]] auto submit_create(http::Exchange exchange, AdmitFn&& admit_fn, MakeSession&& make_session) -> http::Answer {
-		if (outstanding_ >= L.requests) {
-			return error_response(ApiError{.code = Code::EngineBusy,
-			                               .message = std::format("the engine holds {} requests, its bound; retry once some finish", L.requests),
-			                               .param = std::nullopt});
-		}
+		if (busy()) { return overloaded(); }
 		auto admitted = std::forward<AdmitFn>(admit_fn)();
 		if (!admitted) { return error_response(admitted.error()); }
-		core::invariant(live_.size() < http::max_connections);
-		auto submission = std::move(admitted->submission);
-		live_.push_back(Live{.exchange = exchange, .producer = Producer::Running,
-		                     .session = std::forward<MakeSession>(make_session)(std::move(*admitted))});
-		outstanding_ += 1;
-		engine_.submit(exchange, std::move(submission));
-		return http::Deferred{};
+		auto binding = std::move(admitted->binding);
+		auto session = std::forward<MakeSession>(make_session)(*std::move(admitted));
+		// Plain text has no language to bind and must not queue behind compilation of unrelated tools.
+		auto const mode = core::alternative<json::TextFormatMode>(binding.format);
+		if (binding.tools.empty() && mode && *mode == json::TextFormatMode::Text) {
+			start(exchange, std::move(session), bind_output(std::move(binding), std::nullopt));
+			return http::Deferred{};
+		}
+		return enqueue(exchange, std::move(binding), std::move(session));
+	}
+
+	[[nodiscard]] auto answer(http::Exchange ex, http::RequestId const&, http::RegisterGrammar<body_bounds> const& r) -> http::Answer {
+		if (busy()) { return overloaded(); }
+		return enqueue(ex, std::string{r.body.text()}, std::nullopt);
 	}
 
 	[[nodiscard]] auto answer(http::Exchange ex, http::RequestId const& id, http::CreateResponse<body_bounds> const& r) -> http::Answer {
@@ -545,6 +601,9 @@ private:
 	std::vector<Live> live_;
 	std::vector<http::Exchange> orphans_;
 	std::size_t outstanding_ = 0;
+	std::vector<Pending> pending_;
+	std::size_t compiling_ = 0;
+	std::unique_ptr<CompilationWorker> compiler_;
 };
 
 export template<Engine E, Sources S>

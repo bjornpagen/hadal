@@ -29,6 +29,7 @@ inline constexpr Count l2_line_bytes = model::l2_line_bytes;
 inline constexpr sampling::Candidate padding = {.logit = -__builtin_inff(), .id = static_cast<int>(model::vocab)};
 
 enum class LogitStatus : unsigned char { Finite, Nonfinite };
+enum class LogitWork : unsigned char { Open, Screened, Sparse };
 enum class ScoreOutput : unsigned char { Omit, Copy };
 // One host owner waits for both ranks before reading or reusing the mapping.
 struct StepResults {

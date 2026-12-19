@@ -144,15 +144,15 @@ export [[nodiscard]] auto inspect_driver(core::Result<driver::Driver, driver::De
 	        .peer_topology = peer_state, .driver_version = cen->driver_version, .cards = std::move(summaries), .summary = std::move(summary)};
 }
 
-[[nodiscard]] auto free_pages(std::size_t page_bytes) -> std::optional<std::size_t> {
-	auto const path = std::filesystem::path{node0_hugepages_dir} / std::format("hugepages-{}kB", page_bytes / 1024) / "free_hugepages";
+[[nodiscard]] auto free_pages(std::filesystem::path const& root, std::size_t page_bytes) -> std::optional<std::size_t> {
+	auto const path = root / std::format("hugepages-{}kB", page_bytes / 1024) / "free_hugepages";
 	auto const loaded = cli::read_small_text_file(path, max_sysfs_attribute_bytes);
 	return loaded ? cli::parse_uint<std::size_t>(core::trim_ascii(*loaded)) : std::nullopt;
 }
 
-[[nodiscard]] auto probe_hugepages() -> HugepageCheck {
-	auto const large = free_pages(hugepage::page_bytes_1gib);
-	auto const small = free_pages(hugepage::page_bytes);
+export [[nodiscard]] auto probe_hugepages(std::filesystem::path const& root) -> HugepageCheck {
+	auto const large = free_pages(root, hugepage::page_bytes_1gib);
+	auto const small = free_pages(root, hugepage::page_bytes);
 	auto const ready = large && small && *large >= kv::host_snapshot_pages_1g && *small >= kv::host_aux_pages_2m;
 	auto const display = [](auto count) { return count ? std::to_string(*count) : std::string{"unavailable"}; };
 	return {.status = ready ? CheckStatus::Pass : CheckStatus::Fail, .node0_1gib_free = large, .node0_2mib_free = small,
@@ -161,14 +161,17 @@ export [[nodiscard]] auto inspect_driver(core::Result<driver::Driver, driver::De
 }
 
 export [[nodiscard]] auto probe_host() -> std::pair<DriverCheck, HugepageCheck> {
-	return {inspect_driver(driver::load()), probe_hugepages()};
+	return {inspect_driver(driver::load()), probe_hugepages(node0_hugepages_dir)};
+}
+
+export [[nodiscard]] auto check_report(DriverCheck d, HugepageCheck h, Bar0Report b) -> CheckReport {
+	return {.overall = std::max({d.status, h.status, b.status}), .driver_check = std::move(d),
+	        .hugepage_check = std::move(h), .bar0_check = std::move(b)};
 }
 
 export [[nodiscard]] auto run_check(CheckOptions const& options) -> CheckReport {
 	auto [d, h] = probe_host();
-	auto b = probe_bar0(options.bar0_root);
-	return {.overall = std::max({d.status, h.status, b.status}), .driver_check = std::move(d),
-	        .hugepage_check = std::move(h), .bar0_check = std::move(b)};
+	return check_report(std::move(d), std::move(h), probe_bar0(options.bar0_root));
 }
 
 export [[nodiscard]] auto format_check_text(CheckReport const& r) -> std::string {

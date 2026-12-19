@@ -112,6 +112,26 @@ auto partial_block_is_shared(t::Context& ctx) -> void {
 	expect_clean(ctx, world);
 }
 
+auto equal_prefixes_keep_their_original_pages(t::Context& ctx) -> void {
+	auto world = World<tiny>{};
+	auto const left = std::vector<Token>{0, 1, 2, 0, 1, 1};
+	auto const right = std::vector<Token>{0, 1, 2, 0, 2, 2};
+	// Independent executions can round differently even where their token blocks agree.
+	std::ignore = world.open(0, left, no_points, OpenMode::VramOnly);
+	std::ignore = world.open(1, right, no_points, OpenMode::VramOnly);
+	if (!ctx.expect(read_all(world, 0, 2) == Progress::Read && read_all(world, 1, 6) == Progress::Read, "both independent prefills")) { return; }
+	auto const a = world.pool().entry(Slot::at(0), 0);
+	auto const b = world.pool().entry(Slot::at(1), 0);
+	world.close(0);
+	world.close(1);
+	ctx.expect(a != b && world.cache().nodes() == 3, "one shared radix edge indexes independent execution histories");
+	auto const tail = std::array<Token, 1>{1};
+	ctx.expect(world.open(0, join(right, tail), no_points, OpenMode::VramOnly) == right.size() && world.pool().entry(Slot::at(0), 0) == b &&
+	               world.open(1, join(left, tail), no_points, OpenMode::VramOnly) == left.size() && world.pool().entry(Slot::at(1), 0) == a,
+	           "both resumes use the exact pages belonging to the restored state");
+	expect_clean(ctx, world);
+}
+
 auto match_is_cut_back_to_point(t::Context& ctx) -> void {
 	auto world = World<tiny>{};
 	auto const seq = std::vector<Token>{0, 1, 2, 0, 1, 2, 2, 2, 1, 0, 1, 2, 0, 1, 1, 1, 2, 0, 2, 1};
@@ -235,7 +255,7 @@ auto snapshot_cap_evicts_oldest(t::Context& ctx) -> void {
 		std::ignore = world.open(s, seq, std::array{Point{.kind = PointKind::PromptEnd, .position = seq.size() - 1}}, OpenMode::VramOnly);
 		std::ignore = read_all(world, s, 8);
 	}
-	ctx.expect(world.reached().refused == 0 && !holds(world, first(a, 4)) && holds(world, first(b, 4)) && holds(world, first(c, 4)),
+	ctx.expect(world.reached().direct_host == 0 && !holds(world, first(a, 4)) && holds(world, first(b, 4)) && holds(world, first(c, 4)),
 	           "the third snapshot displaces the oldest while all slots are active");
 	world.abandon(0);
 	world.close(2);
@@ -283,6 +303,21 @@ auto host_slab_demotes_and_restores_four_state_snapshots(t::Context& ctx) -> voi
 		world.close(1);
 		expect_clean(ctx, world);
 	}
+}
+
+auto full_pool_parks_without_a_vram_snapshot(t::Context& ctx) -> void {
+	constexpr auto full = Geometry{.block_tokens = 4, .pool_blocks = 4, .table_blocks = 5, .snapshot_blocks = 2, .snapshot_capacity = 1};
+	auto world = World<full>{};
+	auto const prompt = std::vector<Token>(full.block_tokens * full.pool_blocks, 1);
+	run_and_close(world, 0, prompt, no_points, prompt.size());
+	auto const continuation = join(prompt, std::array<Token, 1>{2});
+	auto const before = world.peek(continuation);
+	ctx.expect(world.reached().direct_host == 1 && !before.hit && before.host_hit && before.host_hit->length == prompt.size(),
+	           "full pool parks directly from its live slot");
+	ctx.expect(world.open(1, continuation, no_points, OpenMode::PromoteHost) == prompt.size() && world.pool().free_blocks() == 0 &&
+	               world.cache().entries().empty() && world.peek(continuation).host_hit == before.host_hit,
+	           "restoration needs only the live pages and keeps the unpromoted host checkpoint");
+	expect_clean(ctx, world);
 }
 
 auto host_slab_lru_evicts_oldest_when_full(t::Context& ctx) -> void {
@@ -339,6 +374,7 @@ auto main(int argc, char** argv) -> int {
 	              {
 	                  t::test("hit_and_miss", hit_and_miss),
 	                  t::test("partial_block_is_shared", partial_block_is_shared),
+	                  t::test("equal_prefixes_keep_their_original_pages", equal_prefixes_keep_their_original_pages),
 	                  t::test("match_is_cut_back_to_point", match_is_cut_back_to_point),
 	                  t::test("eviction_takes_oldest_leaves_first", eviction_takes_oldest_leaves_first),
 	                  t::test("turns_resume_at_previous_turn", turns_resume_at_previous_turn),
@@ -347,6 +383,7 @@ auto main(int argc, char** argv) -> int {
 	                  t::test("snapshot_cap_evicts_oldest", snapshot_cap_evicts_oldest),
 	                  t::test("long_turn_in_model_pool", long_turn_in_model_pool),
 	                  t::test("host_slab_demotes_and_restores_four_state_snapshots", host_slab_demotes_and_restores_four_state_snapshots),
+	                  t::test("full_pool_parks_without_a_vram_snapshot", full_pool_parks_without_a_vram_snapshot),
 	                  t::test("host_slab_lru_evicts_oldest_when_full", host_slab_lru_evicts_oldest_when_full),
 	                  t::test("edits_reuse_only_matching_tokens", edits_reuse_only_matching_tokens),
 	              });

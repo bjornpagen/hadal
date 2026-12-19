@@ -14,7 +14,7 @@ export struct TokenBytes { Token token; std::string bytes; std::uint32_t row; };
 export struct EndToken { Token token; std::uint32_t row; };
 export struct Layout { std::size_t tokens; std::size_t rows; };
 
-// The parser counts bytes. Reserving a non-UTF-8 lead byte keeps control IDs disjoint without shifting tape offsets.
+// The parser counts bytes. Reserving a non-UTF-8 lead byte keeps control IDs disjoint from text.
 inline constexpr char control_prefix = '\xff';
 [[nodiscard]] consteval auto control(tokenizer::Added marker) -> TokenBytes {
 	auto code = std::string{tokenizer::entry(marker).spelling};

@@ -106,7 +106,14 @@ auto main() -> int {
 	std::println("vocabulary built in {:.1f} ms", microseconds(Clock::now() - began) / 1000.0);
 	auto const walker = support::make_walker(tokenizer);
 
-	std::println("\ncompile times (the http boundary compiles every request):");
+	std::println("\ncompile times:");
+	auto const wire = support::unhex(support::balanced_hex);
+	auto const pairs = [&] {
+		return request({grammar::CustomTool{.name = "pairs", .input = grammar::read_typecomb(wire).value()}},
+		               grammar::Calls::Required, grammar::PlainText{}, grammar::Reasoning::Direct);
+	};
+	time_compile("TCB1 read, check and bind", 20, [&] { return grammar::compile(pairs()); });
+	auto const registered = pairs();
 	auto const plain = request({}, grammar::Calls::None, grammar::PlainText{}, grammar::Reasoning::Thinking);
 	auto const tools = request(
 	    {tool("get_weather", std::string{weather}),
@@ -125,6 +132,7 @@ auto main() -> int {
 	auto const output_benches = std::vector<std::tuple<std::string_view, std::size_t, grammar::OutputRequest>>{
 	    {"plain chat, thinking", 20, plain},
 	    {"two tools, auto", 20, tools},
+	    {"TCB1 bind checked pairs", 20, registered},
 	    {"json schema content", 20, request({}, grammar::Calls::None, grammar::JsonSchema{.schema = std::string{answer}}, grammar::Reasoning::Direct)},
 	    {"5000 properties (the bound)", 3, request({}, grammar::Calls::None, grammar::JsonSchema{.schema = wide}, grammar::Reasoning::Direct)},
 	    {"5000 properties as tool parameters", 3, request({tool("wide", wide)}, grammar::Calls::Auto, grammar::PlainText{}, grammar::Reasoning::Direct)},
@@ -153,6 +161,7 @@ auto main() -> int {
 	auto const scenarios = std::to_array<std::pair<std::string_view, grammar::OutputRequest>>({
 	    {"reasoning and free content", plain},
 	    {"thinking, tools auto", tools},
+	    {"registered TCB1 pairs", registered},
 	    {"tool call required", request({tool("get_weather", std::string{weather})}, grammar::Calls::Required, grammar::PlainText{}, grammar::Reasoning::Direct)},
 	    {"json schema content", request({}, grammar::Calls::None, grammar::JsonSchema{.schema = std::string{answer}}, grammar::Reasoning::Direct)},
 	    {"json object content", request({}, grammar::Calls::None, grammar::JsonObject{}, grammar::Reasoning::Direct)},
@@ -178,20 +187,32 @@ auto main() -> int {
 	auto const jf_schema = grammar::compile_regex(R"(\x1e\x1f\x1e\x1f\x1e\x1f[a-z]+)");
 	engine::core::invariant(jf_schema.has_value());
 	auto jf_matcher = grammar::Matcher::make(*jf_schema, grammar::engine_layout);
-	auto const jf_warm = jf_matcher.mask(vocabulary);
-	engine::core::invariant(jf_warm.has_value());
 	auto jf_samples = std::vector<Clock::duration>{};
+	auto commit_samples = std::vector<Clock::duration>{};
 	jf_samples.reserve(500);
+	commit_samples.reserve(500);
 	auto jf_tokens = std::size_t{0};
 	for (auto iter = std::size_t{0}; iter < 500; ++iter) {
+		// Each cycle starts with a computed anchor mask and no tentative path.
+		engine::core::invariant(jf_matcher.mask(vocabulary).has_value());
+		auto const before = jf_matcher.mask_builds();
 		auto const t0 = Clock::now();
 		auto const chain = jf_matcher.forced_chain(vocabulary, 16);
 		jf_samples.push_back(Clock::now() - t0);
 		engine::core::invariant(chain.has_value() && chain->size() == 6);
+		auto const t1 = Clock::now();
+		for (auto const token : *chain) {
+			engine::core::invariant(jf_matcher.advance(vocabulary, token).has_value());
+			engine::core::invariant(jf_matcher.mask(vocabulary).has_value());
+		}
+		commit_samples.push_back(Clock::now() - t1);
+		engine::core::invariant(jf_matcher.mask_builds() - before == chain->size());
 		jf_tokens += chain->size();
+		jf_matcher.rollback(chain->size());
 	}
 	engine::core::invariant(jf_tokens == 3000);
-	percentiles("forced_chain 6-tok (real 248K vocab)", std::move(jf_samples));
+	percentiles("discover six forced tokens", std::move(jf_samples));
+	percentiles("commit six tokens and reuse their masks", std::move(commit_samples));
 
 	auto tok_text = std::string{};
 	for (auto rep = 0; rep < 32; ++rep) {

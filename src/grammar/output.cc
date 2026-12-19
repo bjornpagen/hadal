@@ -13,6 +13,8 @@ import :compiled;
 import :literals;
 import :schema;
 import :lark;
+import :typecomb;
+import :guarded;
 
 namespace engine::grammar {
 
@@ -20,7 +22,7 @@ export struct FunctionTool { std::string name; std::optional<std::string> parame
 export struct TextInput { [[nodiscard]] auto operator==(TextInput const&) const -> bool = default; };
 export struct LarkInput { std::string definition; [[nodiscard]] auto operator==(LarkInput const&) const -> bool = default; };
 export struct RegexInput { std::string definition; [[nodiscard]] auto operator==(RegexInput const&) const -> bool = default; };
-export using CustomInput = std::variant<TextInput, LarkInput, RegexInput>;
+export using CustomInput = std::variant<TextInput, LarkInput, RegexInput, TypecombInput>;
 export struct CustomTool { std::string name; CustomInput input; [[nodiscard]] auto operator==(CustomTool const&) const -> bool = default; };
 export inline constexpr std::string_view custom_parameter = "input";
 export using Tool = std::variant<FunctionTool, CustomTool>;
@@ -111,6 +113,18 @@ struct Callable { std::vector<std::size_t> tools; Calls calls; };
 			        if (!parsed) { return refuse_regex(parsed.error(), at); }
 			        builder.rule(out, {open, parameter, raw_value(builder, SomeStrings{.values = *parsed}, regex::nothing), close});
 			        return out;
+		        },
+		        [&](TypecombInput const& entry) -> Result<Symbol> {
+			        return typecomb::guarded(builder, entry).transform([&](Nonterminal body) -> Symbol {
+				        // A byte may start the delimiter or continue the body. Both paths must scan the same unit.
+				        auto rhs = std::vector<Symbol>{open, parameter, body};
+				        for (auto const ch : parameter_close) {
+					        rhs.push_back(builder.lexeme(store.byte(std::bit_cast<std::uint8_t>(ch)), Mode::Lazy, std::nullopt));
+				        }
+				        rhs.push_back(close);
+				        builder.rule(out, std::move(rhs));
+				        return out;
+			        });
 		        },
 		        [&](LarkInput const& lark_in) -> Result<Symbol> {
 			        auto const region = builder.region(parameter_text(builder), parameter_close);

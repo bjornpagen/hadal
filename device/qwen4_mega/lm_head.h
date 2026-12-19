@@ -82,14 +82,17 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 	};
 
 	unsigned const total_warps = static_cast<unsigned>(persistent_ctas) * warps, global_warp = exec.cta * warps + exec.warp;
-	bool const use_screened_fast = params.grammar_mask == nullptr;
 	static_assert(model::sampled_vocabulary >= model::vocab_per_card + top_k);
 	unsigned const rows = static_cast<unsigned>(params.card == model::Card::One ? model::sampled_vocabulary - model::vocab_per_card : model::vocab_per_card);
 	bool can_sample = exec.cta == 0U && exec.tid == 0U && params.card == model::Card::Zero;
 
 	// Other CTAs can publish the next tile while CTA 0 is still reducing this one. Keep full row offsets.
-	for (unsigned base = 0U; base < params.active_rows; base += row_tile) {
-		unsigned const remaining = params.active_rows - base, nb = remaining < row_tile ? remaining : row_tile;
+	for (unsigned base = 0U; base < params.active_rows;) {
+		unsigned const nb = params.masks.width(base, params.active_rows - base);
+		auto const work = params.masks.work(base);
+		auto const mask = [&] __attribute__((always_inline)) (unsigned b) {
+			return params.grammar_mask + (static_cast<model::Count>(params.masks.index(base)) + b) * lm_head_mask_words_u32;
+		};
 
 		for (unsigned b = 0U; b < nb; ++b) {
 			unsigned const row = base + b;
@@ -98,7 +101,7 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 #pragma unroll
 			for (unsigned i = 0U; i < 8U; ++i) { sh.h[b][exec.tid * 8U + i] = hv[i]; }
 			for (unsigned i = exec.lane; i < top_k; i += 32U) { sh.warp_top64[b][warp_base + i] = qwen4::padding; }
-			if (use_screened_fast) {
+			if (work != LogitWork::Sparse) {
 				exec.sync_cta();
 				double l1 = 0.0, l2 = 0.0;
 				qwen4::compute_act_norms_f64(sh.h[b], sh.norm_l1_warp, sh.norm_l2_warp, exec.tid, exec.warp, exec.lane, exec, l1, l2);
@@ -107,7 +110,7 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 		}
 		exec.sync_cta();
 
-		if (use_screened_fast) {
+		if (work != LogitWork::Sparse) {
 			for (unsigned local_r = global_warp; local_r < rows; local_r += total_warps) {
 				unsigned const global_tok = card_vocab_base + local_r;
 				auto const meta = qwen4::load_screen_meta(planes.row_meta[local_r], once);
@@ -117,6 +120,11 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 #pragma unroll
 					for (unsigned b = 0U; b < row_tile; ++b) {
 						if (b >= nb) { break; }
+						// An illegal high score must never contribute a seed or raise the exact cutoff.
+						if (work == LogitWork::Screened && !qwen4::present(mask(b), local_r)) {
+							row_upper[b * model::vocab_per_card + local_r] = qwen4::padding.logit;
+							continue;
+						}
 						unsigned const row = base + b;
 						auto const score = qwen4::compute_sound_screen_bounds(qsum[b], meta, sh.norm_l1[b], sh.norm_l2[b],
 						    token_presence_penalty(params, row, params.row_slots[row], local_r, global_tok));
@@ -134,6 +142,8 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 					float min_seed = __builtin_inff();
 					for (unsigned s_idx = exec.warp; s_idx < top_k; s_idx += warps) {
 						unsigned const sr = static_cast<unsigned>(sh.cta_top64[s_idx].id);
+						// A globally broad legal set may have fewer than top_k candidates on this rank.
+						if (sr >= rows) { min_seed = qwen4::padding.logit; break; }
 						float const exact_l = score_exact(b, row, slot, sr, card_vocab_base + sr);
 						if (exec.lane == 0U) { min_seed = __builtin_fminf(min_seed, exact_l); }
 					}
@@ -157,7 +167,7 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 				prims::sync_warp();
 				for (unsigned local_r = global_warp; local_r < rows; local_r += total_warps) {
 					unsigned const global_tok = card_vocab_base + local_r;
-					if (upper_row[local_r] < tau) { continue; }
+					if (!qwen4::can_rescore(upper_row[local_r], tau)) { continue; }
 					float const exact_logit = score_exact(b, row, slot, local_r, global_tok);
 					if (exec.lane == 0U) { qwen4::insert_topk_sorted<top_k>(sh.warp_top64[b] + warp_base, {.logit = exact_logit, .id = static_cast<int>(global_tok)}); }
 				}
@@ -165,7 +175,7 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 		} else {
 			for (unsigned b = 0U; b < nb; ++b) {
 				unsigned const row = base + b, slot = params.row_slots[row];
-				unsigned const* const mask_row = params.grammar_mask + static_cast<model::Count>(row) * lm_head_mask_words_u32;
+				unsigned const* const mask_row = mask(b);
 				for (unsigned g = global_warp; g < static_cast<unsigned>(lm_head_mask_words_u32); g += total_warps) {
 					for (unsigned m = prims::broadcast(exec.lane == 0U ? prims::load_word(mask_row + g, once) : 0U, 0U); m != 0U; m &= m - 1U) {
 						unsigned const local_r = g * 32U + static_cast<unsigned>(__builtin_ctz(m)), global_tok = card_vocab_base + local_r;
@@ -193,6 +203,7 @@ __attribute__((device, always_inline)) inline void run_lm_head_and_sample(MegaEx
 				}
 			}
 		}
+		base += nb;
 	}
 
 	// A bad row must still complete every later exchange before the host can refuse this step.

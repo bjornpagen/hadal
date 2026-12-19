@@ -5,6 +5,7 @@ import std;
 import engine.core;
 import engine.http;
 import engine.json;
+import engine.sha256;
 import :boundary;
 import :error;
 
@@ -84,6 +85,29 @@ export [[nodiscard]] auto status_body(std::optional<Snapshot> const& snapshot) -
 					}
 				});
 				engine.integer("queued", snapshot->queued);
+				engine.string("sources_sha256", std::format("{}", snapshot->sources));
+				auto const wall_time = [&](std::string_view name, PhaseTimes const& times) {
+					engine.object(name, [&](json::Members<O>& w) {
+						w.integer("prepare", times.prepare.count()); w.integer("submit", times.submit.count());
+						w.integer("finish", times.finish.count()); w.integer("replay", times.replay.count());
+					});
+				};
+				wall_time("decode_ns", snapshot->decode_wall);
+				wall_time("prefill_ns", snapshot->prefill_wall);
+				if (auto const& p = snapshot->profile) {
+					engine.object("profile", [&](json::Members<O>& w) {
+						w.integer("admissions", p->admissions);
+						w.integer("queue_ns", p->queue.count()); w.integer("assembly_ns", p->assembly.count());
+						w.integer("snapshot_copies", p->snapshot_copies); w.integer("kv_drains", p->kv_drains);
+						w.integer("kv_submit_ns", p->kv_submit.count()); w.integer("kv_wait_ns", p->kv_wait.count());
+						w.integer("decode_check_ns", p->decode_check.count()); w.integer("prefill_check_ns", p->prefill_check.count());
+						auto const streams = [&](std::string_view name, auto const& times) {
+							w.array(name, [&](json::Elements<O>& ranks) { for (auto const time : times) { ranks.integer(time.count()); } });
+						};
+						streams("decode_stream_ns", p->decode_stream);
+						streams("prefill_stream_ns", p->prefill_stream);
+					});
+				}
 				engine.object("kv_pool", [&snapshot](json::Members<O>& p) {
 					p.integer("blocks", snapshot->pool.blocks);
 					p.integer("used_blocks", snapshot->pool.used_blocks);
@@ -98,11 +122,20 @@ export [[nodiscard]] auto status_body(std::optional<Snapshot> const& snapshot) -
 					w.integer("restores", h.restored.count); w.integer("restored_bytes", h.restored.bytes);
 				});
 				auto const& c = snapshot->counters;
-				engine.object("counters", [&c](json::Members<O>& w) {
+				engine.object("counters", [&c, &snapshot](json::Members<O>& w) {
 					w.integer("cycles", c.cycles); w.integer("drafted_tokens", c.drafted_tokens);
 					w.integer("accepted_tokens", c.accepted_tokens); w.integer("prefill_chunks", c.prefill_chunks);
 					w.integer("prefill_tokens", c.prefill_tokens); w.integer("preemptions", c.preemptions);
 					w.integer("snapshots_refused", c.snapshots_refused); w.integer("replayed_tokens", c.replayed_tokens);
+					// Scheduler acceptances count drafts. Only decode occupancy belongs in their denominator.
+					auto const& d = snapshot->decode_wall;
+					auto const seconds = std::chrono::duration<double>{d.prepare + d.submit + d.finish + d.replay}.count();
+					auto const rate = [&](std::string_view key, double divisor) {
+						if (divisor > 0) { w.real(key, static_cast<double>(c.accepted_tokens) / divisor); }
+						else { w.null(key); }
+					};
+					rate("accepted_drafts_per_cycle", static_cast<double>(c.cycles));
+					rate("accepted_drafts_per_decode_second", seconds);
 				});
 			});
 		});

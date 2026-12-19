@@ -75,7 +75,8 @@ constexpr auto efforts = std::array{json::Effort::None, json::Effort::Low, json:
 
 [[nodiscard]] auto submission(openai::Prompt prompt, std::vector<json::Tool> tools, json::Effort effort, std::uint64_t seed) -> openai::Submission {
 	auto const params = engine::sampling::parse({.temperature = std::nullopt, .top_p = std::nullopt}, engine::sampling::thinking_defaults, seed);
-	auto compiled = openai::compile_output(openai::output_request(tools, json::ToolChoiceMode::Auto, json::TextFormatMode::Text, effort));
+	auto catalog = openai::GrammarCatalog{};
+	auto compiled = openai::compile_output(tools, json::ToolChoiceMode::Auto, json::TextFormatMode::Text, effort, catalog);
 	core::invariant(params.has_value() && compiled.has_value());
 	return {.tag = std::format("req-{}", seed), .prompt = std::move(prompt), .grammar = *std::move(compiled),
 	        .tools = std::move(tools), .sampling = *params, .limit = sched::AtMost{.tokens = 1 + (seed % 100)}};
@@ -141,7 +142,8 @@ constexpr auto efforts = std::array{json::Effort::None, json::Effort::Low, json:
 	auto const tools = std::vector<json::Tool>{{.name = "run", .description = std::nullopt, .input = json::CustomTool{.grammar = std::nullopt}}};
 	auto conv = chat::conversation({.instructions = std::nullopt, .items = std::vector<json::InputItem>{json::MessageItem{.role = json::Role::User, .text = "go"}},
 	                                .tools = tools, .effort = json::Effort::None});
-	auto compiled = openai::compile_output(openai::output_request(tools, json::ToolChoiceMode::None, json::TextFormatMode::JsonObject, json::Effort::None));
+	auto catalog = openai::GrammarCatalog{};
+	auto compiled = openai::compile_output(tools, json::ToolChoiceMode::None, json::TextFormatMode::JsonObject, json::Effort::None, catalog);
 	if (!compiled || !*compiled) { return false; }
 	auto direct = engine::grammar::Matcher::make(compiled->value(), engine::grammar::engine_layout);
 	auto asked = submission(openai::Fresh{.conversation = std::move(conv)}, tools, json::Effort::None, 7);
@@ -216,7 +218,7 @@ struct Heard {
 	       heard.ended.size() == 2 &&
 	       heard.begun[0] == openai::CallBegin{.index = 0, .name = "get_weather", .callee = openai::Callee::Function} &&
 	       heard.begun[1] == openai::CallBegin{.index = 1, .name = "run", .callee = openai::Callee::Custom} &&
-	       heard.deltas[0] == whole->calls[0].arguments &&
+	       heard.deltas[0] == whole->calls[0].arguments && heard.deltas[1] == heard.ended[1].text &&
 	       heard.ended[0] == openai::CallEnd{.index = 0, .text = whole->calls[0].arguments, .closing = openai::Closing::Closed} &&
 	       heard.ended[1] == openai::CallEnd{.index = 1, .text = R"(ls -la "x\y")", .closing = openai::Closing::Closed} && heard.finished &&
 	       heard.finished->ending == openai::Ending{sched::Stopped{.sequence = {1, 2, 3}}} &&
@@ -248,12 +250,53 @@ struct Heard {
 	return !heard.split && heard.content == "word 日本\xef\xbf\xbd" && heard.finished && heard.finished->usage.reasoning_tokens == 0;
 }
 
+[[nodiscard]] auto typecomb_streams_raw_input(tok::Tokenizer const& tokenizer) -> bool {
+	auto const tools = std::array{json::Tool{
+	    .name = "run", .description = std::nullopt,
+	    .input = json::CustomTool{.grammar = json::Grammar{.syntax = json::GrammarSyntax::Typecomb, .definition = std::string(64, 'a')}}}};
+	auto parser = chat::Parser::make(tools, chat::Thinking::Disabled);
+	if (!parser) { return false; }
+	parser->stream_declared_parameters();
+	auto reply = openai::Reply{*std::move(parser), tools, chat::Thinking::Disabled};
+	auto const opening = output_tokens(tokenizer, "<tool_call>\n<function=run>\n<parameter=input>\n");
+	auto const body = std::string_view{" 日😀 \t\n</paramX>\r\n\"\\ "};
+	auto streamed = std::string{};
+	for (auto const id : opening) {
+		for (auto const& output : reply.feed(tokenizer, id)) {
+			if (!std::holds_alternative<openai::CallBegin>(output)) { return false; }
+		}
+	}
+	for (auto const byte : body) {
+		for (auto const& output : reply.feed(tokenizer, byte_token(tokenizer, byte))) {
+			auto const delta = core::alternative<openai::CallDelta>(output);
+			if (!delta || !core::utf8::valid(delta->text) || delta->text.empty()) { return false; }
+			streamed.append(delta->text);
+			if (!body.starts_with(streamed)) { return false; }
+		}
+	}
+	if (streamed != body) { return false; }
+	auto const closing = output_tokens(tokenizer, "\n</parameter>\n</function>\n</tool_call>");
+	auto ended = std::size_t{0};
+	for (auto const id : closing) {
+		for (auto const& output : reply.feed(tokenizer, id)) {
+			auto const end = core::alternative<openai::CallEnd>(output);
+			if (!end || end->text != body || end->closing != openai::Closing::Closed) { return false; }
+			++ended;
+		}
+	}
+	return ended == 1;
+}
+
 [[nodiscard]] auto cut_calls_are_marked(tok::Tokenizer const& tokenizer) -> bool {
 	auto const tools = std::vector<json::Tool>{{.name = "run", .description = std::nullopt, .input = json::CustomTool{.grammar = std::nullopt}}};
 	auto const open = output_tokens(tokenizer, "<tool_call>\n<function=run>\n<parameter=input>\nrm\n</parameter>\n");
 	auto const cut = run(tokenizer, open, tools, chat::Thinking::Disabled, sched::Truncated{.sequence = {}});
 	auto const ended = run(tokenizer, open, tools, chat::Thinking::Disabled, sched::Stopped{.sequence = {}});
-	return cut.ended.size() == 1 && cut.ended[0] == openai::CallEnd{.index = 0, .text = "rm", .closing = openai::Closing::CutOff} &&
+	auto const partial = output_tokens(tokenizer, "<tool_call>\n<function=run>\n<parameter=input>\nx\n</para");
+	auto const prefix = run(tokenizer, partial, tools, chat::Thinking::Disabled, sched::Truncated{.sequence = {}});
+	return prefix.deltas == std::vector<std::string>{"x\n</para"} && prefix.ended.size() == 1 &&
+	       prefix.ended[0] == openai::CallEnd{.index = 0, .text = "x\n</para", .closing = openai::Closing::CutOff} &&
+	       cut.ended.size() == 1 && cut.ended[0] == openai::CallEnd{.index = 0, .text = "rm", .closing = openai::Closing::CutOff} &&
 	       ended.ended.size() == 1 && ended.ended[0].closing == openai::Closing::Closed;
 }
 
@@ -275,6 +318,10 @@ struct Heard {
 	auto const snapshot = openai::Snapshot{.slots = {}, .queued = 3, .pool = {}, .counters = {}};
 	auto const transient = openai::EngineError<CardFailure>{.cause = CardFailure{.retried = core::Retry::Transient}};
 	auto const failed = front->failed(transient);
+	auto const batched = front->batch(batch);
+	auto const status = front->status(snapshot);
+	auto const outputs = core::alternative<openai::Outputs>(batched);
+	auto const reported = core::alternative<openai::Snapshot>(status);
 	auto const fault = engine::grammar::MatchError{.fault = engine::grammar::MatchFault::RowTooLarge};
 	auto const cancel_usage = json::Usage{.input_tokens = 10, .cached_tokens = 2, .output_tokens = 4, .reasoning_tokens = 1};
 	return front->accepted() == openai::Output{openai::Accepted{}} &&
@@ -282,7 +329,7 @@ struct Heard {
 	       front->cancelled() == openai::Output{openai::Cancelled{}} &&
 	       front->cancelled(cancel_usage) == openai::Output{openai::Cancelled{.usage = cancel_usage}} &&
 	       front->overran(fault) == openai::Output{openai::Overran{.fault = fault}} &&
-	       front->batch(batch) == openai::Update{openai::Outputs{.items = batch}} && front->status(snapshot) == openai::Update{snapshot} &&
+	       outputs && outputs->items == batch && reported && *reported == snapshot &&
 	       std::holds_alternative<openai::EngineFailed>(failed) &&
 	       std::get<openai::EngineFailed>(failed).reason == openai::describe(transient) &&
 	       std::get<openai::EngineFailed>(failed).reason.contains("the cards disagree on ticket 7");
@@ -313,6 +360,7 @@ auto main(int argc, char** argv) -> int {
 	add_tok("replies_say_what_parser_says", replies_say_what_the_parser_says);
 	add_tok("literal_tag_tokens_stay_content", literal_tag_tokens_stay_content_in_reply);
 	add_tok("split_characters_arrive_whole", split_characters_arrive_whole);
+	add_tok("typecomb_streams_raw_input", typecomb_streams_raw_input);
 	add_tok("cut_calls_are_marked", cut_calls_are_marked);
 	add_tok("reply_usage_of_projects_reasoning_for_cancel", reply_usage_of_projects_reasoning_for_cancel);
 	suite.add("front_maps_engine_verdicts", [](t::Context& ctx) { ctx.expect(the_front_maps_the_engine(), "front maps verdicts"); });

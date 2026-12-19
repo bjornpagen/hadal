@@ -16,10 +16,10 @@ static_assert(max_resource_id_bytes == 37);
 export inline constexpr std::size_t max_header_count = 48;
 
 enum class Expectation : std::uint8_t { None, Continue };
-enum class BodyTarget : std::uint8_t { CreateResponse, CreateChatCompletion };
+enum class BodyTarget : std::uint8_t { RegisterGrammar, CreateResponse, CreateChatCompletion };
 enum class Reads : std::uint8_t { Nothing, Query, Body };
 enum class Target : std::uint8_t {
-	CreateResponse, CreateChatCompletion, RetrieveResponse, DeleteResponse, ListInputItems, CancelResponse, ListModels, Health, Status,
+	RegisterGrammar, CreateResponse, CreateChatCompletion, RetrieveResponse, DeleteResponse, ListInputItems, CancelResponse, ListModels, Health, Status,
 };
 
 struct Creating { BodyTarget target; std::size_t body_length; Expectation expectation; };
@@ -47,7 +47,8 @@ consteval auto route_entry(std::string_view path, Method method, Target target, 
 	return {.path = path, .method = method, .target = target, .reads = reads, .query_parameters = query_parameters};
 }
 
-constexpr auto route_table = std::array<RouteEntry, 9>{{
+constexpr auto route_table = std::array<RouteEntry, 10>{{
+    route_entry("/v1/grammars", Method::Post, Target::RegisterGrammar, Reads::Body, 0),
     route_entry("/v1/responses", Method::Post, Target::CreateResponse, Reads::Body, 0),
     route_entry("/v1/chat/completions", Method::Post, Target::CreateChatCompletion, Reads::Body, 0),
     route_entry("/v1/responses/{id}", Method::Get, Target::RetrieveResponse, Reads::Query, 2),
@@ -219,7 +220,7 @@ struct FoundRoute { Target target; Reads reads; std::optional<ResourceId> id; };
 	return query;
 }
 
-template<std::size_t MaxBody>
+template<BodyBounds B>
 [[nodiscard]] auto route(std::string_view method, std::string_view target, std::optional<std::size_t> length, Expectation expectation)
     -> core::Result<Routed, HttpError> {
 	auto const q = target.find('?');
@@ -241,7 +242,9 @@ template<std::size_t MaxBody>
 	if (found->reads != Reads::Body && body_length != 0) {
 		return std::unexpected(HttpError{HttpErrorKind::BodyNotAllowed});
 	}
-	if (body_length > MaxBody) {
+	static_assert(B.grammar_bytes <= B.bytes);
+	auto const bound = found->target == Target::RegisterGrammar ? B.grammar_bytes : B.bytes;
+	if (body_length > bound) {
 		return std::unexpected(HttpError{HttpErrorKind::BodyTooLarge});
 	}
 	auto const take_id = [&found] {
@@ -250,6 +253,7 @@ template<std::size_t MaxBody>
 	};
 	auto const expect = body_length != 0 ? expectation : Expectation::None;
 	switch (found->target) {
+	case Target::RegisterGrammar: return Creating{.target = BodyTarget::RegisterGrammar, .body_length = body_length, .expectation = expect};
 	case Target::CreateResponse: return Creating{.target = BodyTarget::CreateResponse, .body_length = body_length, .expectation = expect};
 	case Target::CreateChatCompletion:
 		return Creating{.target = BodyTarget::CreateChatCompletion, .body_length = body_length, .expectation = expect};
@@ -265,7 +269,7 @@ template<std::size_t MaxBody>
 }
 
 /** Parses and validates one HTTP/1.1 request head (without the terminating CRLF CRLF). */
-template<std::size_t MaxBody>
+template<BodyBounds B>
 [[nodiscard]] auto parse_head(std::string_view head) -> core::Result<Head, HttpError> {
 	auto const req_line = next_line(head);
 	auto const sp1 = req_line.find(' ');
@@ -284,6 +288,7 @@ template<std::size_t MaxBody>
 	}
 
 	auto hosts = std::size_t{0};
+	auto media = std::optional<std::string_view>{};
 	auto lengths = std::size_t{0};
 	auto ids = std::size_t{0};
 	auto count = std::size_t{0};
@@ -308,6 +313,9 @@ template<std::size_t MaxBody>
 		}
 		if (core::equal_ascii_fold(name, "Host")) {
 			++hosts;
+		} else if (core::equal_ascii_fold(name, "Content-Type")) {
+			if (media) { return std::unexpected(HttpError{HttpErrorKind::Malformed}); }
+			media = value;
 		} else if (core::equal_ascii_fold(name, "Content-Length")) {
 			++lengths;
 			length_str = value;
@@ -337,9 +345,13 @@ template<std::size_t MaxBody>
 	if (lengths > 1 || (lengths == 1 && !length)) {
 		return std::unexpected(HttpError{HttpErrorKind::BadContentLength});
 	}
-	auto routed = route<MaxBody>(method, target, length, expect ? Expectation::Continue : Expectation::None);
+	auto routed = route<B>(method, target, length, expect ? Expectation::Continue : Expectation::None);
 	if (!routed) {
 		return std::unexpected(routed.error());
+	}
+	if (auto const create = core::alternative<Creating>(*routed); create && create->target == BodyTarget::RegisterGrammar &&
+	    (!media || !core::equal_ascii_fold(*media, "application/octet-stream"))) {
+		return std::unexpected(HttpError{HttpErrorKind::Malformed});
 	}
 	if (expect && !core::equal_ascii_fold(*expect, "100-continue")) {
 		return std::unexpected(HttpError{HttpErrorKind::UnsupportedExpectation});

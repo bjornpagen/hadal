@@ -284,6 +284,30 @@ static_assert(mega_workspace.total_bytes <= model::prefill_workspace.reduction_f
 
 static_assert(model::slots <= 8 * sizeof(unsigned) && model::max_verify_rows <= persistent_ctas);
 
+using qwen4::LogitWork;
+
+// Only constrained rows occupy DMA space. Both ranks must tile the same rows or their exchange epochs diverge.
+struct MaskPlan {
+	unsigned long long constrained, sparse;
+	static_assert(model::max_verify_rows <= 8 * sizeof(constrained));
+
+	[[nodiscard]] constexpr auto work(unsigned row) const -> LogitWork {
+		auto const bit = 1ULL << row;
+		if ((constrained & bit) == 0) { return LogitWork::Open; }
+		return (sparse & bit) != 0 ? LogitWork::Sparse : LogitWork::Screened;
+	}
+	[[nodiscard]] constexpr auto index(unsigned row) const -> unsigned {
+		return static_cast<unsigned>(__builtin_popcountll(constrained & ((1ULL << row) - 1ULL)));
+	}
+	[[nodiscard]] constexpr auto width(unsigned first, unsigned remaining) const -> unsigned {
+		auto const limit = remaining < lm_head_row_tile ? remaining : lm_head_row_tile;
+		if (constrained == 0) { return limit; }
+		auto count = 1U;
+		while (count < limit && work(first + count) == work(first)) { ++count; }
+		return count;
+	}
+};
+
 struct MegaParams {
 	MegaWeights const* weights;
 	unsigned char *workspace, *peer_workspace;
@@ -296,6 +320,7 @@ struct MegaParams {
 	unsigned const *block_tables, *token_ids, *row_slots, *row_positions;
 	// Verification packs every proposal behind its anchor. Only the slot indices can have gaps.
 	unsigned active_rows, slot_mask;
+	MaskPlan masks;
 	unsigned const *grammar_mask, *presence_bitsets;
 	float const* presence_penalties;
 	sampling::Rule const* sampling_rules;

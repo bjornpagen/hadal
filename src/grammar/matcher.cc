@@ -8,7 +8,6 @@ import engine.regex;
 import engine.tokenizer;
 import :compiled;
 import :parser;
-import :tape;
 import :tokens;
 
 namespace engine::grammar {
@@ -77,22 +76,143 @@ export [[nodiscard]] auto card_rows_u32(MaskView const& mask, model::Card card) 
 }
 
 enum class Phase : std::uint8_t { Open, Ended };
-enum class MaskState : std::uint8_t { Stale, Fresh };
+struct Choices { Bits bits; std::optional<Completion> acceptance; };
+struct Tentative { Token token; Position position; Phase phase; Choices choices; };
 enum class Containment : std::uint8_t { Unknown, Contained, Escapes };
 inline constexpr std::size_t containment_budget = 64;
 
-/** Per-request constrained decoder: incremental advance, rollback, containment-accelerated masking, and jump-forward. */
+/** A request uses one immutable vocabulary throughout. Probes may share a legal prefix until verification settles it. */
 export class Matcher {
 public:
 	[[nodiscard]] static auto make(Grammar grammar, Layout layout) -> Matcher { return Matcher{std::move(grammar), layout}; }
 
 	[[nodiscard]] auto advance(Vocabulary const& vocabulary, Token token) -> core::Result<void, MatchError> {
 		if (phase_ == Phase::Ended) { return std::unexpected(MatchError{.fault = MatchFault::Ended}); }
+		// A later fill at a speculative ancestor could replace its staged Earley descendants.
+		if (depth_ && !choices_.acceptance) {
+			if (auto current = mask(vocabulary); !current) { return std::unexpected(current.error()); }
+		}
+		auto const depth = depth_.value_or(0);
+		if (depth < tentative_.size() && tentative_[depth].token == token) {
+			auto& next = tentative_[depth];
+			history_.push_back(committed_);
+			if (next.phase == Phase::Open) { committed_bytes_.append(vocabulary.bytes(token).value()); }
+			committed_ = next.position;
+			phase_ = next.phase;
+			std::swap(choices_, next.choices);
+			if (depth_) { ++*depth_; }
+			else { tentative_.pop_front(); }
+			return {};
+		}
+		// A different suffix or a verifier replacement invalidates just the diverging tail.
+		if (depth < tentative_.size()) {
+			tentative_.resize(depth);
+			parser_.truncate(committed_.top);
+		}
+		auto const result = step(vocabulary, token);
+		if (!result) { return result; }
+		if (depth_) {
+			// The target always needs its own row in addition to the draft.
+			core::invariant(tentative_.size() + 1 < model::max_verify_rows);
+			tentative_.push_back({.token = token, .position = committed_, .phase = phase_, .choices = std::exchange(choices_, {})});
+			++*depth_;
+		} else {
+			choices_.acceptance.reset();
+		}
+		return {};
+	}
+
+	auto discard_tentative() -> void {
+		core::invariant(!depth_);
+		if (tentative_.empty()) { return; }
+		tentative_.clear();
+		parser_.truncate(committed_.top);
+	}
+
+	auto rollback(std::size_t tokens) -> void {
+		core::invariant(!depth_ && tokens <= history_.size());
+		if (tokens == 0) { return; }
+		committed_ = history_[history_.size() - tokens];
+		history_.resize(history_.size() - tokens);
+		committed_bytes_.resize(committed_.byte_offset);
+		phase_ = Phase::Open;
+		choices_.acceptance.reset();
+		tentative_.clear();
+		parser_.truncate(committed_.top);
+	}
+
+	[[nodiscard]] auto committed() const -> std::size_t { return history_.size(); }
+	[[nodiscard]] auto accepting() -> bool {
+		if (choices_.acceptance) { return *choices_.acceptance == Completion::Complete; }
+		return phase_ == Phase::Open && parser_.accepting(grammar_, committed_, committed_bytes_);
+	}
+	[[nodiscard]] auto ended() const -> bool { return phase_ == Phase::Ended; }
+	[[nodiscard]] auto footprint() const -> std::pair<std::size_t, std::size_t> { return {parser_.lexer_states(), parser_.rows()}; }
+	[[nodiscard]] auto peak_row_items() const -> std::size_t { return parser_.peak_row_items(); }
+
+	[[nodiscard]] auto mask_builds() const -> std::uint64_t { return mask_gen_; }
+
+	[[nodiscard]] auto mask(Vocabulary const& vocabulary) -> core::Result<MaskView, MatchError> {
+		if (!choices_.acceptance) {
+			if (auto const fault = fill_mask(vocabulary)) { choices_.acceptance.reset(); return std::unexpected(*fault); }
+		}
+		return view();
+	}
+
+	/** Restore the anchor after inspecting a tentative path. Completed rows survive until commit or divergence. */
+	[[nodiscard]] auto probe(Vocabulary const& vocabulary, auto inspect) {
+		core::invariant(!depth_);
+		if (auto first = mask(vocabulary); !first) { return decltype(inspect(*this)){std::unexpected(first.error())}; }
+		auto const before = committed_;
+		auto const phase = phase_;
+		depth_ = 0;
+		auto result = inspect(*this);
+		auto const advanced = depth_.value();
+		history_.resize(history_.size() - advanced);
+		for (auto i = advanced; i > 0; --i) { std::swap(choices_, tentative_[i - 1].choices); }
+		depth_.reset();
+		committed_ = before;
+		phase_ = phase;
+		committed_bytes_.resize(before.byte_offset);
+		if (!result) { discard_tentative(); }
+		return result;
+	}
+
+	[[nodiscard]] auto forced_chain(Vocabulary const& vocabulary, std::size_t max_tokens) -> core::Result<std::vector<Token>, MatchError> {
+		return probe(vocabulary, [&](Matcher& cursor) -> core::Result<std::vector<Token>, MatchError> {
+			auto chain = std::vector<Token>{};
+			while (chain.size() < max_tokens && !cursor.ended()) {
+				auto const legal = cursor.mask(vocabulary);
+				if (!legal) { return std::unexpected(legal.error()); }
+				if (cursor.accepting()) { break; }
+				auto const token = legal->sole_token();
+				if (!token || vocabulary.ends_with(*token)) { break; }
+				auto const advanced = cursor.advance(vocabulary, *token);
+				if (!advanced) { return std::unexpected(advanced.error()); }
+				chain.push_back(*token);
+			}
+			return chain;
+		});
+	}
+
+	[[nodiscard]] auto allows(Token token) const noexcept -> bool {
+		return view().allows(token);
+	}
+
+	[[nodiscard]] auto rows_u32() const noexcept -> std::span<std::uint32_t const> {
+		return view().rows_u32;
+	}
+
+	[[nodiscard]] auto card_mask_u32(model::Card card) const noexcept -> std::span<std::uint32_t const, card_mask_words_u32> {
+		return card_rows_u32(view(), card);
+	}
+
+private:
+	[[nodiscard]] auto step(Vocabulary const& vocabulary, Token token) -> core::Result<void, MatchError> {
 		if (vocabulary.ends_with(token)) {
-			if (!parser_.accepting(grammar_, committed_, committed_bytes_)) { return std::unexpected(MatchError{.fault = MatchFault::Refused}); }
+			if (!accepting()) { return std::unexpected(MatchError{.fault = MatchFault::Refused}); }
 			history_.push_back(committed_);
 			phase_ = Phase::Ended;
-			mask_state_ = MaskState::Stale;
 			return {};
 		}
 		auto const bytes = vocabulary.bytes(token);
@@ -108,87 +228,13 @@ public:
 		}
 		history_.push_back(committed_);
 		committed_bytes_.append(*bytes);
-		// Replay needs the original parser bytes. Restore only private markers when writing the tape.
-		if (vocabulary.is_control(bytes->front())) { controls_.push_back(committed_.byte_offset); }
 		committed_ = position;
-		mask_state_ = MaskState::Stale;
 		return {};
 	}
 
-	auto rollback(std::size_t tokens) -> void {
-		core::invariant(tokens <= history_.size());
-		if (tokens == 0) { return; }
-		committed_ = history_[history_.size() - tokens];
-		history_.resize(history_.size() - tokens);
-		committed_bytes_.resize(committed_.byte_offset);
-		while (!controls_.empty() && controls_.back() >= committed_.byte_offset) { controls_.pop_back(); }
-		phase_ = Phase::Open;
-		mask_state_ = MaskState::Stale;
-		parser_.truncate(committed_.top);
-	}
-
-	[[nodiscard]] auto committed() const -> std::size_t { return history_.size(); }
-	[[nodiscard]] auto accepting() -> bool { return phase_ == Phase::Open && parser_.accepting(grammar_, committed_, committed_bytes_); }
-	[[nodiscard]] auto ended() const -> bool { return phase_ == Phase::Ended; }
-	[[nodiscard]] auto footprint() const -> std::pair<std::size_t, std::size_t> { return {parser_.lexer_states(), parser_.rows()}; }
-	[[nodiscard]] auto peak_row_items() const -> std::size_t { return parser_.peak_row_items(); }
-
-	[[nodiscard]] auto mask(Vocabulary const& vocabulary) -> core::Result<MaskView, MatchError> {
-		if (auto const fault = fill_mask(vocabulary)) { mask_state_ = MaskState::Stale; return std::unexpected(*fault); }
-		mask_state_ = MaskState::Fresh;
-		return view();
-	}
-
-	/** Grammar Jump-Forward: discovers up to `max_tokens` forced single-choice tokens without mutating state. */
-	[[nodiscard]] auto forced_chain(Vocabulary const& vocabulary, std::size_t max_tokens) -> core::Result<std::vector<Token>, MatchError> {
-		auto chain = std::vector<Token>{};
-		auto error = std::optional<MatchError>{};
-		while (chain.size() < max_tokens && phase_ == Phase::Open) {
-			auto const done = parser_.accepting(grammar_, committed_, committed_bytes_);
-			error = health();
-			if (error || done) { break; }
-			if (!chain.empty()) {
-				// Keep the anchor intact while probing later positions.
-				std::swap(bits_.words, probe_);
-				error = fill_mask(vocabulary);
-				std::swap(bits_.words, probe_);
-				if (error) { break; }
-			} else if (mask_state_ == MaskState::Stale) {
-				if (auto const anchor = mask(vocabulary); !anchor) { return std::unexpected(anchor.error()); }
-			}
-			auto const sole = single_token(std::span{chain.empty() ? bits_.words : probe_}.first(token_words_));
-			if (!sole || vocabulary.ends_with(*sole)) { break; }
-			if (auto const stepped = advance(vocabulary, *sole); !stepped) { error = stepped.error(); break; }
-			chain.push_back(*sole);
-		}
-		if (!chain.empty()) {
-			rollback(chain.size());
-			mask_state_ = MaskState::Fresh;
-		}
-		if (error) { return std::unexpected(*error); }
-		return chain;
-	}
-
-	[[nodiscard]] auto allows(Token token) const noexcept -> bool {
-		return view().allows(token);
-	}
-
-	[[nodiscard]] auto rows_u32() const noexcept -> std::span<std::uint32_t const> {
-		return view().rows_u32;
-	}
-
-	[[nodiscard]] auto card_mask_u32(model::Card card) const noexcept -> std::span<std::uint32_t const, card_mask_words_u32> {
-		return card_rows_u32(view(), card);
-	}
-
-	[[nodiscard]] auto extract_derivation_tape(std::span<std::uint8_t const, 32> sha256) -> std::optional<std::vector<std::uint8_t>> {
-		return grammar::extract_derivation_tape(parser_, grammar_, committed_, committed_bytes_, controls_, sha256);
-	}
-
-private:
 	[[nodiscard]] auto view() const noexcept -> MaskView {
-		core::invariant(mask_state_ == MaskState::Fresh);
-		return {.tokens = std::span{bits_.words}.first(token_words_), .rows_u32 = std::span{bits_.words}.last(row_words_)};
+		core::invariant(choices_.acceptance.has_value());
+		return {.tokens = std::span{choices_.bits.words}.first(token_words_), .rows_u32 = std::span{choices_.bits.words}.last(row_words_)};
 	}
 
 	Matcher(Grammar grammar, Layout layout)
@@ -213,10 +259,11 @@ private:
 			for (auto& entry : first_byte_) { entry.gen = 0; }
 			mask_gen_ = 1;
 		}
-		bits_.words.assign(vocabulary.mask_words(), 0);
+		choices_.bits.words.assign(vocabulary.mask_words(), 0);
+		choices_.acceptance = accepting() ? Completion::Complete : Completion::Open;
 		if (phase_ == Phase::Open) {
-			if (parser_.accepting(grammar_, committed_, committed_bytes_)) {
-				for (auto const bit : vocabulary.end_bits()) { bits_.set(bit); }
+			if (*choices_.acceptance == Completion::Complete) {
+				for (auto const bit : vocabulary.end_bits()) { choices_.bits.set(bit); }
 			}
 			for (auto const [i, one] : std::views::enumerate(vocabulary.slices())) { slice(one, core::narrow<std::size_t>(i)); }
 			walk_rest(vocabulary);
@@ -264,7 +311,7 @@ private:
 				if (!advanced) { at += node.subtree; continue; }
 				if (node.subtree > 1) { frames_.push_back({.end = at + node.subtree, .position = *advanced, .byte = std::bit_cast<char>(node.byte)}); }
 			}
-			for (auto leaf = node.leaves_begin; leaf < node.leaves_end; ++leaf) { bits_.set(trie.leaves[leaf]); }
+			for (auto leaf = node.leaves_begin; leaf < node.leaves_end; ++leaf) { choices_.bits.set(trie.leaves[leaf]); }
 			++at;
 		}
 	}
@@ -291,7 +338,7 @@ private:
 		auto const clear = std::ranges::find_if(slice.bands, [this](Band const& b) {
 			return !counts_clear(b.max_characters, committed_.lexer, committed_.units);
 		});
-		if (clear != slice.bands.begin()) { bits_.add(std::prev(clear)->through); }
+		if (clear != slice.bands.begin()) { choices_.bits.add(std::prev(clear)->through); }
 		for (auto const& band : std::ranges::subrange(clear, slice.bands.end())) {
 			if (!overruns(band, committed_)) { branches(slice, band, index); }
 		}
@@ -306,7 +353,7 @@ private:
 			auto const chars = slice.characters.step(slice.characters.start(), byte);
 			if (next.kind == FirstByteKind::Inside && counts_clear(band.max_characters, next.lexer, next.units) &&
 			    contained(slice, index, next.lexer, chars) == Containment::Contained) {
-				for (auto const bit : std::span{band.trie.leaves}.subspan(branch.first, branch.count)) { bits_.set(bit); }
+				for (auto const bit : std::span{band.trie.leaves}.subspan(branch.first, branch.count)) { choices_.bits.set(bit); }
 			} else {
 				walk(band.trie, branch.node, branch.end);
 			}
@@ -372,13 +419,12 @@ private:
 	Position committed_{};
 	std::vector<Position> history_;
 	std::string committed_bytes_;
-	std::vector<std::uint32_t> controls_;
 	Phase phase_ = Phase::Open;
-	MaskState mask_state_ = MaskState::Stale;
-	Bits bits_;
+	Choices choices_;
+	std::optional<std::size_t> depth_;
+	std::deque<Tentative> tentative_;
 	std::size_t token_words_;
 	std::size_t row_words_;
-	std::vector<std::uint32_t> probe_;
 	std::vector<Frame> frames_;
 	std::array<FirstByte, 256> first_byte_{};
 	std::uint64_t mask_gen_ = 0;

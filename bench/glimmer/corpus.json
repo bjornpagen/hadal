@@ -1,0 +1,136 @@
+{
+  "schema_version": 1,
+  "corpus_id": "glimmer-eval-v1",
+  "description": "Frozen small synthetic text-only corpus with deterministic verifiable success criteria across plain text, static-checked code, native and prompt-only structured output, multi-turn state tracking, repeated tool names, and long-context needle retrieval.",
+  "tasks": [
+    {
+      "id": "plain_arith",
+      "kind": "plain_text",
+      "max_tokens": 64,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Compute (37 * 41) - (19 * 13). Reply with one line in exact format: ANSWER: <integer>"
+        }
+      ],
+      "expected_exact": "ANSWER: 1270"
+    },
+    {
+      "id": "code_ring_refactor",
+      "kind": "code_static",
+      "max_tokens": 256,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Refactor this C++26 struct by renaming RingWindow to SlidingWindow and changing capacity from 64 to 128 while keeping [[nodiscard]] and static_assert. Output only one ```cpp fenced block.\n```cpp\nstruct RingWindow {\n    static constexpr std::size_t capacity = 64;\n    std::size_t count = 0;\n    [[nodiscard]] constexpr auto full() const -> bool { return count == capacity; }\n};\nstatic_assert(RingWindow::capacity == 64);\n```"
+        }
+      ],
+      "required_tokens": [
+        "struct SlidingWindow",
+        "capacity = 128",
+        "[[nodiscard]]",
+        "static_assert",
+        "SlidingWindow::capacity == 128"
+      ],
+      "forbidden_tokens": [
+        "RingWindow",
+        "capacity = 64",
+        "TODO"
+      ]
+    },
+    {
+      "id": "structured_native",
+      "kind": "structured_native",
+      "max_tokens": 128,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Emit a JSON object describing Muse Glimmer 1.5 30B text-only TP2 layout with keys model=\"glimmer-1.5-30b\", tp_ranks=2, global_layers=13, local_layers=39, vision_included=false."
+        }
+      ],
+      "expected_json": {
+        "model": "glimmer-1.5-30b",
+        "tp_ranks": 2,
+        "global_layers": 13,
+        "local_layers": 39,
+        "vision_included": false
+      }
+    },
+    {
+      "id": "structured_prompt_only",
+      "kind": "structured_prompt_only",
+      "max_tokens": 128,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Return ONLY raw JSON (no markdown fences, no prose) matching {\"type\":\"object\",\"properties\":{\"model\":{\"type\":\"string\"},\"tp_ranks\":{\"type\":\"integer\"},\"global_layers\":{\"type\":\"integer\"},\"local_layers\":{\"type\":\"integer\"},\"vision_included\":{\"type\":\"boolean\"}},\"required\":[\"model\",\"tp_ranks\",\"global_layers\",\"local_layers\",\"vision_included\"],\"additionalProperties\":false} with values model=\"glimmer-1.5-30b\", tp_ranks=2, global_layers=13, local_layers=39, vision_included=false."
+        }
+      ],
+      "expected_json": {
+        "model": "glimmer-1.5-30b",
+        "tp_ranks": 2,
+        "global_layers": 13,
+        "local_layers": 39,
+        "vision_included": false
+      }
+    },
+    {
+      "id": "multiturn_state",
+      "kind": "multi_turn",
+      "max_tokens": 64,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Track state: alpha=17, beta=29, mode=strict. Reply ACK."
+        },
+        {
+          "role": "assistant",
+          "content": "ACK"
+        },
+        {
+          "role": "user",
+          "content": "Update beta=43 and define gamma=alpha+beta. Reply ACK."
+        },
+        {
+          "role": "assistant",
+          "content": "ACK"
+        },
+        {
+          "role": "user",
+          "content": "Emit one line in exact format: STATE: alpha=<n> beta=<n> gamma=<n> mode=<m>"
+        }
+      ],
+      "expected_exact": "STATE: alpha=17 beta=43 gamma=60 mode=strict"
+    },
+    {
+      "id": "repeated_tools",
+      "kind": "repeated_tool_calls",
+      "max_tokens": 160,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Call lookup_metric twice in this turn: first for region \"us-east\" with metric \"p95\", and second for region \"eu-west\" with metric \"p95\"."
+        }
+      ],
+      "tool_name": "lookup_metric",
+      "expected_calls": [
+        {
+          "region": "us-east",
+          "metric": "p95"
+        },
+        {
+          "region": "eu-west",
+          "metric": "p95"
+        }
+      ]
+    },
+    {
+      "id": "long_context_needle",
+      "kind": "long_context_retrieval",
+      "max_tokens": 48,
+      "needle": "GLIMMER-NEEDLE-7C4E91A2",
+      "haystack_blocks": 64,
+      "depth_percent": 50
+    }
+  ]
+}

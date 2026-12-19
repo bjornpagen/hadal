@@ -1,7 +1,13 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 add_library(engine_engine)
+if(ENGINE_PROFILER)
+	set(phase_timing timing.profile.cc)
+else()
+	set(phase_timing timing.cc)
+endif()
 target_sources(engine_engine PUBLIC FILE_SET CXX_MODULES FILES
 	engine.cc
+	${phase_timing}
 	error.cc
 	image.cc
 	weights.cc

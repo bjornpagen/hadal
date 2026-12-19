@@ -689,20 +689,34 @@ auto push_run(std::vector<Seen>& out, std::int64_t idx, std::string_view stream,
 	auto const s2u = f2.size() >= 2 ? r.parse(f2[f2.size() - 2].data) : std::nullopt;
 	if (f2.empty() || f2.back().data != "[DONE]" || !s2u || array_size(*s2u, {"choices"}) != 0 || !check_usage(*s2u, 12, 3, 6, 1)) { return false; }
 
-	h.service.engine().queue(Script{{openai::Accepted{}}, {openai::Content{.text = "a STOP b"}}});
-	auto const s3 = ask(h, create_chat(R"({"messages":[{"role":"user","content":"hi"}],"stop":["STOP"],"stream":true})", ""));
-	if (!s3 || s3->status != 200) { return false; }
-	for (auto const& frame : decode_sse_frames(s3->body)) {
-		if (frame.data != "[DONE]") {
-			auto const d = r.parse(frame.data);
-			if (!d || array_size(*d, {"choices"}) == 0) { return false; }
+	// A stop match follows committed tokens, so its cancellation carries usage even when the client omits the usage frame.
+	h.service.engine().set_cancel_usage(usage(14, 4, 7, 1));
+	for (auto const include : {json::IncludeUsage::No, json::IncludeUsage::Yes}) {
+		h.service.engine().queue(Script{{openai::Accepted{}}, {openai::Content{.text = "a STOP b"}}, {openai::Content{.text = "late"}}});
+		std::string_view const body = include == json::IncludeUsage::Yes
+		    ? R"({"messages":[{"role":"user","content":"hi"}],"stop":["STOP"],"stream":true,"stream_options":{"include_usage":true}})"
+		    : R"({"messages":[{"role":"user","content":"hi"}],"stop":["STOP"],"stream":true})";
+		auto const response = ask(h, create_chat(body, ""));
+		if (!response || response->status != 200) { return false; }
+		auto const chunks = decode_sse_frames(response->body);
+		if (chunks.empty() || chunks.back().data != "[DONE]") { return false; }
+		auto text = std::string{};
+		auto finishes = 0UZ;
+		auto usages = 0UZ;
+		for (auto i = 0UZ; i + 1 < chunks.size(); ++i) {
+			auto const d = r.parse(chunks[i].data);
+			if (!d) { return false; }
+			if (array_size(*d, {"choices"}) == 0) {
+				if (finishes != 1 || !check_usage(*d, 14, 4, 7, 1)) { return false; }
+				++usages;
+				continue;
+			}
+			if (finishes != 0) { return false; }
+			if (auto const c = d->string_at({"choices", 0UZ, "delta", "content"})) { text.append(*c); }
+			if (d->string_at({"choices", 0UZ, "finish_reason"}) == "stop") { ++finishes; }
 		}
+		if (text != "a " || finishes != 1 || usages != (include == json::IncludeUsage::Yes ? 1UZ : 0UZ)) { return false; }
 	}
-	h.service.engine().queue(Script{{openai::Accepted{}}, {openai::Content{.text = "a STOP b"}}});
-	auto const s4 = ask(h, create_chat(R"({"messages":[{"role":"user","content":"hi"}],"stop":["STOP"],"stream":true,"stream_options":{"include_usage":true}})", ""));
-	auto const f4 = s4 ? decode_sse_frames(s4->body) : std::vector<engine::openai_harness::SseFrame>{};
-	auto const s4u = f4.size() >= 2 ? r.parse(f4[f4.size() - 2].data) : std::nullopt;
-	if (!s4u || array_size(*s4u, {"choices"}) != 0 || !check_usage(*s4u, 0, 0, 0, 0)) { return false; }
 
 	auto const refs = std::vector<RefusalCase>{
 	    {.req = create_chat(R"({"model":"other","messages":[{"role":"user","content":"hi"}]})", ""), .status = 404, .code = "model_not_found", .param = "model"},
@@ -724,6 +738,8 @@ auto push_run(std::vector<Seen>& out, std::int64_t idx, std::string_view stream,
 	// A code point can span tokens whose display labels are each U+FFFD.
 	auto const tokens = std::vector{score("�", {0xc3}), score("�", {0xa9}), score("E", {'E'}), score("N", {'N'}), score("D", {'D'})};
 	auto const full = std::string{"éEND"};
+	// Usage counts every committed token, including the stop tokens hidden from the returned scores.
+	h.service.engine().set_cancel_usage(usage(1, 0, tokens.size(), 0));
 	for (auto cut = 2UZ; cut <= tokens.size(); ++cut) {
 		auto script = Script{{openai::Accepted{}, openai::Content{
 		    .text = full.substr(0, cut), .logprobs = std::ranges::to<std::vector>(std::span{tokens}.first(cut))}}};
@@ -733,18 +749,21 @@ auto push_run(std::vector<Seen>& out, std::int64_t idx, std::string_view stream,
 		h.service.engine().queue(std::move(script));
 		auto const ans = ask(h, create_chat(R"({"messages":[{"role":"user","content":"hi"}],"stop":"END","logprobs":true})", ""));
 		auto const doc = ans ? r.parse(ans->body) : std::nullopt;
-		if (!doc || doc->string_at({"choices", 0UZ, "message", "content"}) != "é" ||
+		if (!doc || doc->int_at({"usage", "completion_tokens"}) != 5 ||
+		    doc->string_at({"choices", 0UZ, "message", "content"}) != "é" ||
 		    array_size(*doc, {"choices", 0UZ, "logprobs", "content"}) != 2 ||
 		    doc->int_at({"choices", 0UZ, "logprobs", "content", 0UZ, "bytes", 0UZ}) != 0xc3 ||
 		    doc->int_at({"choices", 0UZ, "logprobs", "content", 1UZ, "bytes", 0UZ}) != 0xa9) { return false; }
 	}
 	// A malformed byte becomes one visible U+FFFD. Its extra UTF-8 bytes cannot authorize scores for the stop itself.
 	auto const invalid = score("�", {0x80});
+	h.service.engine().set_cancel_usage(usage(1, 0, 4, 0));
 	h.service.engine().queue(Script{{openai::Accepted{}, openai::Content{
 	    .text = "�END", .logprobs = std::vector{invalid, tokens[2], tokens[3], tokens[4]}}}});
 	auto const ans = ask(h, create_chat(R"({"messages":[{"role":"user","content":"hi"}],"stop":"END","logprobs":true})", ""));
 	auto const doc = ans ? r.parse(ans->body) : std::nullopt;
-	return doc && doc->string_at({"choices", 0UZ, "message", "content"}) == invalid.token &&
+	return doc && doc->int_at({"usage", "completion_tokens"}) == 4 &&
+	       doc->string_at({"choices", 0UZ, "message", "content"}) == invalid.token &&
 	       array_size(*doc, {"choices", 0UZ, "logprobs", "content"}) == 1;
 }
 

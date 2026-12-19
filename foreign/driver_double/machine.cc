@@ -10,10 +10,11 @@ namespace engine::driver_double {
 
 export enum class LinkModel : std::uint8_t { ToPeer, Elsewhere, Down, Missing };
 
-/** Modelled GPU card; defaults represent an RTX 3090 bridged to its peer over four NVLink4 links in P2. */
+/** Modelled GPU card; defaults represent an RTX 3090 bridged to its peer over four NVLink links in P2. */
 export struct CardModel {
 	int compute_major = ptx::abi.header.sm / 10;
 	int compute_minor = ptx::abi.header.sm % 10;
+	int host_numa_id = 0;
 	int sm_count = device::prims::sm86.sms;
 	std::uint64_t memory_bytes = 25'447'170'048;
 	std::array<LinkModel, 4> links = {LinkModel::ToPeer, LinkModel::ToPeer, LinkModel::ToPeer, LinkModel::ToPeer};

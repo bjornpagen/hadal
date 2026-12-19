@@ -6,26 +6,82 @@ import engine.core;
 import engine.grammar;
 import engine.json;
 import engine.regex;
+import engine.sha256;
 import :error;
 
 /** Compiles a validated request's output grammar at the boundary, mapping every refusal by name. */
 namespace engine::openai {
 
-[[nodiscard]] auto grammar_tool(json::Tool const& tool) -> grammar::Tool {
+/** Immutable entries leave the catalog as owned inputs. No table index or borrow crosses admission. */
+export class GrammarCatalog {
+public:
+	// Bound the entire catalog to one maximum request worth of worst-case wire images.
+	static constexpr auto capacity = json::request_bounds.document_bytes / grammar::typecomb_max_bytes;
+	static_assert(capacity > 0);
+
+	[[nodiscard]] auto install(std::string_view bytes) -> core::Result<sha256::Digest, grammar::GrammarError> {
+		if (bytes.size() > grammar::typecomb_max_bytes) {
+			return std::unexpected(grammar::GrammarError{.refusal = grammar::Refusal::GrammarTooLarge, .at = "body", .regex = std::nullopt});
+		}
+		auto const id = sha256::digest(bytes);
+		if (touch(id)) { return id; }
+		auto input = grammar::read_typecomb(bytes);
+		if (!input) { return std::unexpected(input.error()); }
+		if (entries_.size() == capacity) { entries_.pop_back(); }
+		entries_.push_front(Entry{.id = id, .plan = *std::move(input)});
+		return id;
+	}
+
+	[[nodiscard]] auto resolve(std::string_view name, std::size_t& remaining) -> core::Result<grammar::TypecombInput, ApiError> {
+		auto const id = sha256::parse(name);
+		if (!id || std::ranges::any_of(name, [](char c) { return c >= 'A' && c <= 'F'; })) {
+			return std::unexpected(ApiError{.code = Code::InvalidValue, .message = "expected a lowercase SHA-256 grammar id", .param = "tools"});
+		}
+		if (!touch(*id)) {
+			return std::unexpected(ApiError{.code = Code::GrammarNotFound, .message = "register this grammar before submitting the request", .param = "tools"});
+		}
+		auto const& plan = entries_.front().plan;
+		if (plan.wire_bytes() > remaining) {
+			return std::unexpected(ApiError{.code = Code::ToolTooLarge, .message = "combined grammar size exceeds the request budget", .param = "tools"});
+		}
+		remaining -= plan.wire_bytes();
+		return plan;
+	}
+
+private:
+	struct Entry { sha256::Digest id; grammar::TypecombInput plan; };
+	std::list<Entry> entries_;
+
+	[[nodiscard]] auto touch(sha256::Digest const& id) -> bool {
+		auto const found = std::ranges::find(entries_, id, &Entry::id);
+		if (found == entries_.end()) { return false; }
+		entries_.splice(entries_.begin(), entries_, found);
+		return true;
+	}
+};
+
+[[nodiscard]] auto custom_input(json::Grammar const& input, GrammarCatalog& catalog, std::size_t& remaining)
+    -> core::Result<grammar::CustomInput, ApiError> {
+	switch (input.syntax) {
+	case json::GrammarSyntax::Lark: return grammar::LarkInput{.definition = input.definition};
+	case json::GrammarSyntax::Regex: return grammar::RegexInput{.definition = input.definition};
+	case json::GrammarSyntax::Typecomb: return catalog.resolve(input.definition, remaining);
+	}
+	std::unreachable();
+}
+
+[[nodiscard]] auto grammar_tool(json::Tool const& tool, GrammarCatalog& catalog, std::size_t& remaining) -> core::Result<grammar::Tool, ApiError> {
 	return core::match(
 	    tool.input,
-	    [&tool](json::FunctionTool const& fn) -> grammar::Tool {
+	    [&tool](json::FunctionTool const& fn) -> core::Result<grammar::Tool, ApiError> {
 		    return grammar::FunctionTool{.name = tool.name,
 		                                 .parameters = fn.parameters.transform([](json::JsonText const& s) { return std::string{s.text()}; })};
 	    },
-	    [&tool](json::CustomTool const& custom) -> grammar::Tool {
-		    auto input = grammar::CustomInput{grammar::TextInput{}};
-		    if (custom.grammar) {
-			    input = custom.grammar->syntax == json::GrammarSyntax::Regex
-			                ? grammar::CustomInput{grammar::RegexInput{.definition = custom.grammar->definition}}
-			                : grammar::CustomInput{grammar::LarkInput{.definition = custom.grammar->definition}};
-		    }
-		    return grammar::CustomTool{.name = tool.name, .input = std::move(input)};
+	    [&](json::CustomTool const& custom) -> core::Result<grammar::Tool, ApiError> {
+		    if (!custom.grammar) { return grammar::CustomTool{.name = tool.name, .input = grammar::TextInput{}}; }
+		    return custom_input(*custom.grammar, catalog, remaining).transform([&](grammar::CustomInput input) -> grammar::Tool {
+			    return grammar::CustomTool{.name = tool.name, .input = std::move(input)};
+		    });
 	    });
 }
 
@@ -51,17 +107,6 @@ namespace engine::openai {
 		    return mode == json::TextFormatMode::Text ? grammar::ContentFormat{grammar::PlainText{}} : grammar::ContentFormat{grammar::JsonObject{}};
 	    },
 	    [](json::JsonSchemaFormat const& s) -> grammar::ContentFormat { return grammar::JsonSchema{.schema = std::string{s.schema.text()}}; });
-}
-
-export [[nodiscard]] auto output_request(std::span<json::Tool const> tools, json::ToolChoice const& choice, json::TextFormat const& format,
-                                         json::Effort effort) -> grammar::OutputRequest {
-	return grammar::OutputRequest{
-	    .reasoning = effort == json::Effort::None ? grammar::Reasoning::Direct : grammar::Reasoning::Thinking,
-	    .tools = tools | std::views::transform(grammar_tool) | std::ranges::to<std::vector<grammar::Tool>>(),
-	    .tool_choice = choice_of(choice),
-	    .parallel = grammar::Parallel::Many,
-	    .format = format_of(format),
-	};
 }
 
 [[nodiscard]] auto param_of(grammar::GrammarError const& error) -> std::optional<std::string> {
@@ -92,7 +137,22 @@ export [[nodiscard]] auto grammar_refusal(grammar::GrammarError const& error) ->
 	return ApiError{.code = error.refusal, .message = std::format("{}{}", meaning(error.refusal), where), .param = param_of(error)};
 }
 
-export [[nodiscard]] auto compile_output(grammar::OutputRequest const& request) -> core::Result<std::optional<grammar::Grammar>, ApiError> {
+export [[nodiscard]] auto compile_output(std::span<json::Tool const> tools, json::ToolChoice const& choice, json::TextFormat const& format,
+                                         json::Effort effort, GrammarCatalog& catalog) -> core::Result<std::optional<grammar::Grammar>, ApiError> {
+	auto request = grammar::OutputRequest{
+	    .reasoning = effort == json::Effort::None ? grammar::Reasoning::Direct : grammar::Reasoning::Thinking,
+	    .tools = {},
+	    .tool_choice = choice_of(choice),
+	    .parallel = grammar::Parallel::Many,
+	    .format = format_of(format),
+	};
+	auto remaining = grammar::typecomb_max_bytes;
+	request.tools.reserve(tools.size());
+	for (auto const& tool : tools) {
+		auto built = grammar_tool(tool, catalog, remaining);
+		if (!built) { return std::unexpected(built.error()); }
+		request.tools.push_back(*std::move(built));
+	}
 	return grammar::compile(request).transform_error(grammar_refusal);
 }
 

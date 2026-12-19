@@ -473,9 +473,9 @@ constexpr std::size_t delta_bytes = 4096;
 
 [[nodiscard]] auto an_event_as_long_as_a_whole_response_arrives_whole(std::uint64_t seed) -> bool {
 	auto rng = engine::testing::generator(seed);
+	auto const sent = std::vector<std::string>{"first", longest_event(rng, Breaks::None), "between", longest_event(rng, Breaks::Scattered), "last"};
 	auto opened = open_exchange(Mode::Stream, {.read = 2000ms, .write = 5000ms}, create("{}", ""));
 	if (!opened) { return false; }
-	auto const sent = std::vector<std::string>{"first", longest_event(rng, Breaks::None), "between", longest_event(rng, Breaks::Scattered), "last"};
 	for (auto const& d : sent) { if (!send_through(*opened->h, opened->peer, opened->exchange, d)) { return false; } }
 	if (!opened->h->post(End{.exchange = opened->exchange}) || !opened->h->pump(opened->peer, ended(opened->peer), 20000ms)) { return false; }
 	auto const p = responses(opened->peer);
@@ -485,13 +485,16 @@ constexpr std::size_t delta_bytes = 4096;
 
 [[nodiscard]] auto one_long_event_is_held_beside_a_full_buffer() -> bool {
 	auto rng = engine::testing::generator(4);
+	// Generating both 64 MiB payloads while the socket is blocked consumes the very stall deadline under test.
+	auto held = longest_event(rng, Breaks::None);
+	auto rejected = longest_event(rng, Breaks::Scattered);
+	auto pending = held;
 	auto opened = open_exchange(Mode::Stream, {.read = 2000ms, .write = 5000ms}, create("{}", ""));
 	auto accepted = opened ? fill_until_stuck(*opened->h, opened->exchange) : std::nullopt;
 	if (!accepted) { return false; }
-	auto const held = longest_event(rng, Breaks::None);
 	auto const flows = opened->h->service.flows.size();
-	if (!opened->h->post(Emit{.exchange = opened->exchange, .data = held}) || !opened->h->post(Emit{.exchange = opened->exchange, .data = "small"}) ||
-	    !opened->h->post(Emit{.exchange = opened->exchange, .data = longest_event(rng, Breaks::Scattered)})) {
+	if (!opened->h->post(Emit{.exchange = opened->exchange, .data = std::move(pending)}) || !opened->h->post(Emit{.exchange = opened->exchange, .data = "small"}) ||
+	    !opened->h->post(Emit{.exchange = opened->exchange, .data = std::move(rejected)})) {
 		return false;
 	}
 	opened->h->idle(50ms);
@@ -505,7 +508,7 @@ constexpr std::size_t delta_bytes = 4096;
 	    !opened->h->pump(opened->peer, ended(opened->peer), 20000ms)) {
 		return false;
 	}
-	accepted->push_back(held);
+	accepted->push_back(std::move(held));
 	accepted->emplace_back("after");
 	auto const p = responses(opened->peer);
 	return p.complete.size() == 1 && client::decode_events(p.complete[0].body) == *accepted && opened->h->service.flows.back() == http::Flow::Accepted;

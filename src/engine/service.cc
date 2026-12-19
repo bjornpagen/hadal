@@ -18,13 +18,16 @@ import :runtime;
 namespace engine::engine {
 
 /** Explicit server configuration supplied by the caller; zero hidden library defaults. */
-export struct ServerConfig {
+export template<class Bundle>
+struct BasicServerConfig {
 	net::Endpoint endpoint;
-	BakedBundle bundle;
+	Bundle bundle;
 	RuntimeConfig runtime;
 	std::chrono::milliseconds read_timeout;
 	std::chrono::milliseconds write_timeout;
 };
+
+export using ServerConfig = BasicServerConfig<BakedBundle>;
 
 /** Wall-clock and SplitMix64 entropy source satisfying `openai::Sources`. */
 export class SystemSources {
@@ -183,7 +186,7 @@ class BasicEngineServer {
 public:
 	using ServiceType = openai::Service<EngineAdapter, SystemSources>;
 
-	[[nodiscard]] static auto open(Backend backend, ServerConfig config, SystemSources sources)
+	[[nodiscard]] static auto open(Backend backend, BasicServerConfig<typename Backend::Bundle> config, SystemSources sources)
 	    -> core::Result<BasicEngineServer, EngineError> {
 		if (config.read_timeout <= std::chrono::milliseconds::zero() || config.write_timeout <= std::chrono::milliseconds::zero()) {
 			return refuse(EngineFault::CliInvalid, "HTTP read and write timeouts must be positive");
@@ -213,7 +216,7 @@ public:
 		auto inference = Inference<Backend, G>{.runtime = *std::move(runtime), .poster = poster, .front = *std::move(front), .bindings = {}};
 		inference.bindings.reserve(openai::server_limits.requests);
 		auto adapter = EngineAdapter{std::move(inference)};
-		auto service = ServiceType::open(std::move(adapter), sources);
+		auto service = ServiceType::open(std::move(adapter), sources, poster);
 		if (!service) {
 			return refuse(EngineFault::RuntimeFailed, "failed initializing OpenAI HTTP service gate");
 		}

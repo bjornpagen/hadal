@@ -14,29 +14,28 @@ import :boundary;
 namespace engine::openai {
 
 enum class Region : std::uint8_t { Thinking, Answering };
-enum class ContentPhase : std::uint8_t { Leading, Active, OpeningCall };
+enum class ContentPhase : std::uint8_t { Leading, Active, OpeningCall, Calling };
 
 /** Turns committed token IDs into outputs via token-ID `chat::Parser` (zero substring scanning) while counting reasoning tokens. */
 export class Reply {
 public:
 	Reply(chat::Parser parser, std::span<json::Tool const> tools, chat::Thinking thinking)
-	    : parser_{std::move(parser)},
-	      custom_{tools | std::views::filter([](json::Tool const& t) { return std::holds_alternative<json::CustomTool>(t.input); }) |
-	              std::views::transform(&json::Tool::name) | std::ranges::to<std::vector<std::string>>()},
-	      region_{thinking == chat::Thinking::Enabled ? Region::Thinking : Region::Answering} {}
+	    : parser_{std::move(parser)}, region_{thinking == chat::Thinking::Enabled ? Region::Thinking : Region::Answering} {
+		parser_.stream_custom_inputs(tools);
+	}
 
 	[[nodiscard]] auto feed(tokenizer::Tokenizer const& tokenizer, tokenizer::Id token) -> std::vector<Output> { return feed(tokenizer, token, std::nullopt); }
 
 	[[nodiscard]] auto feed(tokenizer::Tokenizer const& tokenizer, tokenizer::Id token,
 	                        std::optional<json::TokenLogprob> logprob) -> std::vector<Output> {
 		auto const special = tokenizer::added(token);
-		if (special == tokenizer::Added::think) { region_ = Region::Thinking; pending_logprobs_.clear(); content_phase_ = ContentPhase::Leading; }
+		if (content_phase_ != ContentPhase::Calling && special == tokenizer::Added::think) { region_ = Region::Thinking; pending_logprobs_.clear(); content_phase_ = ContentPhase::Leading; }
 		if (region_ == Region::Thinking) { ++reasoning_tokens_; }
-		if (special == tokenizer::Added::think_end) { region_ = Region::Answering; pending_logprobs_.clear(); content_phase_ = ContentPhase::Leading; }
-		if (region_ == Region::Answering && !open_ && special == tokenizer::Added::tool_call) { content_phase_ = ContentPhase::OpeningCall; }
+		if (content_phase_ != ContentPhase::Calling && special == tokenizer::Added::think_end) { region_ = Region::Answering; pending_logprobs_.clear(); content_phase_ = ContentPhase::Leading; }
+		if (region_ == Region::Answering && content_phase_ != ContentPhase::Calling && special == tokenizer::Added::tool_call) { content_phase_ = ContentPhase::OpeningCall; }
 		auto events = parser_.push(tokenizer, token);
 		core::invariant(events.has_value());
-		if (logprob && region_ == Region::Answering && !open_) {
+		if (logprob && region_ == Region::Answering && content_phase_ != ContentPhase::Calling) {
 			auto const structural = special == tokenizer::Added::think || special == tokenizer::Added::think_end ||
 			                        special == tokenizer::Added::tool_call || special == tokenizer::Added::tool_call_end ||
 			                        special == tokenizer::Added::im_end || special == tokenizer::Added::endoftext;
@@ -76,34 +75,27 @@ private:
 				    outputs.emplace_back(Content{.text = std::move(c.text), .logprobs = std::move(lp)});
 			    },
 			    [&](chat::ToolCallStart& s) {
-				    auto const called = std::ranges::contains(custom_, s.name) ? Callee::Custom : Callee::Function;
+				    auto const called = parser_.custom(s.name) ? Callee::Custom : Callee::Function;
 				    pending_logprobs_.clear();
-				    content_phase_ = ContentPhase::Leading;
-				    open_ = called;
+				    content_phase_ = ContentPhase::Calling;
 				    outputs.emplace_back(CallBegin{.index = core::narrow<std::uint32_t>(s.index), .name = std::move(s.name), .callee = called});
 			    },
 			    [&](chat::ToolCallDelta& d) {
-				    core::invariant(open_.has_value());
-				    if (open_.value() == Callee::Function) {
-					    outputs.emplace_back(CallDelta{.index = core::narrow<std::uint32_t>(d.index), .text = std::move(d.text)});
-				    }
+				    core::invariant(content_phase_ == ContentPhase::Calling);
+				    outputs.emplace_back(CallDelta{.index = core::narrow<std::uint32_t>(d.index), .text = std::move(d.text)});
 			    },
 			    [&](chat::ToolCallEnd& e) {
-				    core::invariant(open_.has_value());
-				    auto text = open_.value() == Callee::Custom ? chat::custom_input(e.arguments).value_or(std::string{}) : std::move(e.arguments);
-				    outputs.emplace_back(CallEnd{.index = core::narrow<std::uint32_t>(e.index), .text = std::move(text), .closing = closing});
-				    open_.reset();
+				    core::invariant(content_phase_ == ContentPhase::Calling);
+				    outputs.emplace_back(CallEnd{.index = core::narrow<std::uint32_t>(e.index), .text = std::move(e.arguments), .closing = closing});
 				    content_phase_ = ContentPhase::Leading;
 			    });
 		}
 	}
 
 	chat::Parser parser_;
-	std::vector<std::string> custom_;
 	Region region_;
 	ContentPhase content_phase_ = ContentPhase::Leading;
 	std::uint64_t reasoning_tokens_ = 0;
-	std::optional<Callee> open_;
 	std::vector<json::TokenLogprob> pending_logprobs_;
 };
 

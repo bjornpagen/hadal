@@ -8,6 +8,7 @@ import engine.grammar;
 import engine.json;
 import engine.kv;
 import engine.model;
+import engine.openai;
 import engine.qwen4_draft;
 import engine.qwen4_mega;
 import engine.qwen4_prefill;
@@ -17,6 +18,7 @@ import engine.spec;
 import engine.tokenizer;
 import :error;
 import :image;
+import :timing;
 import :weights;
 
 namespace engine::engine {
@@ -83,38 +85,49 @@ export struct HostControls {
 	static_assert(sizeof(Card) == bytes_per_card && sizeof(Card) == input_bytes + model::max_verify_rows * sizeof(Mask));
 	std::array<Card, model::cards> staging;
 	DecodeControl decode;
-
-	[[nodiscard]] auto word(std::size_t row, std::size_t i) const -> std::uint32_t {
-		return staging[i / presence_card_words].masks[row][i % presence_card_words];
-	}
-	[[nodiscard]] auto allows(std::size_t row, tokenizer::Id id) const -> bool {
-		return id < model::sampled_vocabulary && ((word(row, id / 32) >> (id % 32)) & 1U) != 0U;
-	}
 };
 static_assert(sizeof(HostControls) == HostControls::decode_offset + sizeof(DecodeControl));
 
-// The GPU pools separate keys and indices. A host page packs the two slices together on each rank.
-struct KvPoolLayout {
+// Mirroring the two device pools lets a contiguous prefix cross PCIe in two copies per rank.
+export struct KvPoolLayout {
 	static constexpr auto kv_block_kv_bytes = model::kv_block_tokens * model::kv_bytes_per_token_per_card(model::KvFormat::Bf16);
 	static constexpr auto kv_block_idx_bytes = model::kv_block_tokens * model::indexer_k_bytes_per_token_per_card();
 	static constexpr auto idx_pool_offset = model::pool_blocks * kv_block_kv_bytes;
 	static_assert(kv_block_kv_bytes + kv_block_idx_bytes == model::kv_block_bytes);
 
-	struct Page { std::size_t kv, index; };
+	struct Page {
+		std::size_t kv, index;
+		[[nodiscard]] constexpr auto slices(std::size_t count) const {
+			return std::array{std::pair{kv, count * kv_block_kv_bytes}, std::pair{index, count * kv_block_idx_bytes}};
+		}
+	};
 	[[nodiscard]] static constexpr auto page(kv::BlockIndex block) -> Page {
 		return {.kv = block * kv_block_kv_bytes, .index = idx_pool_offset + block * kv_block_idx_bytes};
 	}
 	[[nodiscard]] static constexpr auto slices(kv::BlockIndex block) {
-		auto const [data, index] = page(block);
-		return std::array{std::pair{data, kv_block_kv_bytes}, std::pair{index, kv_block_idx_bytes}};
+		return page(block).slices(1);
 	}
-	[[nodiscard]] static constexpr auto host(std::size_t card, kv::HostBlockIndex block) -> std::size_t {
-		core::invariant(block < kv::host_dma_blocks);
-		return (card * kv::host_dma_blocks + block) * model::kv_block_bytes;
+	[[nodiscard]] static constexpr auto host(std::size_t card, kv::HostBlockIndex block) -> Page {
+		core::invariant(card < model::cards && block < kv::host_dma_blocks);
+		auto const base = card * kv::host_dma_blocks * model::kv_block_bytes;
+		return {.kv = base + block * kv_block_kv_bytes,
+		        .index = base + kv::host_dma_blocks * kv_block_kv_bytes + block * kv_block_idx_bytes};
 	}
 };
-static_assert(KvPoolLayout::host(model::cards - 1, core::narrow<kv::HostBlockIndex>(kv::host_dma_blocks - 1)) +
-              model::kv_block_bytes == kv::host_dma_bytes);
+static_assert(KvPoolLayout::host(model::cards - 1, core::narrow<kv::HostBlockIndex>(kv::host_dma_blocks - 1)).index +
+              KvPoolLayout::kv_block_idx_bytes == kv::host_dma_bytes);
+
+// The ordinary builds allocate no timing events. The two streams always finish before the next sample.
+using PhaseEvents = std::array<driver::TimedEvent, phase_timing == driver::Timing::On ? model::cards : 0>;
+[[nodiscard]] auto profile_stamp() -> std::chrono::steady_clock::time_point {
+	if constexpr (phase_timing == driver::Timing::On) { return std::chrono::steady_clock::now(); }
+	else { return std::chrono::steady_clock::time_point{}; }
+}
+
+auto profile_interval(std::chrono::nanoseconds& elapsed, std::chrono::steady_clock::time_point first,
+                      std::chrono::steady_clock::time_point last) -> void {
+	if constexpr (phase_timing == driver::Timing::On) { elapsed += last - first; }
+}
 
 /**
  * Owning hardware resources for both RTX 3090 cards. `contexts` are declared before every stream, program, VMM slab,
@@ -127,6 +140,7 @@ export struct DeviceHardware {
 	std::array<driver::Stream, model::cards> transfer_streams;
 	// The owner completes each pair before recording the next phase, including KV before compute.
 	std::array<driver::Event, model::cards> completions;
+	PhaseEvents phase_begin, phase_end;
 	std::array<qwen4_mega::MegaProgram, model::cards> mega_programs;
 	std::array<qwen4_prefill::PrefillProgram, model::cards> prefill_programs;
 	std::array<qwen4_draft::DraftProgram, model::cards> draft_programs;
@@ -145,33 +159,47 @@ export struct DeviceHardware {
 	float ple_weight_scale;
 	// Both ranks receive one generation per exchange. The three inboxes advance at different rates.
 	std::uint32_t reduction = 0, merge = 0, draft = 0;
+	openai::CycleProfile profile{};
 };
 
 // One phase owns the mapped controls through readback. A failed probe discards only its tentative rows.
 export class GrammarRows {
 public:
-	GrammarRows(HostControls& host, grammar::Matcher const& anchor, std::size_t leading) {
+	GrammarRows(HostControls& host, grammar::Matcher const& anchor, std::size_t leading) : size_{leading} {
 		core::invariant(leading < model::max_verify_rows);
-		append_open(host, leading);
 		append(host, anchor);
 	}
 	auto append(HostControls& host, grammar::Matcher const& matcher) -> void {
 		static_assert(grammar::card_mask_words_u32 == presence_card_words);
+		core::invariant(size_ < model::max_verify_rows);
+		auto const packed = mask_count();
+		auto legal = 0U;
 		for (auto const card : {model::Card::Zero, model::Card::One}) {
-			std::ranges::copy(matcher.card_mask_u32(card), host.staging[std::to_underlying(card)].masks.at(size_).begin());
+			auto& dst = host.staging[std::to_underlying(card)].masks[packed];
+			auto const src = matcher.card_mask_u32(card);
+			for (auto i = 0UZ; i < dst.size(); ++i) {
+				dst[i] = src[i];
+				legal += core::narrow<unsigned>(std::popcount(src[i]));
+			}
 		}
+		core::invariant(legal > 0 && legal <= model::sampled_vocabulary);
+		cardinality_[size_] = legal;
+		auto const bit = 1ULL << size_;
+		plan_.constrained |= bit;
+		// @limitKind provisional
+		// @guards The first pass streams four high bits per weight. Below that bandwidth floor score legal rows directly.
+		// @measure Sweep legal density with single and mixed tiles on both cards.
+		if (legal <= model::sampled_vocabulary / 4) { plan_.sparse |= bit; }
 		++size_;
 	}
-	auto append_open(HostControls& host, std::size_t count) -> void {
-		for (auto i = 0UZ; i < count; ++i) {
-			for (auto& card : host.staging) { card.masks.at(size_).fill(~0U); }
-			open_.set(size_);
-			++size_;
-		}
+	auto append_open(std::size_t count) -> void {
+		core::invariant(count <= model::max_verify_rows - size_);
+		size_ += count;
 	}
 	[[nodiscard]] auto expand(HostControls& host, spec::ActiveGrammarView view, std::span<tokenizer::Id const> proposals)
 	    -> core::Result<std::size_t, grammar::MatchError> {
 		auto const keep = size_;
+		auto const original = plan_;
 		auto const expanded = view.probe([&](grammar::Matcher& matcher) -> core::Result<std::size_t, grammar::MatchError> {
 			for (auto const [i, token] : std::views::enumerate(proposals)) {
 				if (!matcher.allows(token)) { return std::unexpected(grammar::MatchError{.fault = grammar::MatchFault::Refused}); }
@@ -189,41 +217,53 @@ public:
 			}
 			return proposals.size();
 		});
-		if (!expanded) { size_ = keep; }
+		if (!expanded) { size_ = keep; plan_ = original; }
 		return expanded;
 	}
 	[[nodiscard]] auto size() const -> std::size_t { return size_; }
-	[[nodiscard]] auto open(std::size_t index) const -> bool { return open_[index]; }
+	[[nodiscard]] auto mask_count() const -> std::size_t { return core::narrow<std::size_t>(std::popcount(plan_.constrained)); }
+	[[nodiscard]] auto plan() const -> qwen4_mega::MaskPlan { return plan_; }
+	[[nodiscard]] auto open(std::size_t index) const -> bool {
+		core::invariant(index < size_);
+		return plan_.work(core::narrow<unsigned>(index)) == qwen4_mega::LogitWork::Open;
+	}
+	[[nodiscard]] auto count(std::size_t row) const -> std::size_t {
+		return open(row) ? model::sampled_vocabulary : cardinality_[row];
+	}
+	[[nodiscard]] auto allows(HostControls const& host, std::size_t row, tokenizer::Id id) const -> bool {
+		if (id >= model::sampled_vocabulary) { return false; }
+		if (open(row)) { return true; }
+		auto const packed = plan_.index(core::narrow<unsigned>(row));
+		auto const word = host.staging[id / model::vocab_per_card].masks[packed][id % model::vocab_per_card / 32];
+		return ((word >> (id % 32)) & 1U) != 0U;
+	}
 
 private:
-	std::size_t size_ = 0;
-	std::bitset<model::max_verify_rows> open_;
+	std::size_t size_;
+	qwen4_mega::MaskPlan plan_{};
+	std::array<unsigned, model::max_verify_rows> cardinality_{};
 };
 
-[[nodiscard]] auto read_row(HostControls const& host, std::optional<GrammarRows> const& masks, json::Logprobs logprobs,
-                            std::span<sampling::Candidate const> table, std::size_t index, tokenizer::Id emitted)
+export [[nodiscard]] auto read_row(HostControls const& host, std::optional<GrammarRows> const& masks, json::Logprobs logprobs,
+                                   std::span<sampling::Candidate const> table, std::size_t index, tokenizer::Id emitted)
     -> core::Result<std::optional<RowScores>, EngineError> {
 	static_assert(model::vocab_per_card == 32 * presence_card_words);
 	if (masks && index >= masks->size()) { return refuse(EngineFault::RuntimeFailed, "missing grammar mask for sampled row"); }
 	auto const open = !masks || masks->open(index);
-	auto const allows = [&](tokenizer::Id id) { return open ? id < model::sampled_vocabulary : host.allows(index, id); };
+	auto const allows = [&](tokenizer::Id id) { return masks ? masks->allows(host, index, id) : id < model::sampled_vocabulary; };
 	if (!allows(emitted)) { return refuse(EngineFault::RuntimeFailed, "settled token outside the active vocabulary"); }
 	if (logprobs == json::Logprobs::Off) { return std::nullopt; }
 
+	if (index >= table.size() / sampling::top_k_bound) { return refuse(EngineFault::RuntimeFailed, "missing score row"); }
 	auto const row = table.subspan(index * sampling::top_k_bound).first<sampling::top_k_bound>();
 	if (!open && std::ranges::any_of(row, [&](auto c) {
 		    return !has_padding_id(c) && (c.id < 0 || !allows(core::narrow<tokenizer::Id>(c.id)));
 	    })) {
 		return refuse(EngineFault::RuntimeFailed, "merged candidate outside the grammar mask");
 	}
-	// Only a sparse mask can justify padding. Count through the last tokenizer bit, excluding unused LM-head rows.
-	if (has_padding_id(row.back())) {
-		if (open) { return refuse(EngineFault::RuntimeFailed, "truncated unconstrained scores"); }
-		constexpr auto last = model::sampled_vocabulary - 1;
-		auto const first_pad = std::ranges::find_if(row, has_padding_id);
-		auto missing = (first_pad - row.begin()) - std::popcount(host.word(index, last / 32) & (~0U >> (31 - last % 32)));
-		for (auto i = 0UZ; i < last / 32 && missing >= 0; ++i) { missing -= std::popcount(host.word(index, i)); }
-		if (missing != 0) { return refuse(EngineFault::RuntimeFailed, "incomplete sparse token scores"); }
+	if (has_padding_id(row.back()) &&
+	    (!masks || std::cmp_not_equal(std::ranges::find_if(row, has_padding_id) - row.begin(), masks->count(index)))) {
+		return refuse(EngineFault::RuntimeFailed, "incomplete token scores");
 	}
 	return score_row(row, emitted);
 }
@@ -237,7 +277,7 @@ export struct PrefillStepInput {
 };
 
 /** Outcome of one prefill chunk returned by a `DeviceBackend`. */
-export struct PrefillStepOutput { sched::ChunkDone done; std::optional<RowScores> scores = std::nullopt; };
+export struct PrefillStepOutput { std::optional<tokenizer::Id> sampled; std::optional<RowScores> scores; };
 
 // The request owns its mask until retirement. Launch only copies its two contiguous card slices.
 export struct ReplyPresence {
@@ -277,7 +317,7 @@ export struct DecodeRowResult {
 /** Outcome of one decode/verify batch returned by a `DeviceBackend`. */
 export struct DecodeStepOutput {
 	std::vector<DecodeRowResult> rows;
-	std::chrono::nanoseconds took;
+	std::chrono::nanoseconds replay{};
 };
 
 /**
@@ -292,6 +332,8 @@ concept DeviceBackend = requires(B& backend, DeviceHardware& hw, std::span<kv::C
 	{ backend.apply_kv(hw, ops) } -> std::same_as<core::Result<void, EngineError>>;
 	{ backend.launch_prefill(hw, prefill_in, presence) } -> std::same_as<core::Result<void, EngineError>>;
 	{ backend.complete_prefill(hw, prefill_in) } -> std::same_as<core::Result<PrefillStepOutput, EngineError>>;
+	{ backend.draft_tokens(hw, decode_in.rows.front().row, spec::Dflash2Plan{.draft_depth = 1}, decode_in.grammar_masks, decode_in.deadline) }
+	    -> std::same_as<core::Result<std::vector<tokenizer::Id>, EngineError>>;
 	{ backend.launch_decode(hw, decode_in, presence) } -> std::same_as<core::Result<void, EngineError>>;
 	{ backend.complete_decode(hw, decode_in) } -> std::same_as<core::Result<DecodeStepOutput, EngineError>>;
 };
@@ -360,6 +402,11 @@ export [[nodiscard]] auto wait_streams(DeviceHardware const& hw, std::array<driv
 	return upload_control(hw, card, state_offset, data.size());
 }
 
+[[nodiscard]] auto mask_plan(std::optional<GrammarRows> const& masks) -> qwen4_mega::MaskPlan {
+	// With no constrained rows the plan is empty and every position scores the full vocabulary.
+	return masks ? masks->plan() : qwen4_mega::MaskPlan{};
+}
+
 [[nodiscard]] auto mask_address(std::optional<GrammarRows> const& masks, driver::CUdeviceptr state) -> driver::CUdeviceptr {
 	return masks ? state + device_state_layout.grammar_mask : driver::CUdeviceptr{0};
 }
@@ -368,7 +415,7 @@ export [[nodiscard]] auto wait_streams(DeviceHardware const& hw, std::array<driv
     -> core::Result<void, EngineError> {
 	if (!masks) { return {}; }
 	core::invariant(masks->size() == rows);
-	return upload_control(hw, idx, device_state_layout.grammar_mask, rows * sizeof(HostControls::Mask));
+	return upload_control(hw, idx, device_state_layout.grammar_mask, masks->mask_count() * sizeof(HostControls::Mask));
 }
 
 [[nodiscard]] constexpr auto slot_history(std::size_t slot) {
@@ -403,6 +450,8 @@ struct TapPlanes {
 };
 using PromptTaps = TapPlanes<qwen4_prefill::prefill_workspace.df2_prompt_taps.offset, model::df2_window>;
 using VerifyTaps = TapPlanes<qwen4_mega::mega_workspace.df2_mix_taps, model::max_verify_rows>;
+
+enum class HcProjection : std::uint8_t { Sublayer, Last, Sequence };
 
 struct PrefillCardView {
 	DeviceHardware& hw;
@@ -462,14 +511,15 @@ struct PrefillCardView {
 		return launch<qwen4_prefill::PrefillGemmKernel<Op>>(p);
 	}
 
-	template<qwen4_prefill::HcInjectMode Mode>
+	template<HcProjection Projection>
 	[[nodiscard]] auto launch_hc_pre(qwen4_mega::HcWeights const& hc, qwen4_prefill::PrefillHcLaneParams acc) const
 	    -> core::Result<void, EngineError> {
-		// Only the last prompt row reaches the LM head. Earlier mixers feed every token into the next sublayer.
-		auto const rows = Mode == qwen4_prefill::HcInjectMode::SkipInject ? 1U : chunk_tokens;
+		// The serving LM head reads the last hidden row. Teacher forcing needs every causal prefix.
+		auto const rows = Projection == HcProjection::Last ? 1U : chunk_tokens;
 		auto norm = qwen4_prefill::PrefillHcNormParams{};
 		norm.chunk_tokens = rows;
-		norm.inject_mode = Mode;
+		using enum qwen4_prefill::HcInjectMode;
+		norm.inject_mode = Projection == HcProjection::Sublayer ? ComputeInject : SkipInject;
 		bind_device(norm.hc_streams, ws_base + pws.hc_streams.offset + (chunk_tokens - rows) * model::hc_hidden * 2);
 		norm.norm_weights = hc.norm;
 		norm.w_inj = hc.w_inj;
@@ -568,7 +618,7 @@ struct PrefillCardView {
 		if (auto const plane = model::df2_tap_slot(layer); plane >= 0) {
 			bind_device(mix.df2_tap_out, ws_base + PromptTaps::offset(core::narrow<std::size_t>(plane), taps.first, taps.count));
 		}
-		if (auto const ok = launch_hc_pre<qwen4_prefill::HcInjectMode::ComputeInject>(mega_w.attn_hc[layer], mix); !ok) {
+		if (auto const ok = launch_hc_pre<HcProjection::Sublayer>(mega_w.attn_hc[layer], mix); !ok) {
 			return ok;
 		}
 
@@ -726,7 +776,7 @@ struct PrefillCardView {
 	[[nodiscard]] auto finish() const -> core::Result<void, EngineError> {
 		if (auto ok = PromptTaps::inject(hw, idx, input.chunk.slot, taps); !ok) { return ok; }
 		if (input.chunk.read == sched::Read::Last) {
-			if (auto const ok = launch_hc_pre<qwen4_prefill::HcInjectMode::SkipInject>(mega_w.final_hc, {}); !ok) { return ok; }
+			if (auto const ok = launch_hc_pre<HcProjection::Last>(mega_w.final_hc, {}); !ok) { return ok; }
 			auto lm = qwen4_prefill::PrefillLmHeadParams{};
 			bind_device(lm.h_final, ws_base + pws.hidden_rows.offset);
 			bind_device(lm.hi4, device_address_of(mega_w.lm_head.hi4));
@@ -735,6 +785,7 @@ struct PrefillCardView {
 			bind_device(lm.row_meta, device_address_of(mega_w.lm_head.row_meta));
 			bind_device(lm.exceptions, device_address_of(mega_w.lm_head.exceptions));
 			bind_device(lm.grammar_mask, mask_address(input.grammar_masks, st_base));
+			lm.work = mask_plan(input.grammar_masks).work(0);
 			bind_device(lm.presence_bitset, st_base + device_state_layout.presence(slot));
 			lm.presence_penalty = penalty;
 			lm.card = card;
@@ -755,44 +806,12 @@ struct PrefillCardView {
 	}
 };
 
-/** Both ranks need the same proposal IDs before PLE hashing, grammar expansion and verification. */
-export [[nodiscard]] auto draft_tokens(DeviceHardware& hw, sched::Row const& row, spec::Dflash2Plan plan,
-                                       std::optional<GrammarRows> const& masks, std::chrono::steady_clock::time_point deadline)
-    -> core::Result<std::vector<tokenizer::Id>, EngineError> {
-	auto const count = std::size_t{plan.draft_depth};
-	core::invariant(count > 0 && count < model::df2_block_size && (!masks || count == 1));
-	// A rejected copy on rank one must not strand rank zero waiting for its proposals.
-	auto const staged = both_cards([&](std::size_t i) { return stage_masks(hw, i, masks, 1); });
-	if (!staged) { return std::unexpected(staged.error()); }
-	++hw.draft;
-	auto const enqueued = both_cards([&](std::size_t idx) -> core::Result<void, EngineError> {
-		auto const st = hw.state_slabs[idx].address();
-		auto df2 = qwen4_draft::Dflash2DraftParams{};
-		bind_device(df2.weights, st + device_state_layout.dflash2_weights);
-		bind_device(df2.workspace, hw.workspace_slabs[idx].address() + qwen4_draft::Dflash2WorkspaceLayout::scratch.offset);
-		bind_device(df2.peer_workspace, hw.workspace_slabs[1 - idx].address() + qwen4_draft::Dflash2WorkspaceLayout::scratch.offset);
-		bind_device(df2.ring, st + device_state_layout.dflash2_rings + row.slot.index() * model::df2_ring_bytes_per_slot());
-		bind_device(df2.grammar_mask, mask_address(masks, st));
-		bind_device(df2.results, hw.step_results.device_address());
-		df2.anchor_token = row.token;
-		df2.anchor_pos = core::narrow<unsigned>(row.position);
-		df2.draft_k = plan.draft_depth;
-		df2.nvlink_generation = hw.draft;
-		return hw.contexts[idx].launch<qwen4_draft::Dflash2DraftKernel>(hw.draft_programs[idx], hw.compute_streams[idx], df2).transform_error(from_device_error);
-	});
-	if (!enqueued) { return std::unexpected(enqueued.error()); }
-	if (auto const waited = wait_logits(hw, deadline, "DFlash2"); !waited) { return std::unexpected(waited.error()); }
-	auto const& [_, _, _, drafts, _] = hw.step_results.host().front();
-	auto const tokens = std::span{drafts}.first(count);
-	if (std::ranges::max(tokens) >= model::sampled_vocabulary) { return refuse(EngineFault::RuntimeFailed, "invalid DFlash2 proposal"); }
-	return std::vector<tokenizer::Id>{tokens.begin(), tokens.end()};
-}
-
 using DecodeReplies = std::array<std::optional<ReplyPresence const&>, model::slots>;
 
 [[nodiscard]] auto pack_decode(DecodeControl& control, DecodeStepInput const& input, ReplyLookup auto& presence, DecodeReplies& uploads)
     -> qwen4_mega::MegaParams {
 	auto mega = qwen4_mega::MegaParams{};
+	mega.masks = mask_plan(input.grammar_masks);
 	static_assert(model::slots <= std::numeric_limits<decltype(mega.slot_mask)>::digits);
 	for (auto const& r : input.rows) {
 		auto const slot = core::narrow<unsigned>(r.row.slot.index());
@@ -966,19 +985,41 @@ static_assert([] consteval {
 	static_assert(2 * model::qsa_layers * vec == model::kv_bytes_per_token_per_card(model::KvFormat::Bf16));
 	static_assert(model::kv_block_tokens % model::idx_compress_ratio == 0 &&
 	              model::qsa_layers * idx_pitch == model::kv_block_tokens * model::indexer_k_bytes_per_token_per_card());
-	core::invariant(positions <= model::kv_block_tokens);
-	// Only a full page can move each pool slice in one DMA.
-	if (positions == model::kv_block_tokens) {
-		if (auto r = copy(from.kv, to.kv, 2 * model::qsa_layers * kv_pitch); !r) { return r; }
-		return copy(from.index, to.index, model::qsa_layers * idx_pitch);
-	}
+	core::invariant(positions < model::kv_block_tokens);
+	// Copy-on-write can detach a wholly speculative page.
+	if (positions == 0) { return {}; }
 	for (auto layer = 0UZ; layer < model::qsa_layers; ++layer) {
 		for (auto const plane : {2 * layer, 2 * layer + 1}) {
 			auto const off = plane * kv_pitch;
 			if (auto r = copy(from.kv + off, to.kv + off, positions * vec); !r) { return r; }
 		}
-		auto const off = layer * idx_pitch;
-		if (auto r = copy(from.index + off, to.index + off, positions / model::idx_compress_ratio * key); !r) { return r; }
+		if (auto const groups = positions / model::idx_compress_ratio; groups > 0) {
+			auto const off = layer * idx_pitch;
+			if (auto r = copy(from.index + off, to.index + off, groups * key); !r) { return r; }
+		}
+	}
+	return {};
+}
+
+export [[nodiscard]] auto transfer_prefix(std::size_t card, std::span<kv::BlockIndex const> blocks,
+                                         std::span<kv::HostBlockIndex const> pages, std::size_t tokens, auto copy)
+    -> core::Result<void, EngineError> {
+	core::invariant(blocks.size() == pages.size() && blocks.size() == model::divide_up(tokens, model::kv_block_tokens));
+	auto const full = tokens / model::kv_block_tokens;
+	// A gap at either end would touch a different checkpoint. The writable tail remains plane-by-plane.
+	auto const contiguous = [](auto a, auto b) {
+		auto const [device, host] = a;
+		auto const [next_device, next_host] = b;
+		return device + 1 == next_device && host + 1 == next_host;
+	};
+	for (auto run : std::views::zip(blocks.first(full), pages.first(full)) | std::views::chunk_by(contiguous)) {
+		auto const [device, host] = run.front();
+		auto const from = KvPoolLayout::page(device), to = KvPoolLayout::host(card, host);
+		if (auto r = copy(from.kv, to.kv, run.size() * KvPoolLayout::kv_block_kv_bytes); !r) { return r; }
+		if (auto r = copy(from.index, to.index, run.size() * KvPoolLayout::kv_block_idx_bytes); !r) { return r; }
+	}
+	if (auto const tail = tokens % model::kv_block_tokens; tail > 0) {
+		return copy_prefix(KvPoolLayout::page(blocks.back()), KvPoolLayout::host(card, pages.back()), tail, copy);
 	}
 	return {};
 }
@@ -988,6 +1029,13 @@ static_assert([] consteval {
  * On macOS arm64 where neither vendor library exists, `open_driver()` fails closed with `DriverUnavailable`.
  */
 export struct CudaBackend {
+	using Bundle = BakedBundle;
+
+	[[nodiscard]] auto gather_ple(auto const& fetch, std::span<std::byte const> table, std::span<tokenizer::Id const> tokens,
+	                              auto& history, std::span<std::byte> dst) const {
+		return fetch.gather(table, tokens, history, dst);
+	}
+
 	[[nodiscard]] static constexpr auto accepts_geometry(kv::Geometry geometry, model::VramBudget const& budget) -> bool {
 		return geometry == kv::geometry_for(budget);
 	}
@@ -996,21 +1044,64 @@ export struct CudaBackend {
 		return driver::load();
 	}
 
+	/** Both ranks need the same proposal IDs before PLE hashing, grammar expansion and verification. */
+	[[nodiscard]] auto draft_tokens(DeviceHardware& hw, sched::Row const& row, spec::Dflash2Plan plan,
+	                                       std::optional<GrammarRows> const& masks, std::chrono::steady_clock::time_point deadline) const
+	    -> core::Result<std::vector<tokenizer::Id>, EngineError> {
+		auto const count = std::size_t{plan.draft_depth};
+		core::invariant(count > 0 && count < model::df2_block_size && (!masks || count == 1));
+		// A rejected copy on rank one must not strand rank zero waiting for its proposals.
+		auto const staged = both_cards([&](std::size_t i) { return stage_masks(hw, i, masks, 1); });
+		if (!staged) { return std::unexpected(staged.error()); }
+		++hw.draft;
+		auto const enqueued = both_cards([&](std::size_t idx) -> core::Result<void, EngineError> {
+			auto const st = hw.state_slabs[idx].address();
+			auto df2 = qwen4_draft::Dflash2DraftParams{};
+			bind_device(df2.weights, st + device_state_layout.dflash2_weights);
+			bind_device(df2.workspace, hw.workspace_slabs[idx].address() + qwen4_draft::Dflash2WorkspaceLayout::scratch.offset);
+			bind_device(df2.peer_workspace, hw.workspace_slabs[1 - idx].address() + qwen4_draft::Dflash2WorkspaceLayout::scratch.offset);
+			bind_device(df2.ring, st + device_state_layout.dflash2_rings + row.slot.index() * model::df2_ring_bytes_per_slot());
+			bind_device(df2.grammar_mask, mask_address(masks, st));
+			df2.work = mask_plan(masks).work(0);
+			bind_device(df2.results, hw.step_results.device_address());
+			df2.anchor_token = row.token;
+			df2.anchor_pos = core::narrow<unsigned>(row.position);
+			df2.draft_k = plan.draft_depth;
+			df2.nvlink_generation = hw.draft;
+			return hw.contexts[idx].launch<qwen4_draft::Dflash2DraftKernel>(hw.draft_programs[idx], hw.compute_streams[idx], df2).transform_error(from_device_error);
+		});
+		if (!enqueued) { return std::unexpected(enqueued.error()); }
+		if (auto const waited = wait_logits(hw, deadline, "DFlash2"); !waited) { return std::unexpected(waited.error()); }
+		auto const& [_, _, _, drafts, _] = hw.step_results.host().front();
+		auto const tokens = std::span{drafts}.first(count);
+		if (std::ranges::max(tokens) >= model::sampled_vocabulary) { return refuse(EngineFault::RuntimeFailed, "invalid DFlash2 proposal"); }
+		return std::vector<tokenizer::Id>{tokens.begin(), tokens.end()};
+	}
+
 	/** Each card orders every write and reuse on one transfer stream, drained before compute. */
 	[[nodiscard]] auto apply_kv(DeviceHardware& hw, std::span<kv::Command const> ops) const -> core::Result<void, EngineError> {
 		if (ops.empty()) { return {}; }
 		auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
-		auto const drain = [&] { return wait_streams(hw, hw.transfer_streams, deadline, "apply_kv"); };
+		auto submitting = profile_stamp();
+		auto const drain = [&] {
+			auto const waiting = profile_stamp();
+			auto done = wait_streams(hw, hw.transfer_streams, deadline, "apply_kv");
+			if constexpr (phase_timing == driver::Timing::On) { ++hw.profile.kv_drains; }
+			profile_interval(hw.profile.kv_submit, submitting, waiting);
+			submitting = profile_stamp();
+			profile_interval(hw.profile.kv_wait, waiting, submitting);
+			return done;
+		};
 		static_assert(2 * model::slots * model::kv_table_blocks * sizeof(kv::BlockIndex) <= HostControls::bytes_per_card);
 		auto table_cursor = std::size_t{0};
 		auto const transfer = [&](auto const& cmd, auto const& slabs, auto segments) {
-			core::invariant(cmd.kv_blocks.size() == cmd.state.kv_blocks(model::kv_block_tokens));
 			core::invariant(cmd.host_pages.size() == model::snapshot_blocks + cmd.kv_blocks.size());
 			auto const pages = std::span{cmd.host_pages};
 			return both_cards([&](std::size_t c) -> core::Result<void, EngineError> {
 				auto const& ctx = hw.contexts[c];
 				auto const& stream = hw.transfer_streams[c];
 				auto const copy = [&](driver::VmmBuffer const& buffer, std::size_t device, std::size_t host, std::size_t bytes) {
+					if constexpr (phase_timing == driver::Timing::On) { ++hw.profile.snapshot_copies; }
 					// Only parking has a device source. Restore always targets a live slot.
 					if constexpr (requires { cmd.source; }) {
 						return ctx.copy_dtoh_vmm(stream, hw.host_dma_slab, host, buffer, device, bytes).transform_error(from_device_error);
@@ -1018,20 +1109,13 @@ export struct CudaBackend {
 						return ctx.copy_htod_vmm(stream, buffer, device, hw.host_dma_slab, host, bytes).transform_error(from_device_error);
 					}
 				};
-				// Adjacent state pages share one DMA, even when the remaining prefix is fragmented.
+				// Park and restore walk the same immutable page list. A fragmented state needs both slices of each run.
 				auto const runs = std::views::chunk_by([](auto a, auto b) { return a + 1 == b; }) |
-				    std::views::transform([c](auto run) { return std::pair{KvPoolLayout::host(c, run.front()), run.size() * model::kv_block_bytes}; });
+				    std::views::transform([c](auto run) { return KvPoolLayout::host(c, run.front()).slices(run.size()); }) | std::views::join;
 				auto const state = [&](auto from, auto to, auto n) { return copy(slabs[c], from, to, n); };
 				if (auto r = copy_state(segments(), pages.first(model::snapshot_blocks) | runs, cmd.state.state_bytes_per_card(), state); !r) { return r; }
-				auto tokens = cmd.state.positions;
 				auto const page = [&](auto from, auto to, auto n) { return copy(hw.kv_pool_slabs[c], from, to, n); };
-				for (auto const [index, block] : std::views::zip(cmd.kv_blocks, pages.subspan(model::snapshot_blocks))) {
-					auto const host = KvPoolLayout::host(c, block);
-					auto const n = std::min(tokens, model::kv_block_tokens);
-					if (auto r = copy_prefix(KvPoolLayout::page(index), {.kv = host, .index = host + KvPoolLayout::kv_block_kv_bytes}, n, page); !r) { return r; }
-					tokens -= n;
-				}
-				return {};
+				return transfer_prefix(c, cmd.kv_blocks, pages.subspan(model::snapshot_blocks), cmd.state.positions, page);
 			});
 		};
 		auto const live = [&](auto const& cmd, kv::Slot slot) {
@@ -1085,10 +1169,11 @@ export struct CudaBackend {
 		return applied;
 	}
 
-	[[nodiscard]] auto launch_prefill(DeviceHardware& hw, PrefillStepInput const& input, ReplyLookup auto& presence) const
+private:
+	[[nodiscard]] static auto prefill_layers(DeviceHardware& hw, PrefillStepInput const& input, ReplyPresence const& reply,
+	                                         auto finish)
 	    -> core::Result<void, EngineError> {
 		core::invariant(!input.chunk.tokens.empty() && input.chunk.tokens.size() <= sched::tuning.chunk_tokens);
-		auto const& reply = presence(input.chunk.request);
 		auto const cards = std::array{PrefillCardView{.hw = hw, .input = input, .reply = reply, .card = model::Card::Zero},
 		                              PrefillCardView{.hw = hw, .input = input, .reply = reply, .card = model::Card::One}};
 		if (auto ok = both_cards([&](std::size_t i) { return cards[i].begin(); }); !ok) { return ok; }
@@ -1097,20 +1182,36 @@ export struct CudaBackend {
 			++hw.reduction;
 			if (auto ok = both_cards([&](std::size_t i) { return cards[i].attention(layer); }); !ok) { return ok; }
 			auto const mixed = both_cards([&](std::size_t i) {
-				return cards[i].launch_hc_pre<qwen4_prefill::HcInjectMode::ComputeInject>(cards[i].mega_w.moe_hc[layer], {});
+				return cards[i].launch_hc_pre<HcProjection::Sublayer>(cards[i].mega_w.moe_hc[layer], {});
 			});
 			if (!mixed) { return mixed; }
 			++hw.reduction;
 			if (auto ok = both_cards([&](std::size_t i) { return cards[i].experts(layer); }); !ok) { return ok; }
 		}
+		return both_cards([&](std::size_t i) { return finish(cards[i]); });
+	}
+
+public:
+	[[nodiscard]] auto launch_prefill(DeviceHardware& hw, PrefillStepInput const& input, ReplyLookup auto& presence) const
+	    -> core::Result<void, EngineError> {
 		if (input.chunk.read == sched::Read::Last) { ++hw.merge; }
-		return both_cards([&](std::size_t i) { return cards[i].finish(); });
+		return prefill_layers(hw, input, presence(input.chunk.request), [](PrefillCardView const& card) { return card.finish(); });
+	}
+
+	/** The offline scorer consumes all final hidden rows before another operation can reuse the workspace. */
+	[[nodiscard]] static auto teacher_prefill(DeviceHardware& hw, PrefillStepInput const& input) -> core::Result<void, EngineError> {
+		core::invariant(input.chunk.read == sched::Read::Part && !input.grammar_masks);
+		auto const launch = prefill_layers(hw, input, ReplyPresence{}, [](PrefillCardView const& card) {
+			return card.launch_hc_pre<HcProjection::Sequence>(card.mega_w.final_hc, {});
+		});
+		if (!launch) { return launch; }
+		return wait_logits(hw, input.deadline, "teacher prefill");
 	}
 
 	[[nodiscard]] auto complete_prefill(DeviceHardware& hw, PrefillStepInput const& input) const
 	    -> core::Result<PrefillStepOutput, EngineError> {
-		auto const start = std::chrono::steady_clock::now();
 		if (auto const waited = wait_logits(hw, input.deadline, "prefill"); !waited) { return std::unexpected(waited.error()); }
+		auto const check_start = profile_stamp();
 		auto const& [candidates, settlements, _, _, _] = hw.step_results.host().front();
 		auto output = PrefillStepOutput{};
 		if (input.chunk.read == sched::Read::Last) {
@@ -1121,10 +1222,10 @@ export struct CudaBackend {
 			auto const table = std::span{candidates}.subspan(slot * sampling::top_k_bound);
 			auto const checked = read_row(hw.host_control_slab.host().front(), input.grammar_masks, input.logprobs, table, 0, *token);
 			if (!checked) { return std::unexpected(checked.error()); }
-			output.done.sampled = *token;
+			output.sampled = *token;
 			output.scores = *checked;
 		}
-		output.done.took = std::max(std::chrono::nanoseconds{1}, std::chrono::steady_clock::now() - start);
+		profile_interval(hw.profile.prefill_check, check_start, profile_stamp());
 		return output;
 	}
 
@@ -1145,8 +1246,8 @@ export struct CudaBackend {
 
 	[[nodiscard]] auto complete_decode(DeviceHardware& hw, DecodeStepInput const& input) const
 	    -> core::Result<DecodeStepOutput, EngineError> {
-		auto const start = std::chrono::steady_clock::now();
 		if (auto const waited = wait_logits(hw, input.deadline, "decode"); !waited) { return std::unexpected(waited.error()); }
+		auto const check_start = profile_stamp();
 		auto const& [candidates, settlements, _, _, _] = hw.step_results.host().front();
 		auto results = std::vector<DecodeRowResult>{};
 		results.reserve(input.rows.size());
@@ -1186,6 +1287,8 @@ export struct CudaBackend {
 		}
 
 		// Validate every outcome before committing any slot's tap history. The final token is outside the snapshot.
+		auto const replay_start = std::chrono::steady_clock::now();
+		profile_interval(hw.profile.decode_check, check_start, replay_start);
 		row_cursor = 0;
 		for (auto const [in, out] : std::views::zip(input.rows, results)) {
 			auto const taps = TapRows{.first = row_cursor, .count = out.spec_outcome.committed_tokens.size(), .position = in.row.position};
@@ -1197,8 +1300,7 @@ export struct CudaBackend {
 		core::invariant(commit_mask != 0);
 		auto const committed = launch_and_wait_gdn_commit(hw, commit_mask, core::narrow<unsigned>(std::bit_width(commit_mask)), input.deadline);
 		if (!committed) { return std::unexpected(committed.error()); }
-		auto const elapsed = std::max(std::chrono::nanoseconds{1}, std::chrono::steady_clock::now() - start);
-		return DecodeStepOutput{.rows = std::move(results), .took = elapsed};
+		return DecodeStepOutput{.rows = std::move(results), .replay = std::chrono::steady_clock::now() - replay_start};
 	}
 };
 

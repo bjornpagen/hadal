@@ -11,7 +11,7 @@ Install [upstream LLVM Clang 23.1+](PINS.md) with matching libc++ modules, clang
 
 ```sh
 cmake --preset release
-cmake --build --preset release --target hadal hadal-server hadal-bake hadal-tune hadal-bench
+cmake --build --preset release --target hadal hadal-server hadal-bake hadal-tune hadal-bench hadal-score glimmer-bench
 ./build/release/apps/hadal-tune/hadal-tune budget
 ./build/release/apps/hadal-bake/hadal-bake plan --tier a --dense int8 --kv bf16 --ple fp8
 ```
@@ -24,7 +24,7 @@ For development, use the `dev` [preset](CMakePresets.json) for device checks and
 
 The [server](src/engine/image.cc) requires **Tier A** with NVFP4 routed experts (W4A16, groups of 16), per-channel INT8 dense projections, BF16 keys and values, an FP8 E4M3 host embedding table (PLE) and DFlash2. MTP weights stay on disk. The baker and inspector also support offline profiles with Tier B FP8 experts, BF16 dense projections or BF16 PLE.
 
-Weights are separate. Point `--input` and `--dflash2-dir` at the safetensors checkpoints and choose a fresh output stem. **Already have a bundle?** Run only the last command.
+Weights are separate. Point `--input` and `--dflash2-dir` at the safetensors checkpoints and choose a fresh output stem. Use a fresh stem for every bake. Older images must be rebuilt from the original checkpoints.
 
 ```sh
 mkdir -p "$HOME/models/hadal-baked"
@@ -36,7 +36,9 @@ mkdir -p "$HOME/models/hadal-baked"
 ./build/release/apps/hadal/hadal inspect "$HOME/models/hadal-baked/qwen4-tier-a"
 ```
 
-Keep all three QW4I v2 files together. `hadal inspect` takes the common stem and verifies SHA-256 digests, precision profiles and tensor inventories across `.card0.qw4i`, `.card1.qw4i` and `.host.qw4i`.
+**QW4I v3 is a four-file unit.** A complete bake installs `.card0.qw4i`, `.card1.qw4i` and `.host.qw4i`, then publishes `.bundle.qw4i` last. The [manifest](src/bake/image_format.cc) binds the ordered domain digests, source checkpoint digest, tokenizer and chat protocol revision. Each domain digest covers its precision, tensor layout and payloads. The baker refuses to replace existing files. If interrupted, choose a new destination and retain the previous complete bundle for rollback.
+
+Run `hadal inspect` on the **common stem** to verify the whole set and print the source digest. Standalone inspection of an individual shard checks that file only. The server [rejects](src/engine/image.cc) incomplete, mixed, wrong-profile and out-of-inventory bundles before GPU allocation.
 
 ## Serve on Linux
 
@@ -62,6 +64,32 @@ printf '%s\n' '{"type":"object","properties":{"answer":{"type":"integer"}},"requ
 ./build/release/apps/hadal/hadal chat --mode thinking --effort high
 ```
 
+## Register a Typecomb tool
+
+Compile an entry with Typecomb 3, keep its actions locally and send the TCB1 bytes once. The server accepts `POST /v1/grammars` with `Content-Type: application/octet-stream` and a content length. The response contains `{"id":"<lowercase SHA-256>"}`. Subsequent requests reference that digest in the custom tool's grammar definition.
+
+```ts
+import { prepareTool, registerTool, decodeCalls } from "typecomb/hadal"
+
+const prepared = prepareTool(compiledEntry, "calc", "Calculate an expression")
+const tool = await registerTool(origin, prepared)
+const response = await fetch(new URL("/v1/responses", origin), {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({
+    input: "Compute 12+34",
+    tools: [tool],
+    tool_choice: { type: "custom", name: tool.name }
+  })
+})
+if (!response.ok) throw new Error(await response.text())
+const calls = decodeCalls(await response.json(), prepared)
+```
+
+A [worker](src/openai/compilation.cc) checks each artifact and binds tool grammars outside the HTTP loop. A bounded catalog reuses recent artifacts. Each admitted request owns its compiled language, so eviction cannot invalidate an active call. After eviction or restart, an unknown ID returns `404 grammar_not_found` before inference. Register the same bytes again explicitly. Start new conversations when migrating from the previous protocol.
+
+[Hadal](src/grammar/guarded.cc) intersects the exported language with the bytes the Qwen tool frame can round-trip, including UTF-8, reserved delimiters and final carriage returns. It returns original text in `custom_tool_call.input`. Typecomb checks the echoed tool identity and parses completed calls locally in order, or selects an explicit `call_id`. For SSE, pass all parsed data events to `decodeCallStream` to verify stream order, item identities and deltas against the terminal response. Incomplete output remains diagnostic text. Lark, regex and JSON Schema requests remain independent of registration.
+
 ## Follow a request
 
 The [40 layers](device/model.h) repeat a pattern of three Gated DeltaNet (GDN) layers and one sparse attention layer. Tensor parallelism splits the 16 query heads and two KV heads evenly, giving each GPU eight query heads and one KV head. Each token uses eight of 256 routed experts and one shared expert per layer. Both GPUs compute half of each selected expert.
@@ -69,12 +97,12 @@ The [40 layers](device/model.h) repeat a pattern of three Gated DeltaNet (GDN) l
 1. **Prepare.** The [renderer](src/chat/render.cc) and [tokenizer](src/tokenizer/codec.cc) turn a conversation into token IDs. The [grammar matcher](src/grammar/matcher.cc) supplies a mask of legal continuations for constrained requests.
 2. **Schedule.** The [scheduler](src/sched/scheduler.cc) looks for an exact [cached prefix](src/prefix/cache.cc). A [snapshot](src/kv/snapshot.cc) restores attention pages, FP32 recurrent state, convolution histories, the unfinished indexer group and the DFlash2 ring.
 3. **Prefill.** The [backend](src/engine/backend.cc) feeds both ranks chunks of up to 2,048 tokens. The [prefill kernels](device/qwen4_prefill/) process the prompt using the same [Ampere PTX primitives](device/prims/) as decode.
-4. **Propose and verify.** The [controller](src/spec/controller.cc) can advance through tokens forced by the grammar. With one active stream it can also reuse a matching suffix or ask [DFlash2](device/qwen4_draft/) for up to seven proposals. The persistent [decode kernel](device/qwen4_mega/qwen4_mega.cu) handles up to 64 verification rows across the batch.
-5. **Select and commit.** The [LM head](device/qwen4/lm_head.h) screens candidates with FP64 bounds and reconstructs BF16 weights to score possible winners exactly. Rank 0 merges both top-64 lists and samples once per decision. The [runtime](src/engine/runtime.cc) finishes GDN replay for committed tokens before prefill can reuse the workspace.
+4. **Propose and verify.** The [controller](src/spec/controller.cc) shares a tentative grammar cursor across forced tokens, draft proposals and verification. Committing a prefix discards rejected positions. With one active stream it can also reuse a matching suffix or ask [DFlash2](device/qwen4_draft/) for up to seven proposals. The persistent [decode kernel](device/qwen4_mega/qwen4_mega.cu) handles up to 64 verification rows across the batch.
+5. **Select and commit.** The [LM head](device/qwen4/lm_head.h) screens candidates with FP64 bounds and reconstructs BF16 weights to score possible winners exactly. Each row carries its own legal set, so mixed batches retain the open-row path. Rank 0 merges both top-64 lists and samples once per decision. The [runtime](src/engine/runtime.cc) finishes GDN replay for committed tokens before prefill can reuse the workspace.
 
 **Capacity is shared.** Tier A budgets 19,392 pages of 64 tokens per card. One 1,048,576-token sequence takes 16,384 pages on each card. The limit includes prompt and generated tokens. Other sequences and cached prefixes compete for the remaining pool.
 
-When a step cannot fit, the [scheduler](src/sched/scheduler.cc) reclaims cached pages, retries without speculative lookahead and then pauses the newest admission if necessary. A live slot can [park directly in pinned RAM](src/prefix/cache.cc) even at zero free GPU pages. The [host cache](src/kv/host_slab.cc) has 256 entries and 148,034 paired blocks, enough for nine full-depth snapshots. A snapshot can use any free blocks. Multiple checkpoints of the same chat consume separate entries. To resume, Hadal restores the longest exact prefix to both GPUs and recomputes any missing tokens.
+When a step cannot fit, the [scheduler](src/sched/scheduler.cc) reclaims cached pages, retries without speculative lookahead and then pauses the newest admission if necessary. A live slot can [park directly in pinned RAM](src/prefix/cache.cc) even at zero free GPU pages. The [host cache](src/kv/host_slab.cc) has 256 entries and 148,034 paired blocks, enough for nine full-depth snapshots. A snapshot can use any free blocks. Transfers combine runs that are contiguous in both host and GPU page lists. Multiple checkpoints of the same chat consume separate entries. To resume, Hadal restores the longest exact prefix to both GPUs and recomputes any missing tokens.
 
 Watch `engine.host_cache` in `GET /status` for block and entry use, evictions, and completed transfers in both directions. Byte totals count the payload across both cards and exclude page padding. Compare `engine.queued`, `engine.kv_pool`, `engine.counters.preemptions` and `engine.counters.replayed_tokens` to distinguish waiting for space from reprocessing a paused request.
 
@@ -90,17 +118,28 @@ Run these on the target machine. The [ledger](bench/hadal/scripts/run_world_reco
 
 ### Teacher-forced scoring
 
-[Golden activations](bench/hadal/scripts/dump_golden.py) require PyTorch and Transformers. Use `.safetensors` with the `safetensors` package or `.npz` with NumPy. [Teacher scoring](bench/hadal/scripts/verify_teacher.py) compares the same next token after the same prefix. Hadal exposes log probabilities for generated tokens only. Supply independently computed student scores in `student.json`.
+[Golden activations](bench/hadal/scripts/dump_golden.py) require PyTorch and Transformers. Use `.safetensors` with the `safetensors` package or `.npz` with NumPy. [Teacher scoring](bench/hadal/scripts/verify_teacher.py) compares the same next token after the same prefix. The offline [student scorer](bench/score/main.cc) uses both ranks to normalize over the full vocabulary and reports the actual target plus the teacher support. Run it with the server stopped so the two processes never compete for GPU memory. The HTTP sampling scores have different normalization.
+
+Freeze `MAX_KL` from the baseline and its numerical tolerance before testing. Set `SOURCES_SHA256` to the digest printed by `hadal inspect`. The ledger reads that identity from the running server's `/status` when comparing scores.
 
 ```sh
 teacher="$HOME/models/Qwen4-35B-A3B"
 python3 bench/hadal/scripts/dump_golden.py --model "$teacher" --out golden.safetensors
 python3 bench/hadal/scripts/verify_teacher.py --teacher-model "$teacher" --prompts-file corpus.jsonl --dump-teacher-only --out teacher.json
+python3 bench/hadal/scripts/score_student.py --scorer ./build/release/bench/score/hadal-score \
+  --image "$HOME/models/hadal-baked/qwen4-tier-a" --prompts-file corpus.jsonl --teacher-model "$teacher" \
+  --teacher-cache teacher.json --out student.json
 python3 bench/hadal/scripts/verify_teacher.py --teacher-model "$teacher" --prompts-file corpus.jsonl --teacher-cache teacher.json \
-  --student-logprobs student.json --tier A --out scores.json
+  --student-logprobs student.json --tier A --sources-sha256 "$SOURCES_SHA256" --max-kl "$MAX_KL" --out scores.json
 ```
 
 Each `corpus.jsonl` line needs a unique string `id` and a `token_ids` array of 2–2,048 IDs by default. Both score files carry `schema_version` 2, `corpus_sha256` (hash of the exact file bytes), `model`, `tier` (`BF16` for the teacher, `A` or `B` for the student) and `sequences`. For N tokens, each ID maps to N−1 lists of `[token_id, natural_log_probability]` pairs normalized over the full vocabulary. Include the actual next token at each position. Top-k KL requires the student to cover every teacher candidate at every position.
+
+Comparison requires full coverage for renormalized teacher top-k KL and limits mean ΔNLL to 0.008 nats/token for Tier A or 0.004 for Tier B. The native server and scorer run the Tier A profile. The ledger marks skipped checks as partial. The profile preset adds per-rank stream times and host work counters to `/status`. Stream intervals can overlap each other and host work, so summing them overstates wall time.
+
+### Evaluate another model
+
+The [Glimmer benchmark](bench/glimmer/) compares external endpoints on a common task corpus. Its memory estimates and replay tests can run without loading weights. Use `glimmer-bench --help` for live evaluation. A live result requires the exact runtime, model identity, hardware and measured allocations. Glimmer has no production inference path in Hadal.
 
 ## License
 

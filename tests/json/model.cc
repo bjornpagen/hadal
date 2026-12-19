@@ -429,7 +429,7 @@ export [[nodiscard]] auto random_tool(std::mt19937_64& rng, json::Reader<json::r
 		return json::Tool{.name = random_id(rng, "fn_"), .description = std::move(desc),
 		                  .input = json::FunctionTool{.parameters = coin(rng) ? std::optional{random_json_object(rng, scratch)} : std::nullopt}};
 	}
-	auto constexpr syntaxes = std::array{json::GrammarSyntax::Lark, json::GrammarSyntax::HadalLark, json::GrammarSyntax::Regex};
+	auto constexpr syntaxes = std::array{json::GrammarSyntax::Lark, json::GrammarSyntax::Typecomb, json::GrammarSyntax::Regex};
 	auto grammar = coin(rng) ? std::optional{json::Grammar{.syntax = syntaxes[rng() % syntaxes.size()], .definition = random_text(rng, 25)}}
 	                         : std::nullopt;
 	return json::Tool{.name = random_id(rng, "custom_"), .description = std::move(desc), .input = json::CustomTool{.grammar = std::move(grammar)}};

@@ -3,10 +3,8 @@ export module engine.openai:assembly;
 
 import std;
 import engine.core;
-import engine.grammar;
 import engine.json;
 import engine.sched;
-import engine.sha256;
 import :boundary;
 
 /** Incrementally builds a Responses object and the stream steps that announce each item and delta. */
@@ -25,7 +23,7 @@ export enum class Text : std::uint8_t { Reasoning, Answer };
 /** Reconciles incremental streamed call text against the authoritative closing text, returning any trailing delta to emit. */
 [[nodiscard]] auto reconcile_call_text(std::string& current, std::string&& final_text, std::size_t& text_bytes)
     -> std::optional<std::string> {
-	// Already emitted bytes cannot be withdrawn. Custom calls deliver their entire payload at close.
+	// Already emitted bytes cannot be withdrawn.
 	core::invariant(final_text.starts_with(current));
 	auto const emitted = current.size();
 	if (emitted == final_text.size()) { return std::nullopt; }
@@ -119,9 +117,6 @@ public:
 		core::invariant(calling_.has_value() && call.index + 1 == calls_);
 		auto const index = calling_.value();
 		calling_.reset();
-		if (auto const definition = hadal_lark_definition(index)) {
-			call.text = call.closing == Closing::Closed ? encode_hadal_lark_tape(*definition, call.text).value_or(std::string{}) : std::string{};
-		}
 		auto& item = response_.output[index];
 		auto steps = std::vector<Step>{};
 		if (auto emitted = std::visit([&](auto& held) { return reconcile_call_text(grown_text(held), std::move(call.text), text_bytes_); }, item)) {
@@ -165,26 +160,6 @@ private:
 	struct Open { std::uint32_t index; Text kind; };
 
 	[[nodiscard]] auto next_index() const -> std::uint32_t { return core::narrow<std::uint32_t>(response_.output.size()); }
-
-	[[nodiscard]] auto hadal_lark_definition(std::uint32_t index) const -> std::optional<std::string_view> {
-		auto const call = core::alternative<json::CustomCallOutput>(response_.output[index]);
-		if (!call) { return std::nullopt; }
-		auto const tool = std::ranges::find(response_.tools, call->name, &json::Tool::name);
-		if (tool == response_.tools.end()) { return std::nullopt; }
-		auto const custom = core::alternative<json::CustomTool>(tool->input);
-		if (!custom || !custom->grammar || custom->grammar->syntax != json::GrammarSyntax::HadalLark) { return std::nullopt; }
-		return custom->grammar->definition;
-	}
-
-	[[nodiscard]] static auto encode_hadal_lark_tape(std::string_view definition, std::string_view input) -> std::optional<std::string> {
-		auto const compiled = grammar::compile_lark(definition);
-		if (!compiled) { return std::nullopt; }
-		auto const digest = sha256::digest(definition);
-		auto sha_bytes = std::array<std::uint8_t, 32>{};
-		std::ranges::transform(digest.bytes, sha_bytes.begin(), [](std::byte b) { return std::to_integer<std::uint8_t>(b); });
-		auto const tape = grammar::extract_derivation_tape(*compiled, input, sha_bytes);
-		return tape ? std::optional{grammar::base64_encode(*tape)} : std::nullopt;
-	}
 
 	auto close(std::vector<Step>& steps, json::ItemStatus status) -> void {
 		if (!open_) { return; }

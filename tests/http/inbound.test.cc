@@ -11,7 +11,7 @@ namespace client = engine::http_test_client;
 
 namespace {
 
-constexpr http::BodyBounds bounds{.bytes = std::size_t{1} << 20U, .padding = 64};
+constexpr http::BodyBounds bounds{.bytes = std::size_t{1} << 20U, .padding = 64, .grammar_bytes = 4};
 using Rng = std::mt19937_64;
 using Route = http::Route<bounds>;
 using Outcome = std::variant<http::Assembled<bounds>, http::HttpError>;
@@ -450,6 +450,14 @@ template<class Piece>
 	return true;
 }
 
+[[nodiscard]] auto binary_grammar_framing() -> bool {
+	auto const head = std::string{"POST /v1/grammars HTTP/1.1\r\nHost: h\r\nContent-Type: application/octet-stream\r\n"};
+	auto const body = std::string{"T\0B1", 4};
+	return whole(head + "Content-Length: 4\r\n\r\n" + body) == assembled(http::RegisterGrammar<bounds>{.body = http::Body<bounds>::copy_of(body)}) &&
+	       whole(head + "Content-Length: 5\r\nExpect: 100-continue\r\n\r\n") == refused({http::HttpErrorKind::BodyTooLarge}) &&
+	       whole("POST /v1/grammars HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\n\r\n") == refused({http::HttpErrorKind::Malformed});
+}
+
 [[nodiscard]] auto a_body_at_the_limit_is_read() -> bool {
 	auto const body = std::string(bounds.bytes, 'b');
 	auto const obs = deliver(std::format("POST /v1/responses HTTP/1.1\r\nHost: h\r\nContent-Length: {}\r\n\r\n{}", body.size(), body),
@@ -517,6 +525,7 @@ auto main(int argc, char** argv) -> int {
 		                     make(http::max_head_bytes + 1) == refused({http::HttpErrorKind::HeadTooLarge}),
 		                 "head cap");
 	        }),
+	        t::test("binary_grammar_framing", [](t::Context& c) { c.expect(binary_grammar_framing(), "binary grammar framing"); }),
 	        t::test("body_at_limit_is_read_with_padding", [](t::Context& c) { c.expect(a_body_at_the_limit_is_read(), "max body"); }),
 	        t::test("max_header_count_bound", [](t::Context& c) {
 		        auto const make = [](std::size_t n) {

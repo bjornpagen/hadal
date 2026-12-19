@@ -252,50 +252,59 @@ template<unsigned TopK, Count Blocks, Count Capacity, class ActElem, SyncPolicy 
 __attribute__((device, always_inline)) inline void
 screen_and_rescore_cta(LmHeadPlanes const& planes, ActElem const (&h_smem)[model::hidden], ScreenScore (&scores)[Capacity],
                        sampling::Candidate* smem_topk, sampling::Candidate* cta_topk_out, double* warp_l1, double* warp_l2,
-                       unsigned tid, unsigned warp, unsigned lane, Sync& sync, unsigned const* grammar_mask, PenaltyFn&& penalty_fn) {
+                       unsigned tid, unsigned warp, unsigned lane, Sync& sync, LogitWork work, unsigned const* grammar_mask, PenaltyFn&& penalty_fn) {
 	constexpr unsigned width = static_cast<unsigned>(model::divide_up(model::vocab_per_card, Blocks));
 	static_assert(Capacity >= width && (Blocks - 1U) * width < model::vocab_per_card);
 	constexpr unsigned tail = static_cast<unsigned>(model::vocab_per_card - (Blocks - 1U) * width);
 	unsigned const first = prims::block() * width, rows = prims::block() == Blocks - 1U ? tail : width;
-	double norm_l1 = 0.0, norm_l2 = 0.0;
-	compute_act_norms_f64(h_smem, warp_l1, warp_l2, tid, warp, lane, sync, norm_l1, norm_l2);
-
-	for (unsigned i = warp; i < rows; i += 8U) {
-		unsigned const lr = first + i;
-		if (!warp_token_allowed(grammar_mask, lr, planes.row_offset + lr, lane)) {
-			if (lane == 0U) { scores[i] = {.approx = padding.logit, .upper = padding.logit}; }
-			continue;
-		}
-		float qsum[1];
-		hi4_tile_dot_warp<1U>(planes.hi4, &h_smem, lr, 1U, lane, qsum);
-		if (lane == 0U) {
-			auto const meta = load_screen_meta(planes.row_meta[lr], prims::policy<prims::Eviction::First>());
-			scores[i] = compute_sound_screen_bounds(qsum[0], meta, norm_l1, norm_l2, penalty_fn(lr));
-		}
-	}
-	sync.sync();
-	if (tid == 0U) {
-		for (unsigned i = 0U; i < TopK; ++i) { smem_topk[i] = padding; }
-		for (unsigned i = 0U; i < rows; ++i) {
-			if (scores[i].approx > padding.logit) { insert_topk_sorted<TopK>(smem_topk, {.logit = scores[i].approx, .id = static_cast<int>(i)}); }
-		}
-	}
-	sync.sync();
-
 	auto exact = [&] __attribute__((always_inline)) (unsigned i) {
 		return exact_row_dot_warp(planes, h_smem, first + i, lane) - penalty_fn(first + i);
 	};
 	unsigned const global = planes.row_offset + first;
-	for (unsigned idx = warp; idx < TopK; idx += 8U) {
-		unsigned const i = prims::broadcast(lane == 0U ? static_cast<unsigned>(smem_topk[idx].id) : 0U, 0U);
-		if (i < rows) {
-			float const logit = exact(i);
-			if (lane == 0U) { smem_topk[idx] = {.logit = logit, .id = static_cast<int>(global + i)}; scores[i].upper = padding.logit; }
-		}
-	}
-	sync.sync();
 	if (tid == 0U) {
-		for (unsigned i = 1U; i < TopK; ++i) { insert_ranked(smem_topk, i, smem_topk[i]); }
+		for (unsigned i = 0U; i < TopK; ++i) { smem_topk[i] = padding; }
+	}
+	// No seed search for sparse rows. Every legal ID goes straight to the shared exact pass.
+	if (work == LogitWork::Sparse) {
+		for (unsigned i = tid; i < rows; i += 8U * 32U) {
+			scores[i].upper = global + i < model::sampled_vocabulary && present(grammar_mask, first + i) ? __builtin_inff() : padding.logit;
+		}
+	} else {
+		double norm_l1 = 0.0, norm_l2 = 0.0;
+		compute_act_norms_f64(h_smem, warp_l1, warp_l2, tid, warp, lane, sync, norm_l1, norm_l2);
+
+		for (unsigned i = warp; i < rows; i += 8U) {
+			unsigned const lr = first + i;
+			if (!warp_token_allowed(grammar_mask, lr, planes.row_offset + lr, lane)) {
+				if (lane == 0U) { scores[i] = {.approx = padding.logit, .upper = padding.logit}; }
+				continue;
+			}
+			float qsum[1];
+			hi4_tile_dot_warp<1U>(planes.hi4, &h_smem, lr, 1U, lane, qsum);
+			if (lane == 0U) {
+				auto const meta = load_screen_meta(planes.row_meta[lr], prims::policy<prims::Eviction::First>());
+				scores[i] = compute_sound_screen_bounds(qsum[0], meta, norm_l1, norm_l2, penalty_fn(lr));
+			}
+		}
+		sync.sync();
+		if (tid == 0U) {
+			for (unsigned i = 0U; i < rows; ++i) {
+				if (scores[i].approx > padding.logit) { insert_topk_sorted<TopK>(smem_topk, {.logit = scores[i].approx, .id = static_cast<int>(i)}); }
+			}
+		}
+		sync.sync();
+
+		for (unsigned idx = warp; idx < TopK; idx += 8U) {
+			unsigned const i = prims::broadcast(lane == 0U ? static_cast<unsigned>(smem_topk[idx].id) : 0U, 0U);
+			if (i < rows) {
+				float const logit = exact(i);
+				if (lane == 0U) { smem_topk[idx] = {.logit = logit, .id = static_cast<int>(global + i)}; scores[i].upper = padding.logit; }
+			}
+		}
+		sync.sync();
+		if (tid == 0U) {
+			for (unsigned i = 1U; i < TopK; ++i) { insert_ranked(smem_topk, i, smem_topk[i]); }
+		}
 	}
 	sync.sync();
 	float const tau = smem_topk[TopK - 1U].logit;

@@ -13,7 +13,7 @@ using kv::BlockHandle;
 using kv::BlockIndex;
 using kv::Count;
 using kv::Geometry;
-using kv::HostSlotIndex;
+using kv::HostBlockIndex;
 using kv::Slot;
 using kv::SnapshotState;
 
@@ -63,8 +63,6 @@ export struct Part {
 };
 export using Content = std::variant<std::vector<Cell>, Part>;
 
-struct ParkedHostData { std::uint64_t state; SnapshotState snapshot_state; std::vector<std::vector<Cell>> kv_blocks; };
-
 export template<Geometry G>
 class FakeDevice {
 public:
@@ -113,26 +111,41 @@ public:
 			    auto const state_hash = core::match(park.source,
 			        [&](Slot slot) { return std::optional{states_[slot.index()]}; },
 			        [&](std::vector<BlockIndex> const& parts) { return snapshot_intact(parts, park.state); });
-			    if (park.kv_blocks.size() != park.state.kv_blocks(G.block_tokens) || !state_hash) {
-				    return violation(std::format("park snapshot to host slot {} invalid or not intact", park.host_slot));
+			    if (park.kv_blocks.size() != park.state.kv_blocks(G.block_tokens) || !state_hash ||
+			        park.host_pages.size() != G.snapshot_blocks + park.kv_blocks.size()) {
+				    return violation("park snapshot with invalid state or host page count");
 			    }
-			    auto copied_kv = std::vector<std::vector<Cell>>{};
-			    copied_kv.reserve(park.kv_blocks.size());
-			    for (auto const kv_idx : park.kv_blocks) {
-				    auto const cells = core::alternative<std::vector<Cell>>(block(kv_idx));
-				    if (!cells) { return violation(std::format("park snapshot tried to DMA non-kv block {}", kv_idx)); }
-				    copied_kv.push_back(*cells);
+			    for (auto i = Count{0}; i < G.snapshot_blocks; ++i) {
+				    host_pages_[park.host_pages[i]] = Part{.state = *state_hash, .snapshot_state = park.state, .part = i};
 			    }
-			    host_slots_[park.host_slot] = {.state = *state_hash, .snapshot_state = park.state, .kv_blocks = std::move(copied_kv)};
+			    for (auto i = Count{0}; i < park.kv_blocks.size(); ++i) {
+				    auto const cells = core::alternative<std::vector<Cell>>(block(park.kv_blocks[i]));
+				    if (!cells) { return violation("park snapshot tried to DMA a non-kv block"); }
+				    host_pages_[park.host_pages[G.snapshot_blocks + i]] = *cells;
+			    }
 		    },
 		    [&](kv::RestoreSnapshot const& restore) {
-			    auto const found = host_slots_.find(restore.host_slot);
-			    if (found == host_slots_.end() ||
-			        found->second.snapshot_state != restore.state || found->second.kv_blocks.size() != restore.kv_blocks.size()) {
-				    return violation(std::format("restore snapshot from host slot {} invalid or mismatched", restore.host_slot));
+			    if (restore.host_pages.size() != G.snapshot_blocks + restore.kv_blocks.size() ||
+			        restore.kv_blocks.size() != restore.state.kv_blocks(G.block_tokens)) {
+				    return violation("restore snapshot with invalid host page count");
 			    }
-			    for (auto i = Count{0}; i < restore.kv_blocks.size(); ++i) { block(restore.kv_blocks[i]) = found->second.kv_blocks[i]; }
-			    states_[restore.slot.index()] = found->second.state;
+			    auto hash = std::optional<std::uint64_t>{};
+			    for (auto i = Count{0}; i < restore.host_pages.size(); ++i) {
+				    auto const found = host_pages_.find(restore.host_pages[i]);
+				    if (found == host_pages_.end()) { return violation("restore from an unwritten host page"); }
+				    if (i < G.snapshot_blocks) {
+					    auto const part = core::alternative<Part>(found->second);
+					    if (!part || part->part != i || part->snapshot_state != restore.state || (hash && *hash != part->state)) {
+						    return violation("restore with mismatched recurrent state");
+					    }
+					    hash = part->state;
+				    } else {
+					    auto const cells = core::alternative<std::vector<Cell>>(found->second);
+					    if (!cells) { return violation("restore of state as kv"); }
+					    block(restore.kv_blocks[i - G.snapshot_blocks]) = *cells;
+				    }
+			    }
+			    states_[restore.slot.index()] = hash.value();
 			    loaded_states_[restore.slot.index()] = restore.state;
 		    });
 	}
@@ -178,9 +191,8 @@ public:
 		return true;
 	}
 
-	[[nodiscard]] auto block_is_clean_kv(BlockIndex index) const -> bool {
-		auto const cells = core::alternative<std::vector<Cell>>(blocks_[index]);
-		return cells.has_value() && std::ranges::none_of(*cells, [](Cell const& c) { return std::holds_alternative<Garbage>(c); });
+	[[nodiscard]] auto holds_kv(BlockIndex index) const -> bool {
+		return std::holds_alternative<std::vector<Cell>>(blocks_[index]);
 	}
 
 	[[nodiscard]] auto snapshot_intact(std::span<BlockIndex const> blocks, SnapshotState const& state) const -> std::optional<std::uint64_t> {
@@ -204,7 +216,6 @@ public:
 	[[nodiscard]] auto content(BlockIndex index) const -> Content const& { return blocks_[index]; }
 	[[nodiscard]] auto state(Slot slot) const -> std::uint64_t { return states_[slot.index()]; }
 	[[nodiscard]] auto last_loaded_state(Slot slot) const -> std::optional<SnapshotState> { return loaded_states_[slot.index()]; }
-	[[nodiscard]] auto host_slot_present(HostSlotIndex host_slot) const -> bool { return host_slots_.contains(host_slot); }
 	auto set_state(Slot slot, std::uint64_t hash) -> void { states_[slot.index()] = hash; }
 	[[nodiscard]] auto take_log() -> std::vector<kv::Command> { return std::exchange(log_, {}); }
 	[[nodiscard]] auto violations() const -> std::vector<std::string> { return violations_; }
@@ -217,7 +228,7 @@ private:
 	std::vector<std::vector<std::optional<BlockIndex>>> tables_;
 	std::vector<std::uint64_t> states_;
 	std::vector<std::optional<SnapshotState>> loaded_states_;
-	std::map<HostSlotIndex, ParkedHostData> host_slots_;
+	std::map<HostBlockIndex, Content> host_pages_;
 	std::vector<kv::Command> log_;
 	std::vector<std::string> violations_;
 };

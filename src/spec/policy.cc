@@ -46,16 +46,7 @@ export struct ActiveGrammarView {
 	grammar::Matcher& matcher;
 	grammar::Vocabulary const& vocabulary;
 
-	// Lookahead may fail midway through a token. Restore only committed positions, and never mask an earlier failure.
-	[[nodiscard]] auto probe(auto inspect) const {
-		auto const before = matcher.committed();
-		auto result = inspect(matcher);
-		matcher.rollback(matcher.committed() - before);
-		if (result) {
-			if (auto anchor = matcher.mask(vocabulary); !anchor) { result = std::unexpected(anchor.error()); }
-		}
-		return result;
-	}
+	[[nodiscard]] auto probe(auto inspect) const { return matcher.probe(vocabulary, std::move(inspect)); }
 };
 
 // @limitKind provisional

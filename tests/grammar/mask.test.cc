@@ -275,24 +275,25 @@ auto main(int argc, char** argv) -> int {
 	auto const get_small = [&] -> Sample const& { if (!small_cache) { small_cache.emplace(sample_vocabulary(11, 300)); } return *small_cache; };
 	auto const get_other = [&] -> Sample const& { if (!other_cache) { other_cache.emplace(sample_vocabulary(12, 600)); } return *other_cache; };
 	auto const json_prefixes = std::vector<std::string_view>{"", R"({"a": "x)", R"({"a": "xy", "b": [1, 2.)", R"({"a": "", "c": )"};
+	// This vocabulary exposes every byte separately, including the private control lead used by the reply grammar.
 	auto const call_prefixes = std::vector<std::string_view>{
-	    "", "hmm</think>", "hmm</think>\n\nok<tool_call>\n<function=get_weather>\n<parameter=city>\nPa",
-	    "a</think><tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n1",
-	    "a</think><tool_call>\n<function=calc>\n<parameter=input>\n12+3",
-	    "a</think><tool_call>\n<function=calc>\n<parameter=input>\n12+3\n</parameter>\n</function>\n</tool_call>",
-	    "a</think><tool_call>\n<function=get_weather>\n<parameter=city>\nP\n</parameter>\n<parameter=units>\n",
+	    "", "hmm\xff/think>", "hmm\xff/think>\n\nok\xfftool_call>\n<function=get_weather>\n<parameter=city>\nPa",
+	    "a\xff/think>\xfftool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n1",
+	    "a\xff/think>\xfftool_call>\n<function=calc>\n<parameter=input>\n12+3",
+	    "a\xff/think>\xfftool_call>\n<function=calc>\n<parameter=input>\n12+3\n</parameter>\n</function>\n\xff/tool_call>",
+	    "a\xff/think>\xfftool_call>\n<function=get_weather>\n<parameter=city>\nP\n</parameter>\n<parameter=units>\n",
 	};
-	auto const custom_prefixes = std::vector<std::string_view>{"", "<tool_call>\n<function=calc>\n<parameter=input>\nabc",
-	                                                           "<tool_call>\n<function=calc>\n<parameter=input>\nabc\n</para"};
-	auto const content_prefixes = std::vector<std::string_view>{"", R"({"a": "x")", "{\"a\": \"x\"}\n<tool_call>\n<function=get_weather>\n<parameter=city>\nx"};
+	auto const custom_prefixes = std::vector<std::string_view>{"", "\xfftool_call>\n<function=calc>\n<parameter=input>\nabc",
+	                                                           "\xfftool_call>\n<function=calc>\n<parameter=input>\nabc\n</para"};
+	auto const content_prefixes = std::vector<std::string_view>{"", R"({"a": "x")", "{\"a\": \"x\"}\n\xfftool_call>\n<function=get_weather>\n<parameter=city>\nx"};
 	auto const custom = grammar::OutputRequest{.reasoning = grammar::Reasoning::Direct, .tools = {grammar::CustomTool{.name = "calc", .input = grammar::LarkInput{.definition = "start: TEXT\nTEXT: /(.|\\n)+/\n"}}}, .tool_choice = grammar::ForcedTool{.name = "calc"}, .parallel = grammar::Parallel::One, .format = grammar::PlainText{}};
 	auto const content = grammar::OutputRequest{.reasoning = grammar::Reasoning::Direct, .tools = weather().tools, .tool_choice = grammar::Calls::Required, .parallel = grammar::Parallel::Many, .format = grammar::JsonSchema{.schema = std::string{json_schema}}};
 	auto const string_prefixes = std::vector<std::string_view>{"", R"(["ab)", R"(["abcd)", R"(["abcde)", R"(["a\n)", R"(["a\u001)", "[\"é😀é", R"(["ab", "x)"};
 	auto const counted_tool = grammar::OutputRequest{.reasoning = grammar::Reasoning::Direct, .tools = {grammar::FunctionTool{.name = "f", .parameters = R"({"type": "object", "properties": {"s": {"type": "string", "minLength": 2, "maxLength": 4}, "n": {"type": ["string", "null"], "maxLength": 3}}, "required": ["s"], "additionalProperties": false})"}}, .tool_choice = grammar::ForcedTool{.name = "f"}, .parallel = grammar::Parallel::One, .format = grammar::PlainText{}};
 	auto const counted_prefixes = std::vector<std::string_view>{
-	    "<tool_call>\n<function=f>\n<parameter=s>\n", "<tool_call>\n<function=f>\n<parameter=s>\na", "<tool_call>\n<function=f>\n<parameter=s>\nabc",
-	    "<tool_call>\n<function=f>\n<parameter=s>\nabcd", "<tool_call>\n<function=f>\n<parameter=s>\nabcd\n</par", "<tool_call>\n<function=f>\n<parameter=s>\nab\n<",
-	    "<tool_call>\n<function=f>\n<parameter=s>\né😀", "<tool_call>\n<function=f>\n<parameter=s>\nab\n</parameter>\n<parameter=n>\nnu",
+	    "\xfftool_call>\n<function=f>\n<parameter=s>\n", "\xfftool_call>\n<function=f>\n<parameter=s>\na", "\xfftool_call>\n<function=f>\n<parameter=s>\nabc",
+	    "\xfftool_call>\n<function=f>\n<parameter=s>\nabcd", "\xfftool_call>\n<function=f>\n<parameter=s>\nabcd\n</par", "\xfftool_call>\n<function=f>\n<parameter=s>\nab\n<",
+	    "\xfftool_call>\n<function=f>\n<parameter=s>\né😀", "\xfftool_call>\n<function=f>\n<parameter=s>\nab\n</parameter>\n<parameter=n>\nnu",
 	};
 	auto const long_prefix = "\"" + std::string(545, 'a');
 	auto const across_prefix = "\"" + std::string(507, 'a');

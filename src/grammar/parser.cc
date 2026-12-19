@@ -383,14 +383,9 @@ public:
 		return inside(grammar, from, next, units);
 	}
 
-	[[nodiscard]] auto finalize(Grammar const& grammar, Position const& at, std::string_view input) -> std::optional<std::uint32_t> {
-		auto const closed = at.boundary == Boundary::Between ? std::optional{at} : replay(grammar, at, std::nullopt, input, frontier_);
-		if (!closed || rows_[closed->top - 1].completion != Completion::Complete) { return std::nullopt; }
-		return closed->top - 1;
-	}
-
 	[[nodiscard]] auto accepting(Grammar const& grammar, Position const& at, std::string_view input) -> bool {
-		return finalize(grammar, at, input).has_value();
+		auto const closed = at.boundary == Boundary::Between ? std::optional{at} : replay(grammar, at, std::nullopt, input, frontier_);
+		return closed && rows_[closed->top - 1].completion == Completion::Complete;
 	}
 
 	[[nodiscard]] auto greedy_accepts(Grammar const& grammar, LexerState state, std::uint32_t units) const -> bool {
@@ -435,8 +430,6 @@ public:
 	[[nodiscard]] auto health() const -> Health { return health_; }
 	[[nodiscard]] auto rows() const -> std::size_t { return rows_.size(); }
 	[[nodiscard]] auto peak_row_items() const -> std::size_t { return peak_row_items_; }
-	[[nodiscard]] auto row(std::uint32_t i) const -> Row const& { return rows_[i]; }
-	[[nodiscard]] auto row_items(std::uint32_t i) const -> std::span<Item const> { return slice(items_, rows_[i].items); }
 	[[nodiscard]] auto row_waits(std::uint32_t i) const -> std::span<Wait const> { return slice(waits_, rows_[i].waits); }
 	[[nodiscard]] auto row_leos(std::uint32_t i) const -> std::span<Leo const> { return slice(leos_, rows_[i].leos); }
 	[[nodiscard]] auto row_scanned(std::uint32_t i) const -> std::span<Lexeme const> { return slice(scanned_lexemes_, rows_[i].scanned); }
@@ -559,7 +552,7 @@ private:
 			auto const& slot = grammar.slot(item.slot);
 			if (auto const end = core::alternative<End>(slot)) {
 				if (item.origin == current) { continue; }
-				auto const lhs = grammar.rule(end->rule).lhs;
+				auto const lhs = end->lhs;
 				if (auto const leo = find_leo(item.origin, lhs)) { add(*leo); continue; }
 				auto const waits = row_waits(item.origin);
 				for (auto w = std::ranges::lower_bound(waits, lhs, {}, &Wait::nonterminal); w != waits.end() && w->nonterminal == lhs; ++w) {
@@ -609,7 +602,7 @@ private:
 				leo_path_.push_back(cur);
 				auto const& w = leo_local_[cur];
 				auto const end_slot = w.item.slot + 1;
-				auto const lhs = grammar.rule(std::get<End>(grammar.slot(end_slot)).rule).lhs;
+				auto const lhs = std::get<End>(grammar.slot(end_slot)).lhs;
 				if (w.item.origin < current) { target = find_leo(w.item.origin, lhs).value_or(Item{.slot = end_slot, .origin = w.item.origin}); break; }
 				auto const next_it = std::ranges::lower_bound(leo_local_, lhs, {}, &Wait::nonterminal);
 				if (next_it == leo_local_.end() || next_it->nonterminal != lhs) { target = Item{.slot = end_slot, .origin = current}; break; }
@@ -644,7 +637,7 @@ private:
 				waits_.push_back({.nonterminal = *nt, .item = item});
 			} else if (auto const lex = core::alternative<Lexeme>(slot)) {
 				expected_.push_back(*lex);
-			} else if (item.origin == 0 && grammar.rule(std::get<End>(slot).rule).lhs == grammar.start()) {
+			} else if (item.origin == 0 && std::get<End>(slot).lhs == grammar.start()) {
 				completion = Completion::Complete;
 			}
 		}

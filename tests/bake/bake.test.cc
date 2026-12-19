@@ -6,6 +6,7 @@ import engine.model;
 import engine.prims;
 import engine.safetensors;
 import engine.testing;
+import engine.sha256;
 
 namespace {
 
@@ -488,6 +489,23 @@ auto shard_planner_validates_qwen4_tiers_and_refusals(t::Context& ctx) -> void {
 	auto sh = ckpt_b; sh.front().shape = {1, 1}; check_fail(std::move(sh), bake::Failure::ShapeMismatch);
 }
 
+auto complete_bundle_identity(t::Context& ctx) -> void {
+	auto members = bake::BundleMembers{.zero = engine::sha256::digest("card zero"), .one = engine::sha256::digest("card one"),
+	                                   .host = engine::sha256::digest("host")};
+	auto const sources = engine::sha256::digest("ordered shards");
+	auto manifest = bake::bundle_manifest(members, sources);
+	ctx.expect(bake::verify_bundle(manifest, members) == sources, "manifest identifies the source checkpoint");
+	ctx.expect(!bake::verify_bundle(std::span{manifest}.first(63), members), "truncated manifest refused");
+	std::swap(members.zero, members.one);
+	ctx.expect(!bake::verify_bundle(manifest, members), "the rank order is significant");
+	std::swap(members.zero, members.one);
+	manifest.front() ^= std::byte{1};
+	ctx.expect(!bake::verify_bundle(manifest, members), "changing source identity breaks the seal");
+	manifest.front() ^= std::byte{1};
+	manifest.back() ^= std::byte{1};
+	ctx.expect(!bake::verify_bundle(manifest, members), "changing the seal is detected");
+}
+
 auto every_bake_failure_is_classified_permanent(t::Context& ctx) -> void {
 	for (auto const f : {bake::Failure::TruncatedImage, bake::Failure::BadMagic, bake::Failure::UnsupportedVersion, bake::Failure::CorruptHeader,
 	                     bake::Failure::MisalignedEntry, bake::Failure::OutOfBoundsEntry, bake::Failure::OverlappingEntries,
@@ -503,6 +521,7 @@ auto every_bake_failure_is_classified_permanent(t::Context& ctx) -> void {
 
 auto main(int argc, char** argv) -> int {
 	return t::run(argc, argv, "bake", {
+	    t::test("complete_bundle_identity", complete_bundle_identity),
 	    t::test("image_format_round_trip_streaming_and_refusals", image_format_round_trip_streaming_and_refusals),
 	    t::test("e4m3_and_e2m1_tables_are_exact", e4m3_and_e2m1_tables_are_exact),
 	    t::test("mma_packers_round_trip_seed_1", [](t::Context& ctx) { mma_packers_round_trip_bijectively(ctx, 1); }),

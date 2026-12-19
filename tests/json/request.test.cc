@@ -191,7 +191,7 @@ auto write_tool(Elements& tools, json::Tool const& tool, std::mt19937_64& rng) -
 			    if (custom.grammar) {
 				    w.object("format", [&](Members& f) {
 					    auto const syntax = custom.grammar->syntax == json::GrammarSyntax::Lark        ? "lark"
-					                        : custom.grammar->syntax == json::GrammarSyntax::HadalLark ? "hadal-lark"
+					                        : custom.grammar->syntax == json::GrammarSyntax::Typecomb ? "typecomb"
 					                                                                                   : "regex";
 					    auto pairs = std::array<std::pair<std::string_view, std::string_view>, 3>{
 					        {{"type", "grammar"}, {"syntax", syntax}, {"definition", custom.grammar->definition}}};

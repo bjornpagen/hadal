@@ -28,8 +28,12 @@ using Assembly = std::variant<Partial, Continue, Assembled<B>, Refused>;
 
 template<BodyBounds B>
 [[nodiscard]] auto body_route(BodyTarget target, Body<B> body) -> Route<B> {
-	return target == BodyTarget::CreateResponse ? Route<B>{CreateResponse<B>{.body = std::move(body)}}
-	                                            : Route<B>{CreateChatCompletion<B>{.body = std::move(body)}};
+	switch (target) {
+	case BodyTarget::RegisterGrammar: return RegisterGrammar<B>{.body = std::move(body)};
+	case BodyTarget::CreateResponse: return CreateResponse<B>{.body = std::move(body)};
+	case BodyTarget::CreateChatCompletion: return CreateChatCompletion<B>{.body = std::move(body)};
+	}
+	std::unreachable();
 }
 
 /** Per-connection incremental request assembler preserving pipelined trailing bytes across arbitrary read splits. */
@@ -79,7 +83,7 @@ public:
 		if (end == std::string_view::npos) {
 			return buffered_ == buffer_.size() ? Assembly<B>{Refused{.error = HttpError{HttpErrorKind::HeadTooLarge}}} : Assembly<B>{Partial{}};
 		}
-		auto head = parse_head<B.bytes>(held.substr(0, end));
+		auto head = parse_head<B>(held.substr(0, end));
 		if (!head) {
 			return Refused{.error = head.error()};
 		}

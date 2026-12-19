@@ -27,7 +27,7 @@ export enum class Refusal : std::uint8_t {
 	ToolDuplicate, ToolUnknown,
 	LarkSyntax, LarkUndefined, LarkRecursiveTerminal, LarkNoStart, LarkPriority, LarkTemplate, LarkDirective, LarkToken, LarkOption, LarkOperator,
 	Regex,
-	SchemaTooLarge, SchemaTooMany, LarkTooLarge, AutomatonTooLarge, GrammarTooLarge,
+	SchemaTooLarge, SchemaTooMany, LarkTooLarge, AutomatonTooLarge, GrammarTooLarge, Typecomb,
 };
 
 export using RegexDetail = std::optional<regex::RegexError>;
@@ -47,7 +47,7 @@ export struct [[nodiscard]] GrammarError {
 		case Refusal::SchemaRecursiveArgument: case Refusal::ToolParameters: case Refusal::ToolName: case Refusal::ToolDuplicate:
 		case Refusal::ToolUnknown: case Refusal::LarkSyntax: case Refusal::LarkUndefined: case Refusal::LarkRecursiveTerminal:
 		case Refusal::LarkNoStart: case Refusal::LarkPriority: case Refusal::LarkTemplate: case Refusal::LarkDirective:
-		case Refusal::LarkToken: case Refusal::LarkOption: case Refusal::LarkOperator: case Refusal::Regex:
+		case Refusal::LarkToken: case Refusal::LarkOption: case Refusal::LarkOperator: case Refusal::Regex: case Refusal::Typecomb:
 		case Refusal::SchemaTooLarge: case Refusal::SchemaTooMany: case Refusal::LarkTooLarge: case Refusal::AutomatonTooLarge:
 		case Refusal::GrammarTooLarge:
 			return core::Retry::Permanent;

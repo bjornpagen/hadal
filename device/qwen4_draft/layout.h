@@ -84,6 +84,7 @@ struct Dflash2DraftParams {
 	unsigned const* grammar_mask;
 	qwen4::StepResults* results;
 	unsigned anchor_token, anchor_pos, draft_k, nvlink_generation;
+	qwen4::LogitWork work;
 };
 static_assert(__is_trivially_copyable(Dflash2InjectParams) && __is_standard_layout(Dflash2InjectParams) && sizeof(Dflash2InjectParams) <= 256U &&
               __is_trivially_copyable(Dflash2DraftParams) && __is_standard_layout(Dflash2DraftParams) && sizeof(Dflash2DraftParams) <= 256U);

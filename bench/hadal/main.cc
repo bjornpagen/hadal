@@ -44,7 +44,7 @@ using CliOutcome = std::variant<cli::HelpRequested, cli::CliError, h::BenchConfi
 	    "  --no-status                Skip GET /status counter probing.\n"
 	    "  --out <path>               JSON ledger output path (default: out/bench/<UTC-stamp>.json).\n"
 	    "  -h, --help                 Show this help and exit 0.\n",
-	    h::default_model_id, h::max_concurrency, engine::model::max_positions, engine::model::max_positions, h::max_prefix_turns,
+	    h::model_id, h::max_concurrency, engine::model::max_positions, engine::model::max_positions, h::max_prefix_turns,
 	    engine::model::max_positions, h::max_sweep_points, h::max_repeats);
 }
 
@@ -234,7 +234,7 @@ auto apply_preset_defaults(h::PresetKind preset, DraftCli& d) -> void {
 
 	return h::BenchConfig{
 	    .server = server, .api = d.api.value_or(h::ApiEndpoint::ChatCompletions), .mode = mode, .preset = d.preset,
-	    .workload = d.workload.value_or(h::WorkloadKind::Plain), .model = std::move(d.model).value_or(std::string{h::default_model_id}),
+	    .workload = d.workload.value_or(h::WorkloadKind::Plain), .model = std::move(d.model).value_or(std::string{h::model_id}),
 	    .effort = d.effort.value_or(h::EffortKind::Off), .status_probe = d.status_probe, .temperature = temp,
 	    .seed = d.seed.value_or(0), .max_tokens = max_tokens, .runs = d.runs.value_or(1), .timeout = timeout,
 	    .concurrency = std::move(d.concurrency).value_or(std::vector<std::size_t>{1}),

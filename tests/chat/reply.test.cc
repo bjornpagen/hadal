@@ -179,6 +179,8 @@ template<class Holds>
 	if (!parser) {
 		return false;
 	}
+	// The declared fields appear once in grammar order, so their deltas are irrevocable.
+	parser->stream_declared_parameters();
 	auto const ids = encode_ids(
 	    tokenizer,
 	    "planning\n</think>\n\n<tool_call>\n<function=edit>\n<parameter=path>\nsrc/main.cc\n</parameter>\n"
@@ -272,6 +274,13 @@ template<class Holds>
 		auto const input = chat::custom_input(reply->calls.front().arguments);
 		if (other ? input.has_value() : input != text) {
 			return false;
+		}
+		if (!other) {
+			auto parser = chat::Parser::make(tools, chat::Thinking::Disabled);
+			if (!parser) { return false; }
+			parser->stream_custom_inputs(tools);
+			auto const raw = gather(tokenizer, *std::move(parser), byte_stream_ids(bytes, call));
+			if (!raw || raw->streamed_call_deltas != std::vector<std::string>{text}) { return false; }
 		}
 	}
 	return true;

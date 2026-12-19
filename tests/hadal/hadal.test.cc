@@ -56,7 +56,7 @@ struct StreamDouble {
 	auto cfg = h::BenchConfig{};
 	cfg.server = {.address = net::loopback, .port = server->port()};
 	cfg.api = api; cfg.workload = workload; cfg.mode = h::Mode::RepeatCheck; cfg.prompt_tokens = {24}; cfg.repeats = service.scripts.size();
-	cfg.max_tokens = 8; cfg.timeout = 2s; cfg.model = h::default_model_id; cfg.status_probe = h::StatusProbe::Enabled;
+	cfg.max_tokens = 8; cfg.timeout = 2s; cfg.model = h::model_id; cfg.status_probe = h::StatusProbe::Enabled;
 	auto result = h::BenchResult<h::Ledger>{};
 	engine::thread_pool::Pool{1}.share(2, [&](std::size_t lane) {
 		if (lane == 0) {
@@ -71,7 +71,7 @@ struct StreamDouble {
 
 auto chat_replay(t::Context& c) -> void {
 	auto const chunk = [](j::ChatChunkDelta d) {
-		return j::encode(j::ChatCompletionChunk{.id = "test", .created = 1, .model = h::default_model_id, .delta = d});
+		return j::encode(j::ChatCompletionChunk{.id = "test", .created = 1, .model = h::model_id, .delta = d});
 	};
 	auto const text = chunk(j::ChatContentDelta{.text = "one two"}), done = std::string{j::chat_stream_done};
 	auto const stop = chunk(j::ChatFinishDelta{.finish_reason = j::FinishReason::Stop});

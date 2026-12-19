@@ -131,6 +131,10 @@ template<class H>
 	snap.slots[3] = openai::Decoding<std::string>{.tag = "req-b", .prompt_tokens = 10, .cached_tokens = 0, .generated_tokens = 7};
 	snap.counters.cycles = 50;
 	snap.counters.preemptions = 1;
+	snap.sources = sha256::digest("checkpoint");
+	snap.decode_wall.replay = 32ns;
+	snap.prefill_wall.submit = 73ns;
+	snap.profile = openai::CycleProfile{.admissions = 3, .snapshot_copies = 4, .queue = 89ns, .decode_stream = {11ns, 13ns}};
 	if (!h->service.engine().post(openai::Update{snap})) { return false; }
 	h->idle(5ms);
 	auto const ans = h->ask(*peer, get("/status", "status-1"));
@@ -140,7 +144,11 @@ template<class H>
 	       d->int_at({"engine", "slots", 0UZ, "prefilled_tokens"}) == 64 && d->string_at({"engine", "slots", 1UZ, "phase"}) == "vacant" &&
 	       d->int_at({"engine", "slots", 3UZ, "generated_tokens"}) == 7 && d->int_at({"engine", "queued"}) == 2 &&
 	       d->int_at({"engine", "kv_pool", "used_blocks"}) == 30 && d->int_at({"engine", "counters", "cycles"}) == 50 &&
-	       d->int_at({"engine", "counters", "preemptions"}) == 1;
+	       d->int_at({"engine", "counters", "preemptions"}) == 1 &&
+	       d->string_at({"engine", "sources_sha256"}) == std::format("{}", snap.sources) &&
+	       d->int_at({"engine", "decode_ns", "replay"}) == 32 && d->int_at({"engine", "prefill_ns", "submit"}) == 73 &&
+	       d->int_at({"engine", "profile", "snapshot_copies"}) == 4 && d->int_at({"engine", "profile", "queue_ns"}) == 89 &&
+	       d->int_at({"engine", "profile", "decode_stream_ns", 1UZ}) == 13;
 }
 
 [[nodiscard]] auto engine_failure_ends_every_request(JsonReader& r) -> bool {
@@ -335,50 +343,64 @@ enum class Departure : std::uint8_t { MidStream, WhileGathering, BeforeAcceptanc
 	return false;
 }
 
-[[nodiscard]] auto hadal_lark_self_contained_hdt1(JsonReader& r) -> bool {
-	auto h_o = serving<small>(quick, Cancels::Answered);
-	auto h_h = serving<small>(quick, Cancels::Answered);
-	auto h_s = serving<small>(quick, Cancels::Answered);
-	auto p_o = connect_to(h_o);
-	auto p_h = connect_to(h_h);
-	auto p_s = connect_to(h_s);
-	if (!p_o || !p_h || !p_s) { return false; }
-	constexpr auto lark_def = std::string_view{"start: NUM \"+\" NUM\nNUM: /[0-9]+/\n"};
-	auto const req_body = [](std::string_view syntax, json::Delivery delivery) {
-		return std::format(R"({{"input":"add",{}"tools":[{{"type":"custom","name":"calc","format":{{"type":"grammar","syntax":"{}","definition":"start: NUM \"+\" NUM\nNUM: /[0-9]+/\n"}}}}],"tool_choice":{{"type":"custom","name":"calc"}}}})",
-		                   delivery == json::Delivery::Stream ? R"("stream":true,)" : "", syntax);
+[[nodiscard]] auto registered_grammar_round_trip(JsonReader& r) -> bool {
+	auto h = serving<small>(quick, Cancels::Answered);
+	auto peer = connect_to(h);
+	if (!peer) { return false; }
+	// One production with five references to the byte set [+1-4]. This fixture is independent of the Idris writer.
+	using namespace std::string_view_literals;
+	constexpr auto artifact = "TCB1\1\0\0\0\1\0\0\0\5\0\0\0\1\0\0\0"
+	                          "\1\0\0\0\5\0\0\0"
+	                          "\0\0\0\x80\0\0\0\x80\0\0\0\x80\0\0\0\x80\0\0\0\x80"
+	                          "\0\0\0\0\0\x08\x1e\0\0\0\0\0\0\0\0\0"
+	                          "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"sv;
+	static_assert(artifact.size() == 80);
+	auto const id = std::format("{}", sha256::digest(artifact));
+	auto const body = [&](json::Delivery delivery) {
+		return std::format(R"({{"input":"add",{}"tools":[{{"type":"custom","name":"calc","format":{{"type":"grammar","syntax":"typecomb","definition":"{}"}}}}],"tool_choice":{{"type":"custom","name":"calc"}}}})",
+		                   delivery == json::Delivery::Stream ? R"("stream":true,)" : "", id);
 	};
+	auto const upload = [&](std::string_view image) {
+		return h->ask(*peer, std::format("POST /v1/grammars HTTP/1.1\r\nHost: test\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n{}", image.size(), image));
+	};
+	auto const unknown = h->ask(*peer, create(body(json::Delivery::Whole), "unknown"));
+	if (!unknown || unknown->status != 404 || code_of(r, *unknown) != "grammar_not_found") { return false; }
+	auto const malformed = upload(artifact.substr(1));
+	if (!malformed || malformed->status != 400 || code_of(r, *malformed) != "typecomb_invalid") { return false; }
+	for (auto pass = 0; pass < 2; ++pass) {
+		auto const reply = upload(artifact);
+		if (!reply || reply->status != 200 || reply->body != std::format(R"({{"id":"{}"}})", id)) { return false; }
+	}
 	auto const script = Script{{openai::Accepted{}, openai::CallBegin{.index = 0, .name = "calc", .callee = openai::Callee::Custom},
 	                            openai::CallDelta{.index = 0, .text = "12+"}, openai::CallDelta{.index = 0, .text = "34"},
 	                            openai::CallEnd{.index = 0, .text = "12+34", .closing = openai::Closing::Closed}, finished()}};
-	h_o->service.engine().queue(script);
-	h_h->service.engine().queue(script);
-	h_s->service.engine().queue(script);
-	auto const a_o = h_o->ask(*p_o, create(req_body("lark", json::Delivery::Whole), "lark-openai"));
-	auto const a_h = h_h->ask(*p_h, create(req_body("hadal-lark", json::Delivery::Whole), "lark-hadal"));
-	auto const a_s = h_s->ask(*p_s, create(req_body("hadal-lark", json::Delivery::Stream), "lark-hadal-stream"));
-	if (!a_o || !a_h || !a_s || a_o->status != 200 || a_h->status != 200 || a_s->status != 200 ||
-	    a_o->fields.contains("x-hadal-derivation-tape") || a_h->fields.contains("x-hadal-derivation-tape") ||
-	    a_s->fields.contains("x-hadal-derivation-tape")) { return false; }
-	auto const compiled = engine::grammar::compile_lark(lark_def);
-	if (!compiled) { return false; }
-	auto const digest = sha256::digest(lark_def);
-	auto sha_bytes = std::array<std::uint8_t, 32>{};
-	std::ranges::transform(digest.bytes, sha_bytes.begin(), [](std::byte b) { return std::to_integer<std::uint8_t>(b); });
-	auto const tape = engine::grammar::extract_derivation_tape(*compiled, "12+34", sha_bytes);
-	if (!tape) { return false; }
-	auto const expected_b64 = engine::grammar::base64_encode(*tape);
-	auto const od = r.parse(a_o->body);
-	auto const hd = r.parse(a_h->body);
-	auto const frames = decode_sse_frames(a_s->body);
+	h->service.engine().queue(script);
+	h->service.engine().queue(script);
+	auto const whole = h->ask(*peer, create(body(json::Delivery::Whole), "registered"));
+	auto const streamed = h->ask(*peer, create(body(json::Delivery::Stream), "registered-stream"));
+	if (!whole || !streamed || whole->status != 200 || streamed->status != 200) { return false; }
+	auto const doc = r.parse(whole->body);
+	if (!doc || doc->string_at({"output", 0UZ, "input"}) != "12+34" || doc->string_at({"tools", 0UZ, "format", "definition"}) != id) { return false; }
+	auto const frames = decode_sse_frames(streamed->body);
 	auto deltas = std::string{};
 	for (auto const& frame : frames) {
 		if (auto const d = r.parse(frame.data); d && d->string_at("type") == "response.custom_tool_call_input.delta") { deltas += d->string_at("delta").value_or(""); }
 	}
 	auto const last = !frames.empty() ? r.parse(frames.back().data) : std::nullopt;
-	return od && hd && last && od->string_at({"output", 0UZ, "input"}) == "12+34" &&
-	       hd->string_at({"output", 0UZ, "input"}) == expected_b64 && deltas == expected_b64 &&
-	       last->string_at({"response", "output", 0UZ, "input"}) == expected_b64;
+	if (!last || deltas != "12+34" || last->string_at({"response", "output", 0UZ, "input"}) != deltas) { return false; }
+
+	// Registration churn cannot reinterpret a stored tool name or implicitly submit another generation.
+	auto next = std::string{artifact};
+	for (auto i = std::size_t{1}; i <= openai::GrammarCatalog::capacity; ++i) {
+		next.at(next.size() - 24) = std::bit_cast<char>(engine::core::narrow<std::uint8_t>(i));
+		auto const reply = upload(next);
+		if (!reply || reply->status != 200) { return false; }
+	}
+	auto const evicted = h->ask(*peer, create(body(json::Delivery::Whole), "old-id"));
+	if (!evicted || evicted->status != 404 || code_of(r, *evicted) != "grammar_not_found" ||
+	    h->service.engine().submissions().size() != 2) { return false; }
+	auto const again = upload(artifact);
+	return again && again->status == 200 && again->body == std::format(R"({{"id":"{}"}})", id);
 }
 
 }
@@ -406,6 +428,6 @@ auto main(int argc, char** argv) -> int {
 	add_r("overrun_grammar_ends_request", overrun_grammar_ends_request);
 	add_r("outgrown_whole_response_refused", outgrown_whole_response_refused);
 	add_r("escaped_chat_delta_with_all_scores", escaped_chat_delta_with_all_scores);
-	add_r("hadal_lark_self_contained_hdt1", hadal_lark_self_contained_hdt1);
+	add_r("registered_grammar_round_trip", registered_grammar_round_trip);
 	return suite.run(argc, argv);
 }

@@ -53,12 +53,12 @@ template<class WriteFn>
 	if (!output) { return std::unexpected(from_write_error(path, output.error())); }
 	auto const hdr = write_fn(*output);
 	if (!hdr) { return std::unexpected(from_write_error(path, hdr.error())); }
-	if (auto const ok = std::move(*output).commit(); !ok) { return std::unexpected(from_write_error(path, ok.error())); }
+	if (auto const ok = std::move(*output).install(); !ok) { return std::unexpected(from_write_error(path, ok.error())); }
 	return CardBakeOutcome{.card = hdr->card, .output_path = path, .tensor_count = hdr->tensor_count,
 	                       .total_bytes = hdr->total_bytes, .content_digest = hdr->content_digest};
 }
 
-[[nodiscard]] auto check_inventory(std::filesystem::path const& path, bake::ImageManifest const& image, bake::DraftInclusion drafts)
+export [[nodiscard]] auto check_inventory(std::filesystem::path const& path, bake::ImageManifest const& image, bake::DraftInclusion drafts)
     -> core::Result<void, Error> {
 	auto const& h = image.header;
 	auto const expected = h.card == bake::Card::Host ? bake::expected_baked_host_entries(h.ple_format, drafts)
@@ -83,14 +83,13 @@ export [[nodiscard]] auto write_qw4i_file(std::filesystem::path const& path, Pla
                                     std::span<bake::NamedPayload const> payloads) -> core::Result<CardBakeOutcome, Error> {
 	auto const layout = bake::plan_image_layout(profile.tier, profile.dense, profile.kv, profile.ple, card, payloads);
 	if (!layout) { return fail(Failure::BakeFailed, std::format("'{}': {}", path.string(), describe_bake_failure(layout.error().failure))); }
-	if (card != bake::Card::Host) {
-		if (auto const ok = check_inventory(path, *layout, profile.drafts); !ok) { return std::unexpected(ok.error()); }
-	}
+	if (auto const ok = check_inventory(path, *layout, profile.drafts); !ok) { return std::unexpected(ok.error()); }
 	return commit_qw4i(path, layout->header.total_bytes, [&](file_write::Output& sink) { return bake::encode_image_to(sink, *layout, payloads); });
 }
 
 [[nodiscard]] auto suffixed_output_path(std::filesystem::path const& base, std::string_view suffix) -> std::filesystem::path {
-	auto const name = std::format("{}{}{}", base.stem().string(), suffix, base.extension().string());
+	auto const stem = base.extension() == ".qw4i" ? base.stem() : base.filename();
+	auto const name = std::format("{}{}.qw4i", stem.string(), suffix);
 	return base.parent_path().empty() ? std::filesystem::path{name} : base.parent_path() / name;
 }
 
@@ -490,6 +489,7 @@ export [[nodiscard]] auto run_bake(BakeOptions const& options) -> core::Result<B
 	auto const host_path = host_output_path(options.output_path);
 	auto const host_layout = bake::plan_image_layout(profile.tier, profile.dense, profile.kv, ple_format, bake::Card::Host, host_metas);
 	if (!host_layout) { return fail(Failure::BakeFailed, std::format("'{}': {}", host_path.string(), describe_bake_failure(host_layout.error().failure))); }
+	if (auto const ok = check_inventory(host_path, *host_layout, profile.drafts); !ok) { return std::unexpected(ok.error()); }
 	auto host_outcome = commit_qw4i(host_path, host_layout->header.total_bytes, [&](file_write::Output& sink) {
 		return bake::write_image_to(sink, *host_layout, [&](std::size_t i, bake::ChunkWriter<file_write::Output>& chunk) -> core::Result<void, file_write::WriteError> {
 			for (auto const sp : host_chunks.at(i)) { if (auto const ok = chunk.write(sp); !ok) { return ok; } }
@@ -544,6 +544,17 @@ export [[nodiscard]] auto run_bake(BakeOptions const& options) -> core::Result<B
 		auto written = write_qw4i_file(card_output_path(options.output_path, options.cards, card), profile, card, payloads);
 		if (!written) { return std::unexpected(std::move(written.error())); }
 		outcomes.push_back(std::move(*written));
+	}
+	if (options.cards == CardSelection::Both) {
+		auto source = sha256::Hasher{};
+		for (auto const& shard : index.shards) { source.update(sha256::digest(shard.mapping.bytes()).bytes); }
+		auto const record = bake::bundle_manifest({.zero = outcomes[0].content_digest, .one = outcomes[1].content_digest,
+		                                           .host = host_outcome->content_digest}, std::move(source).finish());
+		auto const path = suffixed_output_path(options.output_path, ".bundle");
+		auto file = file_write::Output::create(path, record.size());
+		if (!file) { return std::unexpected(from_write_error(path, file.error())); }
+		if (auto const r = file->write(0, record); !r) { return std::unexpected(from_write_error(path, r.error())); }
+		if (auto const r = std::move(*file).install(); !r) { return std::unexpected(from_write_error(path, r.error())); }
 	}
 	return BakeReport{.tier = profile.tier, .dense = profile.dense, .kv = profile.kv, .ple = ple_format, .drafts = profile.drafts,
 	                  .shards_loaded = index.shards.size(), .excluded_tensors = plan->excluded_tensors.size(),

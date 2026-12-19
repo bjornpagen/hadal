@@ -72,6 +72,10 @@ inline constexpr std::string_view code_lark = "start: line+\nline: /[a-z =]+/ \"
 	     .request = {.reasoning = grammar::Reasoning::Thinking, .tools = tools(), .tool_choice = grammar::Calls::None, .parallel = grammar::Parallel::Many, .format = grammar::JsonSchema{.schema = std::string{answer_schema_supported}}}},
 	    {.test = "json_object_or_calls", .name = "a JSON object, or calls",
 	     .request = {.reasoning = grammar::Reasoning::Direct, .tools = tools(), .tool_choice = grammar::Calls::Auto, .parallel = grammar::Parallel::Many, .format = grammar::JsonObject{}}},
+	    {.test = "thinking_registered_byte_grammar", .name = "typed custom calls through real BPE token masks",
+	     .request = {.reasoning = grammar::Reasoning::Thinking,
+	                 .tools = {grammar::CustomTool{.name = "pairs", .input = grammar::read_typecomb(support::unhex(support::balanced_hex)).value()}},
+	                 .tool_choice = grammar::ForcedTool{.name = "pairs"}, .parallel = grammar::Parallel::One, .format = grammar::PlainText{}}},
 	};
 }
 
@@ -93,6 +97,9 @@ inline constexpr std::string_view code_lark = "start: line+\nline: /[a-z =]+/ \"
 		    [](grammar::CustomTool const& custom) {
 			    auto g = core::match(
 			        custom.input,
+			        [](grammar::TypecombInput const&) -> std::optional<json::Grammar> {
+				        return json::Grammar{.syntax = json::GrammarSyntax::Typecomb, .definition = support::sha256_hex(support::unhex(support::balanced_hex))};
+			        },
 			        [](grammar::LarkInput const& l) -> std::optional<json::Grammar> { return json::Grammar{.syntax = json::GrammarSyntax::Lark, .definition = l.definition}; },
 			        [](grammar::RegexInput const& r) -> std::optional<json::Grammar> { return json::Grammar{.syntax = json::GrammarSyntax::Regex, .definition = r.definition}; },
 			        [](grammar::TextInput const&) -> std::optional<json::Grammar> { return std::nullopt; });
@@ -140,15 +147,12 @@ struct Coverage {
 	std::size_t typed_arguments = 0;
 };
 
-[[nodiscard]] auto reply_is_valid(engine::tokenizer::Tokenizer const& tokenizer, Scenario const& scenario, std::string const& text,
+[[nodiscard]] auto reply_is_valid(engine::tokenizer::Tokenizer const& tokenizer, Scenario const& scenario, support::Walk const& taken,
                                   Coverage& coverage) -> bool {
 	auto const& request = scenario.request;
 	auto const thinking = request.reasoning == grammar::Reasoning::Thinking ? engine::chat::Thinking::Enabled : engine::chat::Thinking::Disabled;
-	auto const pieces = std::array{engine::tokenizer::Piece{engine::tokenizer::Text{.utf8 = text, .spelling = engine::tokenizer::Spelling::Token}}};
-	auto const ids = tokenizer.encode(pieces);
-	auto const fail = [&text](std::string_view why) { std::println("  {}: {:?}", why, text); return false; };
-	if (!ids) { return fail("output not utf-8"); }
-	auto const reply = engine::chat::parse(tokenizer, *ids, chat_tools(request.tools), thinking);
+	auto const fail = [&taken](std::string_view why) { std::println("  {}: {:?}", why, taken.text); return false; };
+	auto const reply = engine::chat::parse(tokenizer, taken.tokens, chat_tools(request.tools), thinking);
 	if (!reply) { return fail("chat could not parse"); }
 	auto const names = callable(request);
 	if (must_call(request) && reply->calls.empty()) { return fail("a required call is missing"); }
@@ -172,6 +176,7 @@ struct Coverage {
 			auto const& custom = std::get<grammar::CustomTool>(tool.value());
 			auto const standalone = core::match(
 			    custom.input,
+			    [](grammar::TypecombInput const& entry) -> std::optional<grammar::Grammar> { return grammar::compile_typecomb(entry).value(); },
 			    [](grammar::LarkInput const& l) -> std::optional<grammar::Grammar> { return grammar::compile_lark(l.definition).value(); },
 			    [](grammar::RegexInput const& r) -> std::optional<grammar::Grammar> { return grammar::compile_regex(r.definition).value(); },
 			    [](grammar::TextInput const&) -> std::optional<grammar::Grammar> { return std::nullopt; });
@@ -212,7 +217,7 @@ struct Coverage {
 		auto const taken = support::walk(**compiled, vocabulary, walker, (seed * 1000) + index, 100 + (index * 25), 700);
 		if (!taken) { return false; }
 		if (!taken->ended) { std::println("  did not end: {:?}", taken->text); return false; }
-		if (!reply_is_valid(tokenizer, scenario, taken->text, coverage)) { return false; }
+		if (!reply_is_valid(tokenizer, scenario, *taken, coverage)) { return false; }
 	}
 	std::println("  {}: {} replies, {} calls ({} custom, {} with schemas)", scenario.name, coverage.walks, coverage.calls,
 	             coverage.custom_calls, coverage.typed_arguments);
@@ -246,6 +251,47 @@ struct Coverage {
 		if (u32_matcher.size() != grammar::card_mask_words_u32 || !std::ranges::equal(u32_matcher, grammar::card_rows_u32(*view, card))) { return false; }
 	}
 	return true;
+}
+
+// An independent prefix recognizer for aⁿbⁿ followed by the exact tool delimiter.
+[[nodiscard]] auto pairs_prefix(std::string_view body) -> bool {
+	auto opens = 0UZ;
+	while (body.starts_with('a')) { ++opens; body.remove_prefix(1); }
+	while (opens != 0 && body.starts_with('b')) { --opens; body.remove_prefix(1); }
+	constexpr auto tail = std::string_view{"\n</parameter>\n</function>\n\xff/tool_call>"};
+	return body.empty() || (opens == 0 && tail.starts_with(body));
+}
+
+auto registered_token_masks(t::Context& ctx, engine::tokenizer::Tokenizer const& tokenizer, grammar::Vocabulary const& vocab) -> void {
+	namespace tok = engine::tokenizer;
+	auto singletons = std::bitset<256>{};
+	for (auto id = tok::Id{0}; id < tok::vocabulary; ++id) {
+		if (auto const piece = vocab.bytes(id); piece && piece->size() == 1) { singletons.set(std::bit_cast<std::uint8_t>(piece->front())); }
+	}
+	// Every possible UTF-8 byte has a one-token spelling. The private control lead never occurs alone.
+	for (auto b = 0U; b < 0xf5U; ++b) {
+		if (b != 0xc0U && b != 0xc1U && !ctx.expect(singletons.test(b), "byte coverage")) { return; }
+	}
+	ctx.expect(!singletons.test(0xff), "no control prefix in ordinary text");
+	auto const request = grammar::OutputRequest{
+	    .reasoning = grammar::Reasoning::Direct,
+	    .tools = {grammar::CustomTool{.name = "f", .input = grammar::read_typecomb(support::unhex(support::balanced_hex)).value()}},
+	    .tool_choice = grammar::Calls::Required, .parallel = grammar::Parallel::One, .format = grammar::PlainText{}};
+	auto matcher = grammar::Matcher::make(grammar::compile(request).value().value(), grammar::engine_layout);
+	for (auto const prefix : std::to_array<std::string_view>({"", "a", "aaa", "aaab", "aaabbb", "ab\n</para", "ab\n</parameter>\n</function>\n"})) {
+		matcher.rollback(matcher.committed());
+		auto const text = std::format("<tool_call>\n<function=f>\n<parameter=input>\n{}", prefix);
+		auto const ids = tokenizer.encode(std::array{tok::Piece{tok::Text{.utf8 = text, .spelling = tok::Spelling::Token}}}).value();
+		for (auto const id : ids) {
+			if (!ctx.expect(matcher.advance(vocab, id).has_value(), "tokenized prefix")) { return; }
+		}
+		auto const mask = matcher.mask(vocab).value();
+		for (auto id = tok::Id{0}; id < tok::vocabulary; ++id) {
+			auto const piece = vocab.bytes(id);
+			auto const legal = piece && pairs_prefix(std::string{prefix}.append(*piece));
+			if (mask.allows(id) != legal) { ctx.fail(std::format("wrong mask for token {} after {:?}", id, prefix)); return; }
+		}
+	}
 }
 
 [[nodiscard]] auto with_tool(grammar::Tool tool) -> grammar::OutputRequest {
@@ -282,6 +328,10 @@ auto main(int argc, char** argv) -> int {
 	});
 	suite.add("tp2_card_masks_u32_match_card_rows", [&](t::Context& ctx) {
 		ctx.expect(tp2_card_masks_u32_match_card_rows(get_loaded().vocabulary), "TP2 32-bit card masks match the row view");
+	});
+	suite.add("registered_token_masks", [&](t::Context& ctx) {
+		auto const& env = get_loaded();
+		registered_token_masks(ctx, env.tokenizer, env.vocabulary);
 	});
 	suite.add("refusals_by_kind", [](t::Context& ctx) {
 		struct Case { grammar::OutputRequest req; grammar::Refusal expected; std::string_view label; };

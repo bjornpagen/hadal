@@ -182,14 +182,13 @@ struct Counting {
 	return out;
 }
 
-struct End { std::uint32_t rule; [[nodiscard]] constexpr auto operator==(End const&) const -> bool = default; };
+struct End { Nonterminal lhs; [[nodiscard]] constexpr auto operator==(End const&) const -> bool = default; };
 using Slot = std::variant<Lexeme, Nonterminal, End>;
-struct Rule { Nonterminal lhs; std::optional<LarkRuleOrigin> lark; };
 struct Free {};
 struct Inside { Region region; };
 struct Closing { Region region; Lexeme inner; Lexeme close; std::uint32_t close_bytes; };
 using Placement = std::variant<Free, Inside, Closing>;
-struct CompiledLexeme { regex::Automaton automaton; Mode mode; Placement placement; std::optional<Counting> counting; std::optional<std::uint32_t> terminal_id; };
+struct CompiledLexeme { regex::Automaton automaton; Mode mode; Placement placement; std::optional<Counting> counting; };
 struct GuardAutomata { regex::Automaton text, closed; std::optional<std::uint32_t> close; };
 export enum class Alphabet : std::uint8_t { Bytes, Reply };
 
@@ -200,24 +199,16 @@ public:
 
 	[[nodiscard]] auto alphabet() const -> Alphabet { return alphabet_; }
 	[[nodiscard]] auto lexeme_count() const -> std::size_t { return lexemes_.size(); }
-	[[nodiscard]] auto rule_count() const -> std::size_t { return rules_.size(); }
+	[[nodiscard]] auto rule_count() const -> std::size_t { return first_rule_.back(); }
 	[[nodiscard]] auto lexeme(Lexeme lex) const -> CompiledLexeme const& { return lexemes_[lex.index]; }
 	[[nodiscard]] auto unit(Unit u) const -> regex::Automaton const& { return units_.at(std::to_underlying(u)).value(); }
 	[[nodiscard]] auto remainders(Counting const& c) const -> Remainders const& { return remainders_[c.table]; }
 	[[nodiscard]] auto guard(Region r) const -> GuardAutomata const& { return guards_[r.index]; }
 	[[nodiscard]] auto closing(Lexeme lex) const -> std::optional<Lexeme> { return closings_[lex.index]; }
 	[[nodiscard]] auto slot(std::uint32_t at) const -> Slot const& { return slots_[at]; }
-	[[nodiscard]] auto rule(std::uint32_t idx) const -> Rule const& { return rules_[idx]; }
-	[[nodiscard]] auto rule_body(std::uint32_t idx) const -> std::pair<std::uint32_t, std::uint32_t> {
-		// Every rule, even epsilon, owns one trailing End outside its body.
-		return {rule_offsets_[idx], rule_offsets_[idx + 1] - 1};
-	}
 	[[nodiscard]] auto nullable(Nonterminal nt) const -> bool { return nullable_[nt.index] != 0; }
 	[[nodiscard]] constexpr auto start() const -> Nonterminal { return {.index = 0}; }
 	[[nodiscard]] auto nonterminal_count() const -> std::size_t { return nullable_.size(); }
-	[[nodiscard]] auto terminal_of(Nonterminal nt) const -> std::optional<std::uint32_t> { return nonterminal_terminals_[nt.index]; }
-	[[nodiscard]] auto ignore_nonterminal() const -> std::optional<Nonterminal> { return ignore_nonterminal_; }
-	[[nodiscard]] auto lark_meta() const -> std::optional<LarkMeta const&> { return lark_meta_ ? std::optional<LarkMeta const&>{*lark_meta_} : std::nullopt; }
 	[[nodiscard]] auto predictions(Nonterminal nt) const -> std::span<std::uint32_t const> {
 		auto const begin = first_rule_[nt.index];
 		return std::span{rule_offsets_}.subspan(begin, first_rule_[nt.index + 1] - begin);
@@ -238,13 +229,9 @@ private:
 	std::vector<Remainders> remainders_;
 	std::vector<std::optional<Lexeme>> closings_;
 	std::vector<Slot> slots_;
-	std::vector<Rule> rules_;
 	std::vector<std::uint32_t> rule_offsets_;
 	std::vector<std::uint32_t> first_rule_;
 	std::vector<std::uint8_t> nullable_;
-	std::vector<std::optional<std::uint32_t>> nonterminal_terminals_;
-	std::optional<Nonterminal> ignore_nonterminal_;
-	std::optional<LarkMeta> lark_meta_;
 	Alphabet alphabet_;
 };
 
@@ -377,7 +364,7 @@ auto Grammar::compile(Builder builder, Nonterminal start, Alphabet alphabet) -> 
 		auto const& spec = builder.lexeme_specs()[lex.index];
 		out.lexemes_.push_back({.automaton = std::move(automata[lex.index]).value(), .mode = spec.mode,
 		                        .placement = spec.region ? Placement{Inside{.region = *spec.region}} : Placement{Free{}},
-		                        .counting = countings[lex.index], .terminal_id = spec.terminal_id});
+		                        .counting = countings[lex.index]});
 	}
 	out.closings_.assign(out.lexemes_.size(), std::nullopt);
 	for (auto const [number, lex] : std::views::enumerate(used_lexemes)) {
@@ -392,7 +379,7 @@ auto Grammar::compile(Builder builder, Nonterminal start, Alphabet alphabet) -> 
 		out.closings_[inner.index] = Lexeme{.index = core::narrow<std::uint32_t>(out.lexemes_.size())};
 		out.lexemes_.push_back({.automaton = std::move(*joined), .mode = Mode::Lazy,
 		                        .placement = Closing{.region = *spec.region, .inner = inner, .close = {.index = *close}, .close_bytes = region.close_bytes},
-		                        .counting = std::nullopt, .terminal_id = std::nullopt});
+		                        .counting = std::nullopt});
 	}
 	out.closings_.resize(out.lexemes_.size(), std::nullopt);
 
@@ -408,26 +395,15 @@ auto Grammar::compile(Builder builder, Nonterminal start, Alphabet alphabet) -> 
 		return core::match(sym, [&](Nonterminal nt) -> Slot { return Nonterminal{.index = *nt_map[nt.index]}; },
 		                   [&](Lexeme l) -> Slot { return Lexeme{.index = *lex_map[l.index]}; });
 	};
-	out.rules_.reserve(out.first_rule_.back());
-	out.rule_offsets_.reserve(out.first_rule_.back() + 1UZ);
-	out.nonterminal_terminals_.reserve(order.size());
-	auto const builder_nt_terminals = builder.nonterminal_terminals();
+	out.rule_offsets_.reserve(out.first_rule_.back());
 	for (auto const [number, old] : std::views::enumerate(order)) {
 		out.nullable_.push_back(nullable[old.index]);
-		out.nonterminal_terminals_.push_back(builder_nt_terminals[old.index]);
 		for (auto const rule_index : by_lhs[old.index]) {
-			auto const rule_number = core::narrow<std::uint32_t>(out.rules_.size());
 			out.rule_offsets_.push_back(core::narrow<std::uint32_t>(out.slots_.size()));
-			out.rules_.push_back({.lhs = {.index = core::narrow<std::uint32_t>(number)}, .lark = all_rules[rule_index].lark});
 			std::ranges::transform(all_rules[rule_index].rhs, std::back_inserter(out.slots_), remap);
-			out.slots_.emplace_back(End{.rule = rule_number});
+			out.slots_.emplace_back(End{.lhs = {.index = core::narrow<std::uint32_t>(number)}});
 		}
 	}
-	out.rule_offsets_.push_back(core::narrow<std::uint32_t>(out.slots_.size()));
-	if (auto const ignore_nt = builder.ignore_nonterminal()) {
-		if (auto const mapped = nt_map[ignore_nt->index]) { out.ignore_nonterminal_ = Nonterminal{.index = *mapped}; }
-	}
-	out.lark_meta_ = builder.take_lark_meta();
 	return out;
 }
 

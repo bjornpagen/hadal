@@ -115,7 +115,7 @@ template<class Handle>
 	    "  --json-schema <file>                   Constrain reply to a JSON Schema file.\n"
 	    "  --timeout-ms <ms>                      Stream idle timeout in [1, {3}] ms (default: {4}).\n\n"
 	    "Inspect Options:\n"
-	    "  --image <stem-or-path.qw4i>            Verify 3-file QW4I v2 bundle (or standalone .qw4i shard).\n\n"
+	    "  --image <stem-or-path.qw4i>            Verify sealed QW4I v3 bundle (or standalone .qw4i shard).\n\n"
 	    "Interactive Commands:  /clear (reset history),  /exit or /quit (leave REPL; EOF also exits).\n"
 	    "General:  -h, --help  |  -V, --version\n",
 	    app_name, model::max_positions, sampling::temperature_maximum, max_timeout_ms, openai::read_timeout.count());
@@ -387,8 +387,9 @@ template<class Handle>
 	auto const show_range = [&](std::string_view label, eng::ByteRange r) {
 		std::println("  {:<14} offset={} bytes={} ({})", label, r.offset, r.bytes, fmt_size(r.bytes));
 	};
-	std::println("QW4I Bundle Inspection (complete 3-file bundle): {}", b->stem.string());
+	std::println("QW4I Bundle Inspection (complete sealed bundle): {}", b->stem.string());
 	print_meta(b->host.header);
+	std::println("  Checkpoint set SHA-256: {}", b->sources);
 	std::print("  PLE Format:    {} (weight_scale={:.6g})\n  MTP on disk:   {}\n  DFlash2:       {}\n",
 	           eng::ple_format_name(eng::to_ple_format(b->host.header.ple_format)), b->ple_weight_scale, eng::mtp_mode_name(b->mtp), eng::dflash2_mode_name(b->dflash2_mode()));
 	for (auto const [i, file] : std::views::enumerate(b->cards)) {

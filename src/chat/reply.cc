@@ -59,8 +59,10 @@ struct SeekingParameter {};
 struct StreamingString {};
 struct BufferingCast { std::vector<Cast> casts; std::string value; };
 struct DeferredParameters {};
+enum class InputPhase : std::uint8_t { Header, Body, Closed };
+struct RawInput { InputPhase phase = InputPhase::Header; };
 
-using CallStream = std::variant<SeekingParameter, StreamingString, BufferingCast, DeferredParameters>;
+using CallStream = std::variant<SeekingParameter, StreamingString, BufferingCast, DeferredParameters, RawInput>;
 
 struct InCall {
 	std::size_t index;
@@ -136,15 +138,15 @@ inline constexpr auto parameter_open = std::string_view{"<parameter="};
 		auto const header = find_param_header_end(body, name_begin);
 		if (!header) { break; }
 		auto const closer = find_param_close(body, header->value_begin);
+		// Only a closed field can replace an earlier value in an unconstrained call.
+		if (!closer) { break; }
 		auto const param = Written{.name = body.substr(name_begin, header->gt - name_begin),
-		                           .text = body.substr(header->value_begin, (closer ? closer->position : body.size()) - header->value_begin)};
+		                           .text = body.substr(header->value_begin, closer->position - header->value_begin)};
 		if (auto const same = std::ranges::find(out, param.name, &Written::name); same == out.end()) {
 			out.push_back(param);
 		} else {
 			same->text = param.text;
 		}
-		// A token limit can cut the last value before its delimiter. Keep every byte already received.
-		if (!closer) { break; }
 		at = body.find(parameter_open, closer->position + closer->consumed);
 	}
 	return out;
@@ -218,6 +220,14 @@ public:
 
 	/** The caller's grammar emits each declared key at most once, before any additional keys. */
 	auto stream_declared_parameters() -> void { order_ = ParameterOrder::DeclaredFirst; }
+
+	/** Responses custom tools have one uncast input field. Ordinary chat retains its JSON arguments. */
+	auto stream_custom_inputs(std::span<json::Tool const> tools) -> void {
+		custom_ = tools | std::views::filter([](json::Tool const& t) { return std::holds_alternative<json::CustomTool>(t.input); }) |
+		          std::views::transform(&json::Tool::name) | std::ranges::to<std::vector<std::string>>();
+	}
+
+	[[nodiscard]] auto custom(std::string_view name) const -> bool { return std::ranges::contains(custom_, name); }
 
 	/** Consumes one generated token id and returns all final events it produced. On error nothing changes. */
 	[[nodiscard]] auto push(tokenizer::Tokenizer const& tokenizer, tokenizer::Id token)
@@ -348,9 +358,11 @@ private:
 			auto const rest = opening.header.substr(parsed.end);
 			auto const index = calls_++;
 			events.emplace_back(ToolCallStart{.index = index, .name = name});
+			auto stream = custom(name) ? CallStream{RawInput{}} :
+			              order_ == ParameterOrder::DeclaredFirst ? CallStream{SeekingParameter{}} : CallStream{DeferredParameters{}};
 			auto& call = region_.emplace<InCall>(InCall{
 			    .index = index, .name = std::move(name), .arguments = {}, .tail = {},
-			    .stream = order_ == ParameterOrder::DeclaredFirst ? CallStream{SeekingParameter{}} : CallStream{DeferredParameters{}}});
+			    .stream = std::move(stream)});
 			stream_call(events, call, rest);
 			return;
 		}
@@ -377,6 +389,30 @@ private:
 		while (core::match(
 		    call.stream,
 		    [&](DeferredParameters) -> bool { return false; },
+		    [&](RawInput& input) -> bool {
+			    // A single grammar-framed field needs neither JSON quoting nor duplicate-key reconciliation.
+			    if (input.phase == InputPhase::Header) {
+				    auto const view = std::string_view{call.tail};
+				    auto const at = view.find(parameter_open);
+				    if (at == std::string_view::npos) { return false; }
+				    auto const start = at + parameter_open.size();
+				    auto const header = find_param_header_end(view, start);
+				    if (!header || view.substr(start, header->gt - start) != "input") { return false; }
+				    call.tail.erase(0, header->value_begin);
+				    input.phase = InputPhase::Body;
+			    }
+			    if (input.phase == InputPhase::Body) {
+				    auto const view = std::string_view{call.tail};
+				    auto const close = find_param_close(view, 0);
+				    // A delimiter prefix can still become literal payload in the next token.
+				    auto const length = close ? close->position : suffix_hold(view, param_close_tags);
+				    out.append(view.substr(0, length));
+				    call.tail.erase(0, length);
+				    if (close) { input.phase = InputPhase::Closed; }
+			    }
+			    if (input.phase == InputPhase::Closed) { call.tail.clear(); }
+			    return false;
+		    },
 		    [&](SeekingParameter) -> bool {
 			    auto const view = std::string_view{call.tail};
 			    auto const at = view.find(parameter_open);
@@ -439,8 +475,12 @@ private:
 			    out.push_back('"');
 		    },
 		    [&](BufferingCast& field) { append_value(out, field.value.append(call.tail), field.casts); },
+		    [&](RawInput input) {
+			    // At a token limit an unfinished delimiter is still part of the visible prefix.
+			    if (input.phase == InputPhase::Body) { out.append(call.tail); }
+		    },
 		    [](SeekingParameter) {});
-		out.append(out.empty() ? "{}" : "}");
+		if (!std::holds_alternative<RawInput>(call.stream)) { out.append(out.empty() ? "{}" : "}"); }
 		emit_delta(events, call, begin);
 		events.emplace_back(ToolCallEnd{.index = call.index, .arguments = std::move(out)});
 		region_ = InText{.field = Field::Content, .pending = {}};
@@ -448,6 +488,7 @@ private:
 
 	ParameterOrder order_ = ParameterOrder::Arbitrary;
 	std::optional<Casting> casting_;
+	std::vector<std::string> custom_;
 	tokenizer::Detokenizer detokenizer_;
 	Region region_;
 	std::size_t calls_ = 0;

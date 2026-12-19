@@ -271,17 +271,10 @@ export [[nodiscard]] auto read_small_text_file(std::filesystem::path const& path
 	return std::move(*loaded);
 }
 
-constexpr auto write_descriptions = std::array<std::string_view, 6>{
-    "parent directory does not exist",           "permission denied",
-    "no space left on device or file too large", "process file descriptor limit exhausted",
-    "destination path is a directory",           "i/o error",
-};
-static_assert(std::to_underlying(file_write::Failure::Io) + 1 == write_descriptions.size());
-
 export [[nodiscard]] auto write_all_bytes(std::filesystem::path const& path, std::span<std::byte const> bytes)
     -> core::Result<void, CliError> {
 	auto const write_fail = [&](std::string_view op, file_write::WriteError err) {
-		return cli_fail(std::format("cannot {} '{}': {}", op, path.string(), write_descriptions.at(std::to_underlying(err.failure))));
+		return cli_fail(std::format("cannot {} '{}': {}", op, path.string(), file_write::describe(err.failure)));
 	};
 	auto out = file_write::Output::create(path, bytes.size());
 	if (!out) {

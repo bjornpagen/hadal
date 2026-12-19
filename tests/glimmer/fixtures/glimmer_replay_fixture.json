@@ -1,0 +1,88 @@
+{
+  "schema_version": 1,
+  "measurement_class": "test_fixture",
+  "backend": "muse-glimmer",
+  "runtime_id": "test-double-muse-inference-0.0",
+  "model_id": "glimmer_1_5",
+  "reasoning_effort": "low",
+  "temperature": 0.0,
+  "seed": 0,
+  "corpus_sha256": "b88b18f032f43fb54d5138fbfded8d4823103a65eb90d2d7b7869fc624b23179",
+  "measured_memory": {
+    "peak_vram_mib_rank0": 18432.0,
+    "peak_vram_mib_rank1": 0.0,
+    "host_rss_mib": 4096.0,
+    "source": "synthetic-offline-test-fixture"
+  },
+  "trials": [
+    {
+      "task_id": "plain_arith",
+      "trial_index": 0,
+      "ttft_ms": 12.5,
+      "wall_ms": 40.0,
+      "transport_outcome": "sse",
+      "sse_events": [
+        "{\"id\":\"f1\",\"object\":\"chat.completion.chunk\",\"model\":\"glimmer_1_5\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ANS\"},\"finish_reason\":null}]}",
+        "{\"id\":\"f1\",\"object\":\"chat.completion.chunk\",\"model\":\"glimmer_1_5\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"WER: \"},\"finish_reason\":null}]}",
+        "{\"id\":\"f1\",\"object\":\"chat.completion.chunk\",\"model\":\"glimmer_1_5\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"1270\"},\"finish_reason\":null}]}",
+        "{\"id\":\"f1\",\"object\":\"chat.completion.chunk\",\"model\":\"glimmer_1_5\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}",
+        "{\"id\":\"f1\",\"object\":\"chat.completion.chunk\",\"model\":\"glimmer_1_5\",\"choices\":[],\"usage\":{\"prompt_tokens\":31,\"completion_tokens\":2,\"total_tokens\":33}}",
+        "[DONE]"
+      ]
+    },
+    {
+      "task_id": "structured_native",
+      "trial_index": 0,
+      "wall_ms": 5.0,
+      "transport_outcome": "http_error",
+      "http_status": 400,
+      "error_body": "{\"error\":{\"type\":\"invalid_request_error\",\"code\":\"unsupported_parameter\",\"message\":\"response_format is not supported\"}}"
+    },
+    {
+      "task_id": "structured_prompt_only",
+      "trial_index": 0,
+      "ttft_ms": 15.0,
+      "wall_ms": 60.0,
+      "transport_outcome": "sse",
+      "sse_events": [
+        "{\"id\":\"f2\",\"object\":\"chat.completion.chunk\",\"model\":\"glimmer_1_5\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"{\\\"local_layers\\\":39,\\\"model\\\":\\\"glimmer-1.5-30b\\\",\\\"tp_ranks\\\":2,\\\"global_layers\\\":13,\\\"vision_included\\\":false}\"},\"finish_reason\":null}]}",
+        "{\"id\":\"f2\",\"object\":\"chat.completion.chunk\",\"model\":\"glimmer_1_5\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}",
+        "{\"id\":\"f2\",\"object\":\"chat.completion.chunk\",\"model\":\"glimmer_1_5\",\"choices\":[],\"usage\":{\"prompt_tokens\":84,\"completion_tokens\":28,\"total_tokens\":112}}",
+        "[DONE]"
+      ]
+    },
+    {
+      "task_id": "repeated_tools",
+      "trial_index": 0,
+      "ttft_ms": 20.0,
+      "wall_ms": 80.0,
+      "transport_outcome": "sse",
+      "sse_events": [
+        "{\"id\":\"f3\",\"object\":\"chat.completion.chunk\",\"model\":\"glimmer_1_5\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"type\":\"function\",\"function\":{\"name\":\"lookup_metric\",\"arguments\":\"{\\\"region\\\":\\\"us-east\\\"\"}}]},\"finish_reason\":null}]}",
+        "{\"id\":\"f3\",\"object\":\"chat.completion.chunk\",\"model\":\"glimmer_1_5\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\",\\\"metric\\\":\\\"p95\\\"}\"}}]},\"finish_reason\":null}]}",
+        "{\"id\":\"f3\",\"object\":\"chat.completion.chunk\",\"model\":\"glimmer_1_5\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_b\",\"type\":\"function\",\"function\":{\"name\":\"lookup_metric\",\"arguments\":\"{\\\"region\\\":\\\"eu-west\\\",\\\"metric\\\":\\\"p95\\\"}\"}}]},\"finish_reason\":null}]}",
+        "{\"id\":\"f3\",\"object\":\"chat.completion.chunk\",\"model\":\"glimmer_1_5\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}",
+        "{\"id\":\"f3\",\"object\":\"chat.completion.chunk\",\"model\":\"glimmer_1_5\",\"choices\":[],\"usage\":{\"prompt_tokens\":96,\"completion_tokens\":34,\"total_tokens\":130}}",
+        "[DONE]"
+      ]
+    },
+    {
+      "task_id": "multiturn_state",
+      "trial_index": 0,
+      "wall_ms": 100.0,
+      "transport_outcome": "timeout"
+    },
+    {
+      "task_id": "long_context_needle",
+      "trial_index": 0,
+      "ttft_ms": 25.0,
+      "wall_ms": 50.0,
+      "transport_outcome": "sse",
+      "sse_events": [
+        "{\"id\":\"f4\",\"object\":\"chat.completion.chunk\",\"model\":\"glimmer_1_5\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"GLIMMER-NEEDLE-7C4E91A2\"},\"finish_reason\":null}]}",
+        "{\"id\":\"f4\",\"object\":\"chat.completion.chunk\",\"model\":\"glimmer_1_5\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}",
+        "[DONE]"
+      ]
+    }
+  ]
+}

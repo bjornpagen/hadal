@@ -4,7 +4,9 @@ export module engine.bake:image_format;
 import std;
 import engine.core;
 import engine.model;
+import engine.model_card;
 import engine.sha256;
+import engine.tokenizer_image;
 import :error;
 
 namespace engine::bake {
@@ -33,7 +35,40 @@ export [[nodiscard]] constexpr auto weights_vmm_bytes(model::VramBudget const& b
 }
 
 export inline constexpr std::array<std::byte, 4> image_magic = {std::byte{'Q'}, std::byte{'W'}, std::byte{'4'}, std::byte{'I'}};
-export inline constexpr std::uint32_t image_version = 2;
+export inline constexpr std::uint32_t image_version = 3;
+
+// A complete bake commits its manifest last. Every domain digest covers the profile, directory and all payload bytes.
+export struct BundleMembers {
+	sha256::Digest zero, one, host;
+};
+
+export using BundleManifest = std::array<std::byte, 2 * sha256::digest_bytes>;
+
+export [[nodiscard]] auto bundle_manifest(BundleMembers const& members, sha256::Digest const& sources) -> BundleManifest {
+	auto hash = sha256::Hasher{};
+	// Domain headers already bind the image version, precision and rank. The manifest binds their serving contract.
+	hash.update("QW4I/bundle/");
+	hash.update(model_card::model_id);
+	hash.update("/");
+	hash.update(model_card::chat_revision);
+	hash.update(tokenizer_image::bytes());
+	hash.update(sources.bytes);
+	hash.update(members.zero.bytes);
+	hash.update(members.one.bytes);
+	hash.update(members.host.bytes);
+	auto bytes = BundleManifest{};
+	std::ranges::copy(sources.bytes, bytes.begin());
+	std::ranges::copy(std::move(hash).finish().bytes, std::span{bytes}.last<sha256::digest_bytes>().begin());
+	return bytes;
+}
+
+export [[nodiscard]] auto verify_bundle(std::span<std::byte const> record, BundleMembers const& members) -> std::optional<sha256::Digest> {
+	if (record.size() != std::tuple_size_v<BundleManifest>) { return std::nullopt; }
+	auto sources = sha256::Digest{};
+	std::ranges::copy(record.first(sha256::digest_bytes), sources.bytes.begin());
+	if (!std::ranges::equal(record, bundle_manifest(members, sources))) { return std::nullopt; }
+	return sources;
+}
 
 export inline constexpr std::string_view host_embed_tokens_name = "model.language_model.embed_tokens.weight";
 export inline constexpr std::string_view host_ple_table_name = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight";
@@ -197,7 +232,7 @@ private:
 };
 
 /**
- * Streams a complete `"QW4I"` v2 image into `sink`, invoking `emit_tensor(index, chunk_writer)` once per directory
+ * Streams a complete `"QW4I"` v3 image into `sink`, invoking `emit_tensor(index, chunk_writer)` once per directory
  * entry, computing the SHA-256 content digest in one pass, and writing the finalized 64-byte header at offset 0.
  */
 export template<WriteSink S, class EmitFn>

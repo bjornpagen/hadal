@@ -300,7 +300,8 @@ private:
 			auto const table = kv_fake::table_of(*pool_, slot);
 			if (!live_[s]) { expect(table.empty(), "closed slot holds no blocks"); continue; }
 			auto distinct = std::set<std::uint64_t>{};
-			for (auto const b : table) { expect(distinct.insert(b.bits).second && device_->block_is_clean_kv(pool_->index(b)), "distinct clean kv"); }
+			// Unwritten capacity after the last token can still contain garbage. reads_chain checks every committed cell.
+			for (auto const b : table) { expect(distinct.insert(b.bits).second && device_->holds_kv(pool_->index(b)), "distinct kv pages"); }
 			expect(device_->table_matches(*pool_, slot) && table.size() * G.block_tokens >= live_[s]->size() &&
 			           device_->reads_chain(*pool_, table, *live_[s]),
 			       "slot table matches device and reads back sequence");

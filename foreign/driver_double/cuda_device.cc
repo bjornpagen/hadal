@@ -43,6 +43,7 @@ auto fake_device_get_attribute(int* value, driver::Attribute attribute, CUdevice
 	auto const& model = card(device);
 	auto const pci = pci_of(device);
 	switch (attribute) {
+	case driver::Attribute::HostNumaId: *value = model.host_numa_id; return Status::Success;
 	case driver::Attribute::MultiprocessorCount: *value = model.sm_count; return Status::Success;
 	case driver::Attribute::PciBusId: *value = core::narrow<int>(pci.bus); return Status::Success;
 	case driver::Attribute::PciDeviceId: *value = core::narrow<int>(pci.device); return Status::Success;

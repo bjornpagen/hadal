@@ -238,15 +238,16 @@ public:
 		}
 		auto const streaming = core::alternative<Streaming>(found->phase);
 		core::invariant(streaming.has_value() && event.data.size() <= max_event_bytes);
-		auto const size = encoded_size(event);
 		auto& outbound = found->outbound;
-		auto const buffered = size <= max_buffered_event_bytes;
-		if (outbound.holding() || (buffered && outbound.queued() + size + stream_end.size() > max_stream_buffer_bytes)) {
+		auto const full = [&] {
 			streaming->backpressure = Backpressure::Owed;
 			return Flow::Full;
-		}
-		if (buffered) {
-			outbound.emplace(size, [&event](std::span<char> into) { encode_event(event, into); });
+		};
+		if (outbound.holding()) { return full(); }
+		auto const size = EventSize{.payload = event_payload_size(event)};
+		if (size.framed() <= max_buffered_event_bytes) {
+			if (size.framed() + stream_end.size() > outbound.room()) { return full(); }
+			outbound.emplace(size.framed(), [&event, size](std::span<char> into) { encode_event(event, size, into); });
 		} else {
 			outbound.hold(encode_alone(event, size));
 		}
@@ -346,7 +347,7 @@ private:
 		return progressed ? Intake::Progressed : Intake::Quiet;
 	}
 
-	[[nodiscard]] auto flush(Connection<B>& conn, net::Deadline now) const -> Flush {
+	[[nodiscard]] auto flush(Connection<B>& conn) const -> Flush {
 		auto progressed = false;
 		while (!conn.outbound.empty()) {
 			auto const sent = conn.socket.send(conn.outbound.front());
@@ -363,7 +364,8 @@ private:
 		if (conn.outbound.empty()) {
 			conn.write_by.reset();
 		} else if (progressed || !conn.write_by) {
-			conn.write_by = now + config_.write_timeout;
+			// A large event can take time to encode before its first send. Count stalls from actual progress.
+			conn.write_by = net::Clock::now() + config_.write_timeout;
 		}
 		return Flush::Open;
 	}
@@ -374,7 +376,7 @@ private:
 			if (auto const deadline = deadline_of(conn); deadline && *deadline <= now) {
 				return closed(handle);
 			}
-			if (!conn.outbound.empty() && flush(conn, now) == Flush::Broken) {
+			if (!conn.outbound.empty() && flush(conn) == Flush::Broken) {
 				return closed(handle);
 			}
 			if (auto const streaming = core::alternative<Streaming>(conn.phase);

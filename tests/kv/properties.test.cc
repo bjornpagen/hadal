@@ -145,36 +145,35 @@ auto host_slab_park_and_restore_roundtrip(t::Context& ctx) -> void {
 	auto const snap = pool->save_snapshot(*device, Slot::at(0), state);
 	if (!ctx.expect(snap.has_value(), "save_snapshot succeeds")) { return; }
 	auto const kv_handles = std::array{pool->retain(Slot::at(0), 0), pool->retain(Slot::at(0), 1)};
-	auto const parked = pool->park_snapshot(*device, slab, *snap, kv_handles);
-	if (!ctx.expect(parked.has_value(), "park_snapshot succeeds")) { return; }
+	auto const parked = slab.reserve(state);
+	if (!ctx.expect(parked.has_value(), "reserve host pages")) { return; }
+	pool->park_snapshot(*device, slab.get(*parked), *snap, kv_handles);
 	pool->trim(Slot::at(0), 0);
 	for (auto const h : kv_handles) { pool->release(h); }
 	ctx.expect(pool->free_blocks() == geom.pool_blocks && pool->snapshots() == 0 && slab.live_count() == 1, "parked cleanly");
 
 	ctx.expect(pool->ensure(*device, std::array{kv::Extend{.slot = Slot::at(1), .length = 0, .until = 20},
-	                                            kv::Extend{.slot = Slot::at(3), .length = 0, .until = 20}})
+	                                            kv::Extend{.slot = Slot::at(3), .length = 0, .until = 24}})
 	               .has_value(),
-	           "clobber allocates 10 of 12 VRAM blocks");
+	           "clobber allocates 11 of 12 VRAM blocks");
 	device->scribble_drafts(Slot::at(1), 0, 20, 0x9999ULL);
-	device->scribble_drafts(Slot::at(3), 0, 20, 0x8888ULL);
-	auto const refused = pool->restore_snapshot(*device, slab, *parked);
-	ctx.expect(!refused && refused.error().shortage == kv::SnapshotShortage::Blocks &&
+	device->scribble_drafts(Slot::at(3), 0, 24, 0x8888ULL);
+	auto const refused = pool->restore_snapshot(*device, Slot::at(2), slab.get(*parked));
+	ctx.expect(!refused && refused.error().needed == 2 && refused.error().free == 1 &&
 	               refused.error().retry() == engine::core::Retry::Transient && slab.live_count() == 1,
 	           "restore fails transparently when VRAM short");
 	pool->trim(Slot::at(1), 0);
 	pool->trim(Slot::at(3), 0);
 
-	auto const restored = pool->restore_snapshot(*device, slab, *parked);
+	auto const restored = pool->restore_snapshot(*device, Slot::at(2), slab.get(*parked));
 	if (!ctx.expect(restored.has_value(), "restore_snapshot succeeds once VRAM is free")) { return; }
-	pool->attach(*device, Slot::at(2), restored->kv_blocks);
-	pool->load_snapshot(*device, restored->snapshot, Slot::at(2));
-	ctx.expect(slab.live_count() == 0 && restored->state == state && restored->kv_blocks.size() == 2 &&
+	auto const blocks = engine::kv_fake::table_of(*pool, Slot::at(2));
+	slab.release(*parked);
+	ctx.expect(slab.live_count() == 0 && slab.used_blocks() == 0 && blocks.size() == 2 &&
 	               device->state(Slot::at(2)) == chain && device->last_loaded_state(Slot::at(2)) == std::optional{state} &&
-	               device->reads_chain(*pool, restored->kv_blocks, seq),
+	               device->reads_chain(*pool, blocks, seq),
 	           "restored 4-state snapshot and KV blocks match bit-for-bit");
 	pool->trim(Slot::at(2), 0);
-	for (auto const h : restored->kv_blocks) { pool->release(h); }
-	pool->drop_snapshot(restored->snapshot);
 	ctx.expect(pool->free_blocks() == geom.pool_blocks && device->violations().empty(), "pool returns empty cleanly");
 }
 

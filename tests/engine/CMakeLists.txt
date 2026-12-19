@@ -12,7 +12,6 @@ engine_test(engine SOURCES engine.test.cc
 		engine_grammar
 		engine_http
 		engine_http_test_client
-		engine_hugepage
 		engine_json
 		engine_json_model
 		engine_kv

@@ -425,17 +425,6 @@ public:
 		for (auto const& def : ast_.rules) {
 			if (std::ranges::count(ast_.rules, def.name, &Definition::name) > 1) { return refuse(Refusal::LarkUndefined, at(def.line, def.name)); }
 		}
-		auto meta = LarkMeta{};
-		meta.rules.reserve(ast_.rules.size());
-		for (auto const& def : ast_.rules) {
-			auto const branches = def.options ? std::uint32_t{1} : core::narrow<std::uint32_t>(ast_.expansions[def.body.index].alternatives.size());
-			meta.rules.push_back({.name = def.name, .branches = branches});
-		}
-		auto const register_terminal = [&](std::string const& name) {
-			if (!terminal_ids_.find(name)) { terminal_ids_.insert_or_assign(name, core::narrow<std::uint32_t>(meta.terminals.size())); meta.terminals.push_back(name); }
-		};
-		for (auto const& def : ast_.terminals) { register_terminal(def.name); }
-		for (auto const& [alias, common_name] : ast_.imports) { std::ignore = common_name; register_terminal(alias); }
 		if (!ast_.ignores.empty()) {
 			auto patterns = std::vector<regex::Expr>{};
 			for (auto const ignore : ast_.ignores) {
@@ -444,12 +433,10 @@ public:
 				patterns.push_back(*pat);
 			}
 			ignore_ = builder_.star(builder_.lexeme(store_.any_of(patterns), Mode::Greedy, setting_.region));
-			builder_.set_ignore_nonterminal(*ignore_);
 		}
 		auto const found = std::ranges::find(ast_.rules, std::string_view{"start"}, &Definition::name);
 		if (found == ast_.rules.end()) { return refuse(Refusal::LarkNoStart, ""); }
 		return rule("start", found->line).transform([&](Symbol body) -> Symbol {
-			builder_.set_lark_meta(std::move(meta));
 			if (!ignore_) { return body; }
 			auto const out = builder_.nonterminal();
 			builder_.rule(out, {*ignore_, body});
@@ -574,14 +561,13 @@ private:
 		return out;
 	}
 
-	[[nodiscard]] auto lexeme_symbol(regex::Expr expr, Mode mode, std::optional<std::uint32_t> tid) -> Symbol {
+	[[nodiscard]] auto lexeme_symbol(regex::Expr expr, Mode mode) -> Symbol {
 		if (expr == regex::nothing) { return builder_.nonterminal(); }
 		if (!store_.nullable(expr)) {
-			return with_ignore(tid ? builder_.tagged_lexeme(expr, mode, setting_.region, *tid) : builder_.lexeme(expr, mode, setting_.region));
+			return with_ignore(builder_.lexeme(expr, mode, setting_.region));
 		}
 		auto const nonempty = store_.both(expr, store_.concat(store_.bytes(regex::ByteSet::range(0, 255)), regex::everything));
 		auto const out = builder_.nonterminal();
-		if (tid) { builder_.tag_nonterminal_terminal(out, *tid); }
 		builder_.rule(out, {});
 		if (nonempty != regex::nothing) {
 			auto const lex = builder_.lexeme(nonempty, mode, setting_.region);
@@ -594,7 +580,6 @@ private:
 		if (auto const found = rules_.find(name)) { return *found; }
 		auto const def = std::ranges::find(ast_.rules, name, &Definition::name);
 		if (def == ast_.rules.end()) { return refuse(Refusal::LarkUndefined, at(line, name)); }
-		auto const rule_id = core::narrow<std::uint32_t>(def - ast_.rules.begin());
 		if (def->options) {
 			auto body = terminal_expansions(def->body);
 			if (!body) { return refuse(Refusal::LarkOption, at(def->line, name)); }
@@ -605,17 +590,17 @@ private:
 				lang = store_.concat(lang, *suffix);
 			}
 			auto const out = builder_.nonterminal();
-			builder_.tagged_rule(out, {lexeme_symbol(lang, def->options->mode, std::nullopt)}, {.rule_id = rule_id, .branch_idx = 0});
+			builder_.rule(out, {lexeme_symbol(lang, def->options->mode)});
 			rules_.insert_or_assign(name, out);
 			return out;
 		}
 		auto const out = builder_.nonterminal();
 		rules_.insert_or_assign(name, out);
-		return rule_body(out, def->body, rule_id).transform([out] { return Symbol{out}; });
+		return rule_body(out, def->body).transform([out] { return Symbol{out}; });
 	}
 
-	[[nodiscard]] auto rule_body(Nonterminal out, ExpansionsRef ref, std::optional<std::uint32_t> rule_id) -> Result<void> {
-		for (auto const [branch, alt] : std::views::enumerate(ast_.expansions[ref.index].alternatives)) {
+	[[nodiscard]] auto rule_body(Nonterminal out, ExpansionsRef ref) -> Result<void> {
+		for (auto const& alt : ast_.expansions[ref.index].alternatives) {
 			if (alt.conjuncts.size() > 1) { return refuse(Refusal::LarkOperator, at(alt.line, "&")); }
 			auto rhs = std::vector<Symbol>{};
 			for (auto const& item : alt.conjuncts.front().items) {
@@ -623,8 +608,7 @@ private:
 				if (!sym) { return std::unexpected(sym.error()); }
 				rhs.push_back(*sym);
 			}
-			if (rule_id) { builder_.tagged_rule(out, std::move(rhs), {.rule_id = *rule_id, .branch_idx = core::narrow<std::uint32_t>(branch)}); }
-			else { builder_.rule(out, std::move(rhs)); }
+			builder_.rule(out, std::move(rhs));
 		}
 		return {};
 	}
@@ -644,18 +628,18 @@ private:
 			    if (held.kind == Kind::Rule) { return rule(held.name, held.line); }
 			    if (auto const found = terminal_symbols_.find(held.name)) { return *found; }
 			    return terminal(held.name, held.line).transform([&](regex::Expr lang) {
-				    auto const sym = lexeme_symbol(lang, Mode::Greedy, terminal_ids_.find(held.name).value());
+				    auto const sym = lexeme_symbol(lang, Mode::Greedy);
 				    terminal_symbols_.insert_or_assign(held.name, sym);
 				    return sym;
 			    });
 		    },
 		    [this](Group const& held) -> Result<Symbol> {
 			    auto const out = builder_.nonterminal();
-			    return rule_body(out, held.inner, std::nullopt).transform([out] { return Symbol{out}; });
+			    return rule_body(out, held.inner).transform([out] { return Symbol{out}; });
 		    },
 		    [this](Maybe const& held) -> Result<Symbol> {
 			    auto const out = builder_.nonterminal();
-			    return rule_body(out, held.inner, std::nullopt).transform([this, out] { builder_.rule(out, {}); return Symbol{out}; });
+			    return rule_body(out, held.inner).transform([this, out] { builder_.rule(out, {}); return Symbol{out}; });
 		    },
 		    [](Negated const& held) -> Result<Symbol> { return refuse(Refusal::LarkOperator, at(held.line, "~")); },
 		    [this](Embedded const& held) -> Result<Symbol> {
@@ -666,7 +650,7 @@ private:
 			    });
 		    },
 		    [this, ref](auto const&) -> Result<Symbol> {
-			    return terminal_atom(ref).transform([this](regex::Expr lang) { return lexeme_symbol(lang, Mode::Greedy, std::nullopt); });
+			    return terminal_atom(ref).transform([this](regex::Expr lang) { return lexeme_symbol(lang, Mode::Greedy); });
 		    });
 	}
 
@@ -677,7 +661,6 @@ private:
 	Usage& usage_;
 	std::optional<Nonterminal> ignore_;
 	core::FlatMap<std::string, std::optional<regex::Expr>, StringHash> terminals_;
-	core::FlatMap<std::string, std::uint32_t, StringHash> terminal_ids_;
 	core::FlatMap<std::string, Symbol, StringHash> terminal_symbols_;
 	core::FlatMap<std::uint32_t, Nonterminal, U32Hash> ignored_lexemes_;
 	core::FlatMap<std::string, Symbol, StringHash> rules_;

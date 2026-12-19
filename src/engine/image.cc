@@ -7,6 +7,7 @@ import engine.core;
 import engine.file;
 import engine.model;
 import engine.ple;
+import engine.sha256;
 import :error;
 
 namespace engine::engine {
@@ -46,12 +47,13 @@ export struct ExpectedProfile {
 	[[nodiscard]] constexpr auto operator==(ExpectedProfile const&) const -> bool = default;
 };
 
-/** Resolved filesystem paths for a 3-file `"QW4I"` v2 bundle (`<stem>.{card0,card1,host}.qw4i`). */
+/** Resolved filesystem paths for a sealed `"QW4I"` v3 bundle (`<stem>.{card0,card1,host}.qw4i`). */
 export struct BundlePaths {
 	std::filesystem::path stem;
 	std::filesystem::path card0;
 	std::filesystem::path card1;
 	std::filesystem::path host;
+	std::filesystem::path manifest;
 
 	[[nodiscard]] auto operator==(BundlePaths const&) const -> bool = default;
 };
@@ -166,7 +168,7 @@ export [[nodiscard]] auto resolve_bundle_paths(std::string_view input) -> core::
 		return refuse(EngineFault::ImageInvalid, "bundle path must be non-empty");
 	}
 	auto stem = input;
-	for (auto const suffix : std::array<std::string_view, 4>{".card0.qw4i", ".card1.qw4i", ".host.qw4i", ".qw4i"}) {
+	for (auto const suffix : std::array<std::string_view, 5>{".bundle.qw4i", ".card0.qw4i", ".card1.qw4i", ".host.qw4i", ".qw4i"}) {
 		if (stem.ends_with(suffix)) {
 			stem.remove_suffix(suffix.size());
 			break;
@@ -180,6 +182,7 @@ export [[nodiscard]] auto resolve_bundle_paths(std::string_view input) -> core::
 	    .card0 = std::filesystem::path{std::format("{}.card0.qw4i", stem)},
 	    .card1 = std::filesystem::path{std::format("{}.card1.qw4i", stem)},
 	    .host = std::filesystem::path{std::format("{}.host.qw4i", stem)},
+	    .manifest = std::filesystem::path{std::format("{}.bundle.qw4i", stem)},
 	};
 }
 
@@ -191,6 +194,7 @@ export struct FileSummary {
 
 export struct BundleSummary {
 	std::filesystem::path stem;
+	sha256::Digest sources;
 	std::array<FileSummary, model::cards> cards;
 	FileSummary host;
 	std::array<std::size_t, model::cards> resident_bytes;
@@ -256,21 +260,37 @@ struct CardImage {
 	return std::move(*layout);
 }
 
+struct QwenInventory {
+	[[nodiscard]] static auto card(Header const& header, bake::DraftInclusion drafts) {
+		return bake::expected_baked_card_entries(header.tier, header.dense_format, drafts);
+	}
+	[[nodiscard]] static auto host(Header const& header, bake::DraftInclusion drafts) {
+		return bake::expected_baked_host_entries(header.ple_format, drafts);
+	}
+};
+
+export template<class I>
+concept Inventory = requires(Header const& header, bake::DraftInclusion drafts) {
+	{ I::card(header, drafts) } -> std::same_as<std::vector<bake::ExpectedBakedEntry>>;
+	{ I::host(header, drafts) } -> std::same_as<std::vector<bake::ExpectedBakedEntry>>;
+};
+
 /** The two card mappings and both relocation tables expire together after DMA. The host table stays mapped for PLE. */
-export class BakedBundle {
+export template<Inventory I>
+class BasicBakedBundle {
 	using Cards = std::array<CardImage, model::cards>;
 	enum class Use : std::uint8_t { Serve, Inspect };
 
 	template<Use use>
 	[[nodiscard]] static auto load(std::string_view path)
-	    -> core::Result<std::conditional_t<use == Use::Serve, BakedBundle, BundleSummary>, EngineError> {
+	    -> core::Result<std::conditional_t<use == Use::Serve, BasicBakedBundle, BundleSummary>, EngineError> {
 		auto paths = resolve_bundle_paths(path);
 		if (!paths) { return std::unexpected(paths.error()); }
 		auto first = map_image(paths->card0);
 		if (!first) { return std::unexpected(first.error()); }
 		auto const& h = first->file.header;
 		if (h.card != bake::Card::Zero) { return refuse(EngineFault::ImageInvalid, "QW4I card zero has the wrong domain"); }
-		// QW4I v2 encodes draft availability in the directory. Both ranks still need a complete inventory match.
+		// QW4I v3 encodes draft availability in the directory. Both ranks still need a complete inventory match.
 		auto const drafts = bake::card_drafts(first->entries);
 		auto const has_df2 = drafts == bake::DraftInclusion::WithMtpAndDflash2;
 		if constexpr (use == Use::Serve) {
@@ -287,7 +307,7 @@ export class BakedBundle {
 		if (!budget) {
 			return refuse(EngineFault::TierMismatch, std::format("unsupported {} KV for {}", kv_format_name(h.kv_format), tier_name(h.tier)));
 		}
-		auto const expected = bake::expected_baked_card_entries(h.tier, h.dense_format, drafts);
+		auto const expected = I::card(h, drafts);
 		auto const capacity = weights_vmm_bytes(*budget);
 		auto card0 = prepare_card(*first, expected, capacity);
 		if (!card0) { return std::unexpected(card0.error()); }
@@ -297,9 +317,14 @@ export class BakedBundle {
 		if (!card1) { return std::unexpected(card1.error()); }
 		auto host = map_sibling(paths->host, bake::Card::Host, h);
 		if (!host) { return std::unexpected(host.error()); }
-		if (!bake::matches_inventory(host->entries, bake::expected_baked_host_entries(h.ple_format, drafts))) {
+		if (!bake::matches_inventory(host->entries, I::host(h, drafts))) {
 			return refuse(EngineFault::ImageInvalid, "QW4I host tensor inventory does not match the selected Qwen4 weights");
 		}
+		auto manifest = file::Mapping::open(paths->manifest);
+		if (!manifest) { return std::unexpected(from_file_error(paths->manifest.string(), manifest.error())); }
+		auto const sources = bake::verify_bundle(manifest->bytes(), {.zero = h.content_digest, .one = second->file.header.content_digest,
+		                                                           .host = host->file.header.content_digest});
+		if (!sources) { return refuse(EngineFault::ImageInvalid, "QW4I bundle membership or tokenizer mismatch"); }
 		auto const asset = [&](std::string_view name) {
 			auto const entry = std::ranges::find(host->entries, bake::hash_tensor_name(name), &DirectoryEntry::name_hash);
 			core::invariant(entry != host->entries.end());
@@ -311,6 +336,7 @@ export class BakedBundle {
 		}
 		auto summary = BundleSummary{
 		    .stem = std::move(paths->stem),
+		    .sources = *sources,
 		    .cards = {std::move(first->file), std::move(second->file)},
 		    .host = std::move(host->file),
 		    .resident_bytes = {card0->bytes, card1->bytes},
@@ -325,23 +351,23 @@ export class BakedBundle {
 		} else {
 			auto images = Cards{CardImage{.mapping = std::move(first->mapping), .layout = std::move(*card0)},
 			                   CardImage{.mapping = std::move(second->mapping), .layout = std::move(*card1)}};
-			return BakedBundle{std::move(images), std::move(host->mapping), std::move(summary)};
+			return BasicBakedBundle{std::move(images), std::move(host->mapping), std::move(summary)};
 		}
 	}
 
 public:
-	[[nodiscard]] static auto open(std::string_view path) -> core::Result<BakedBundle, EngineError> { return load<Use::Serve>(path); }
+	[[nodiscard]] static auto open(std::string_view path) -> core::Result<BasicBakedBundle, EngineError> { return load<Use::Serve>(path); }
 	[[nodiscard]] static auto inspect(std::string_view path) -> core::Result<BundleSummary, EngineError> { return load<Use::Inspect>(path); }
 
 	[[nodiscard]] static auto inspect_file(std::string_view path) -> core::Result<FileSummary, EngineError> {
 		return map_image(std::filesystem::path{path}).transform([](MappedFile image) { return std::move(image.file); });
 	}
 
-	BakedBundle(BakedBundle const&) = delete;
-	auto operator=(BakedBundle const&) -> BakedBundle& = delete;
-	BakedBundle(BakedBundle&&) noexcept = default;
-	auto operator=(BakedBundle&&) noexcept -> BakedBundle& = default;
-	~BakedBundle() = default;
+	BasicBakedBundle(BasicBakedBundle const&) = delete;
+	auto operator=(BasicBakedBundle const&) -> BasicBakedBundle& = delete;
+	BasicBakedBundle(BasicBakedBundle&&) noexcept = default;
+	auto operator=(BasicBakedBundle&&) noexcept -> BasicBakedBundle& = default;
+	~BasicBakedBundle() = default;
 
 	[[nodiscard]] auto weight_tier() const -> model::WeightTier { return summary_.host.header.tier; }
 	[[nodiscard]] auto dense_format() const -> model::DenseFormat { return summary_.host.header.dense_format; }
@@ -369,7 +395,7 @@ public:
 	}
 
 private:
-	BakedBundle(Cards cards, file::Mapping host, BundleSummary summary)
+	BasicBakedBundle(Cards cards, file::Mapping host, BundleSummary summary)
 	    : cards_{std::move(cards)}, host_mapping_{std::move(host)}, summary_{std::move(summary)} {}
 
 	[[nodiscard]] auto host_slice(ByteRange range) const -> std::span<std::byte const> {
@@ -380,5 +406,7 @@ private:
 	file::Mapping host_mapping_;
 	BundleSummary summary_;
 };
+
+export using BakedBundle = BasicBakedBundle<QwenInventory>;
 
 }

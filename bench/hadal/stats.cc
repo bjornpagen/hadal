@@ -6,11 +6,12 @@ import engine.core;
 import engine.http;
 import engine.json;
 import engine.model;
+import engine.model_card;
 import engine.net;
 
 namespace engine::hadal {
 
-export inline constexpr std::string_view default_model_id = "Qwen4-35B-A3B";
+export using model_card::model_id;
 export inline constexpr std::size_t max_concurrency = 64;
 static_assert(max_concurrency <= http::max_connections && max_concurrency == model::max_verify_rows);
 

@@ -6,7 +6,7 @@ target_sources(engine_hadal PUBLIC FILE_SET CXX_MODULES FILES
 	client.cc
 )
 target_link_libraries(engine_hadal PUBLIC
-	engine_language_profile
+	engine_language_profile engine_model_card
 	engine_core
 	engine_model
 	engine_json

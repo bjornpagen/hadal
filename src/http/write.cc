@@ -147,10 +147,9 @@ constexpr std::string_view data_field = "data: ";
 template<class T, class F>
 [[nodiscard]] auto fold_lines(std::string_view data, T total, F step) -> T {
 	for (;;) {
-		auto const end = data.find_first_of("\r\n");
-		if (end == std::string_view::npos) {
-			return step(std::move(total), data);
-		}
+		auto const br = std::ranges::find_if(data, [](char c) { return c == '\r' || c == '\n'; });
+		if (br == data.end()) { return step(std::move(total), data); }
+		auto const end = core::narrow<std::size_t>(br - data.begin());
 		total = step(std::move(total), data.substr(0, end));
 		data.remove_prefix(end + (data.substr(end).starts_with("\r\n") ? std::size_t{2} : std::size_t{1}));
 	}
@@ -173,14 +172,14 @@ template<class T, class F>
 	return fold_lines(event.data, base, [](std::size_t size, std::string_view line) { return size + data_field.size() + line.size() + 1; });
 }
 
-[[nodiscard]] auto encoded_size(Event const& event) -> std::size_t {
-	auto const payload = event_payload_size(event);
-	return hex_width(payload) + 2 + payload + 2;
-}
+struct EventSize {
+	std::size_t payload;
+	[[nodiscard]] constexpr auto framed() const -> std::size_t { return hex_width(payload) + 2 + payload + 2; }
+};
 
 constexpr std::size_t max_encoded_event_bytes = [] {
 	constexpr auto payload = (7 * max_event_bytes) + 1;
-	return hex_width(payload) + 2 + payload + 2;
+	return EventSize{.payload = payload}.framed();
 }();
 
 // Half the buffer so a backpressured stream resumes once half drains, not only when empty.
@@ -189,8 +188,8 @@ constexpr std::size_t max_buffered_event_bytes = max_stream_buffer_bytes / 2;
 static_assert(max_event_bytes >= max_response_body_bytes && max_encoded_event_bytes > max_buffered_event_bytes);
 static_assert(max_buffered_event_bytes + stream_end.size() <= max_stream_buffer_bytes);
 
-auto encode_event(Event const& event, std::span<char> into) -> void {
-	auto cursor = std::format_to(into.begin(), "{:x}\r\n", event_payload_size(event));
+auto encode_event(Event const& event, EventSize size, std::span<char> into) -> void {
+	auto cursor = std::format_to(into.begin(), "{:x}\r\n", size.payload);
 	if (event.event) {
 		cursor = std::ranges::copy(event_field, cursor).out;
 		cursor = std::ranges::copy(*event.event, cursor).out;
@@ -208,11 +207,11 @@ auto encode_event(Event const& event, std::span<char> into) -> void {
 	core::invariant(cursor == into.end());
 }
 
-[[nodiscard]] auto encode_alone(Event const& event, std::size_t size) -> std::string {
+[[nodiscard]] auto encode_alone(Event const& event, EventSize size) -> std::string {
 	auto framed = std::string{};
-	framed.reserve(size + stream_end.size());
-	framed.resize(size);
-	encode_event(event, framed);
+	framed.reserve(size.framed() + stream_end.size());
+	framed.resize(size.framed());
+	encode_event(event, size, framed);
 	return framed;
 }
 

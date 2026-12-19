@@ -495,7 +495,7 @@ __attribute__((device, always_inline)) inline void hadal_dflash2_draft_block8_im
 		qwen4::screen_and_rescore_cta<static_cast<unsigned>(df2_sel_topk), df2_grid_blocks>(
 		    w->screened_head, smem.act_vec, smem.scores,
 		    smem.local[0], cta_top16 + (static_cast<Count>(slot) * df2_grid_blocks + cta) * df2_sel_topk,
-		    smem.warp_l1, smem.warp_l2, tid, warp, ln, sync, params.grammar_mask,
+		    smem.warp_l1, smem.warp_l2, tid, warp, ln, sync, params.work, params.grammar_mask,
 		    [] __attribute__((always_inline)) (unsigned) -> float { return 0.0F; });
 	}
 

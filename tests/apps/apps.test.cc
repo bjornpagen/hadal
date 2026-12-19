@@ -6,10 +6,10 @@ import engine.cli;
 import engine.core;
 import engine.driver;
 import engine.driver_double;
-import engine.file;
 import engine.hugepage;
 import engine.json;
 import engine.model;
+import engine.kv;
 import engine.sha256;
 import engine.testing;
 import engine.tune_app;
@@ -22,7 +22,6 @@ namespace cli = engine::cli;
 namespace core = engine::core;
 namespace dd = engine::driver_double;
 namespace driver = engine::driver;
-namespace file = engine::file;
 namespace json = engine::json;
 namespace model = engine::model;
 namespace t = engine::testing;
@@ -151,11 +150,11 @@ auto hadal_bake_plan_all_tier_kv_draft_combinations(t::Context& ctx) -> void {
 				           "inventory and static budgets match");
 				if (tier == model::WeightTier::TierA_NvFp4) {
 					ctx.expect(r->options.ple == bake::PleFormat::Bf16 && r->ple_host_bytes == model::ple_host_bytes_bf16 &&
-					               r->min_1gib_hugepages == 43 && r->context_fit == bake_app::ContextFit::Fits1M &&
+					               r->context_fit == bake_app::ContextFit::Fits1M &&
 					               r->vram.max_kv_tokens >= model::max_positions && r->vram.headroom_at_1m >= (std::size_t{1} << 30U),
 					           "tier A fits 1M with BF16 PLE");
 				} else {
-					ctx.expect(r->options.ple == bake::PleFormat::Fp8E4m3 && r->ple_host_bytes == model::ple_host_bytes_fp8 && r->min_1gib_hugepages == 23,
+					ctx.expect(r->options.ple == bake::PleFormat::Fp8E4m3 && r->ple_host_bytes == model::ple_host_bytes_fp8,
 					           "tier B FP8 PLE sizing");
 					if (kv == model::KvFormat::Fp8E4m3 && drafts == bake::DraftInclusion::CoreOnly) {
 						ctx.expect(r->context_fit == bake_app::ContextFit::Fits1M && r->vram.max_kv_tokens >= model::max_positions, "tier B no-MTP fits 1M");
@@ -164,7 +163,7 @@ auto hadal_bake_plan_all_tier_kv_draft_combinations(t::Context& ctx) -> void {
 					}
 				}
 				auto const txt = bake_app::format_plan_report(*r);
-				ctx.expect(txt.contains("hadal-bake TP2 Shard & Memory Plan") && txt.contains("442.00 MiB"), "plan renders");
+				ctx.expect(txt.contains("hadal-bake TP2 Shard & Memory Plan") && txt.contains(cli::format_mib(r->vram.workspace)), "plan renders");
 				++count;
 			}
 		}
@@ -187,15 +186,14 @@ auto hadal_bake_verify_synthetic_qw4i_and_refusals(t::Context& ctx) -> void {
 	auto const valid_path = dir / "valid.card0.qw4i";
 	auto const written = bake_app::write_qw4i_file(valid_path, {.tier = model::WeightTier::TierA_NvFp4, .dense = model::DenseFormat::Int8PerChan,
 	                                     .kv = model::KvFormat::Bf16, .ple = bake::PleFormat::Bf16, .drafts = bake::DraftInclusion::CoreOnly}, bake::Card::Zero, payloads);
-	if (!ctx.expect(oracle.has_value() && written.has_value(), "oracle and write_qw4i_file succeed")) { return; }
-	auto const mapped = file::Mapping::open(valid_path);
-	ctx.expect(mapped.has_value() && std::ranges::equal(mapped->bytes(), *oracle), "write_qw4i_file matches encode_image bit-for-bit");
+	ctx.expect(!written && written.error().failure == bake_app::Failure::InventoryMismatch, "baker refuses synthetic card");
+	if (!ctx.expect(oracle && write_raw(valid_path, *oracle), "write a standalone manifest fixture")) { return; }
 
 	auto const ok = bake_app::verify_image({.image_path = valid_path, .inventory = bake_app::InventoryCheck::ManifestOnly});
 	if (ctx.expect(ok.has_value(), "verify passes on valid synthetic QW4I")) {
 		ctx.expect(ok->header.card == bake::Card::Zero && ok->header.tier == model::WeightTier::TierA_NvFp4 &&
 		               ok->header.ple_format == bake::PleFormat::Bf16 && ok->verified_entries == payloads.size() &&
-		               ok->header.content_digest == written->content_digest,
+		               ok->header.content_digest == bake::decode_image_manifest(*oracle)->header.content_digest,
 		           "verified header matches");
 		auto const rep = bake_app::format_verify_report(*ok);
 		ctx.expect(rep.contains("VERIFIED QW4I:") && rep.contains("bf16 / bf16"), "verify report renders");
@@ -222,75 +220,44 @@ auto hadal_bake_verify_synthetic_qw4i_and_refusals(t::Context& ctx) -> void {
 
 auto hadal_bake_verify_full_qwen4_inventory_gate(t::Context& ctx) -> void {
 	auto const dir = scratch_dir("qw4i_inventory");
-	auto const inv = bake::expected_inventory(model::WeightTier::TierB_OfficialFp8, model::DenseFormat::Bf16, bake::PleFormat::Fp8E4m3,
-	                                          bake::DraftInclusion::CoreOnly);
-	auto payloads = std::vector<bake::NamedPayload>{};
-	payloads.reserve(2048);
-	for (auto const& s : inv) {
-		if (s.placement == bake::Placement::HostPinned || s.placement == bake::Placement::ValidateMetadata ||
-		    s.placement == bake::Placement::Excluded || bake::is_routed_expert_source(s.name)) { continue; }
-		if (s.target_kind == bake::TensorKind::LmHeadPlaneHi4) {
-			for (auto const& [ext, k] : std::array<std::pair<std::string_view, bake::TensorKind>, 4>{{
-			         {".hi4", bake::TensorKind::LmHeadPlaneHi4}, {".mid4", bake::TensorKind::LmHeadPlaneMid4},
-			         {".lo8", bake::TensorKind::LmHeadPlaneLo8}, {".meta", bake::TensorKind::LmHeadMeta}}}) {
-				payloads.push_back({.name = std::format("{}{}", s.name, ext), .kind = k, .rows = 16, .cols = 16, .payload = {}});
+	// A complete logical directory exercises all production dimensions without allocating checkpoint payloads.
+	for (auto const card : {bake::Card::Zero, bake::Card::Host}) {
+		for (auto const ple : {bake::PleFormat::Fp8E4m3, bake::PleFormat::Bf16}) {
+			auto constexpr tier = model::WeightTier::TierB_OfficialFp8;
+			auto constexpr dense = model::DenseFormat::Bf16;
+			auto constexpr drafts = bake::DraftInclusion::CoreOnly;
+			auto const host = card == bake::Card::Host;
+			auto const inventory = host ? bake::expected_baked_host_entries(ple, drafts)
+			                            : bake::expected_baked_card_entries(tier, dense, drafts);
+			auto manifest = bake::ImageManifest{};
+			auto& h = manifest.header;
+			h.tier = tier;
+			h.dense_format = dense;
+			h.card = card;
+			h.kv_format = model::KvFormat::Fp8E4m3;
+			h.ple_format = ple;
+			auto cursor = std::uint64_t{0};
+			for (auto const& e : inventory) {
+				auto const cols = e.kind == bake::TensorKind::LmHeadMeta ? 0U : core::narrow<std::uint32_t>(e.cols);
+				manifest.entries.push_back({.name_hash = e.name_hash, .offset = cursor, .bytes = e.bytes, .kind = e.kind,
+				                            .rows = core::narrow<std::uint32_t>(e.rows), .cols = cols});
+				cursor += (e.bytes + bake::tensor_alignment - 1) / bake::tensor_alignment * bake::tensor_alignment;
 			}
-		} else {
-			payloads.push_back({.name = s.name, .kind = s.target_kind, .rows = 16, .cols = 16, .payload = {}});
+			auto const path = dir / "full.qw4i";
+			ctx.expect(bake_app::check_inventory(path, manifest, drafts).has_value(), "complete production inventory fits");
+			if (host) {
+				h.ple_format = ple == bake::PleFormat::Bf16 ? bake::PleFormat::Fp8E4m3 : bake::PleFormat::Bf16;
+				ctx.expect(!bake_app::check_inventory(path, manifest, drafts), "wrong PLE precision rejected");
+				h.ple_format = ple;
+			} else {
+				ctx.expect(!bake_app::check_inventory(path, manifest, bake::DraftInclusion::WithMtp), "absent MTP refused");
+			}
+			manifest.entries.back().bytes += 1;
+			ctx.expect(!bake_app::check_inventory(path, manifest, drafts), "wrong payload size refused");
+			manifest.entries.pop_back();
+			ctx.expect(!bake_app::check_inventory(path, manifest, drafts), "incomplete directory refused");
 		}
 	}
-	for (auto l = std::size_t{0}; l < model::layers; ++l) {
-		for (auto const proj : std::array<std::string_view, 3>{"gate_proj", "up_proj", "down_proj"}) {
-			auto const base = std::format("model.language_model.layers.{}.mlp.experts.{}", l, proj);
-			payloads.push_back({.name = std::format("{}.weight", base), .kind = bake::TensorKind::Fp8E4m3Block128, .rows = 16, .cols = 32, .payload = {}});
-			payloads.push_back({.name = std::format("{}.weight_scale_inv", base), .kind = bake::TensorKind::Fp32Raw, .rows = 1, .cols = 1, .payload = {}});
-		}
-	}
-
-	auto const full_path = dir / "core_complete.card0.qw4i";
-	if (!ctx.expect(bake_app::write_qw4i_file(full_path, {.tier = model::WeightTier::TierB_OfficialFp8, .dense = model::DenseFormat::Bf16,
-	                                     .kv = model::KvFormat::Fp8E4m3, .ple = bake::PleFormat::Fp8E4m3, .drafts = bake::DraftInclusion::CoreOnly}, bake::Card::Zero, payloads).has_value(),
-	                "write full CoreOnly QW4I")) { return; }
-	auto const auto_res = bake_app::verify_image({.image_path = full_path, .inventory = bake_app::InventoryCheck::Auto});
-	ctx.expect(auto_res.has_value() && auto_res->matched_inventory == bake::DraftInclusion::CoreOnly &&
-	               auto_res->header.kv_format == model::KvFormat::Fp8E4m3 && auto_res->header.ple_format == bake::PleFormat::Fp8E4m3,
-	           "auto inventory matches CoreOnly");
-
-	// Host-domain QW4I verifies cleanly for both FP8 and BF16 PLE and fails closed when header PLE disagrees with tensor kind.
-	auto const make_host_payloads = [](bake::TensorKind ple_kind) {
-		return std::array{
-		    bake::NamedPayload{.name = std::string{bake::host_embed_tokens_name}, .kind = bake::TensorKind::Bf16Raw, .rows = 16, .cols = 16, .payload = {}},
-		    bake::NamedPayload{.name = std::string{bake::host_ple_table_name}, .kind = ple_kind, .rows = 16, .cols = 128, .payload = {}},
-		    bake::NamedPayload{.name = std::string{bake::host_ple_scale_name}, .kind = bake::TensorKind::Fp32Raw, .rows = 1, .cols = 1, .payload = {}},
-		    bake::NamedPayload{.name = std::string{bake::host_df2_pred_codebook_name}, .kind = bake::TensorKind::Bf16Raw, .rows = 16, .cols = 256, .payload = {}},
-		};
-	};
-	for (auto const ple : {bake::PleFormat::Fp8E4m3, bake::PleFormat::Bf16}) {
-		auto const hp = make_host_payloads(ple == bake::PleFormat::Fp8E4m3 ? bake::TensorKind::Fp8Raw : bake::TensorKind::Bf16Raw);
-		auto const p = dir / (ple == bake::PleFormat::Fp8E4m3 ? "fp8.host.qw4i" : "bf16.host.qw4i");
-		ctx.expect(bake_app::write_qw4i_file(p, {.tier = model::WeightTier::TierA_NvFp4, .dense = model::DenseFormat::Int8PerChan,
-	                                     .kv = model::KvFormat::Bf16, .ple = ple, .drafts = bake::DraftInclusion::CoreOnly}, bake::Card::Host, hp).has_value(), "write host QW4I");
-		auto const r = bake_app::verify_image({.image_path = p, .inventory = bake_app::InventoryCheck::Auto});
-		ctx.expect(r.has_value() && r->header.card == bake::Card::Host && r->header.ple_format == ple &&
-		               r->matched_inventory == bake::DraftInclusion::WithMtpAndDflash2,
-		           "host QW4I verifies");
-	}
-	auto const bad_hp = make_host_payloads(bake::TensorKind::Fp8Raw);
-	auto const bad_host_p = dir / "mismatch.host.qw4i";
-	ctx.expect(bake_app::write_qw4i_file(bad_host_p, {.tier = model::WeightTier::TierA_NvFp4, .dense = model::DenseFormat::Int8PerChan,
-	                                     .kv = model::KvFormat::Bf16, .ple = bake::PleFormat::Bf16, .drafts = bake::DraftInclusion::CoreOnly}, bake::Card::Host, bad_hp).has_value(), "write mismatched host");
-	auto const bad_host_r = bake_app::verify_image({.image_path = bad_host_p, .inventory = bake_app::InventoryCheck::Auto});
-	ctx.expect(!bad_host_r.has_value() && bad_host_r.error().failure == bake_app::Failure::InventoryMismatch, "PLE kind mismatch rejected");
-
-	auto const mtp_r = bake_app::verify_image({.image_path = full_path, .inventory = bake_app::InventoryCheck::WithMtp});
-	ctx.expect(!mtp_r.has_value() && mtp_r.error().failure == bake_app::Failure::InventoryMismatch, "CoreOnly rejected for WithMtp");
-
-	payloads.pop_back();
-	auto const inc_p = dir / "core_incomplete.card0.qw4i";
-	ctx.expect(bake_app::write_qw4i_file(inc_p, {.tier = model::WeightTier::TierB_OfficialFp8, .dense = model::DenseFormat::Bf16,
-	                                     .kv = model::KvFormat::Fp8E4m3, .ple = bake::PleFormat::Fp8E4m3, .drafts = bake::DraftInclusion::CoreOnly}, bake::Card::Zero, payloads).has_value(), "write incomplete");
-	auto const inc_r = bake_app::verify_image({.image_path = inc_p, .inventory = bake_app::InventoryCheck::Auto});
-	ctx.expect(!inc_r.has_value() && inc_r.error().failure == bake_app::Failure::InventoryMismatch, "incomplete directory fails closed");
 }
 
 auto hadal_bake_run_fail_closed_cases(t::Context& ctx) -> void {
@@ -418,26 +385,15 @@ auto hadal_tune_bar0_parser_and_sysfs_probe(t::Context& ctx) -> void {
 }
 
 auto hadal_tune_budget_matches_engine_model_and_json_parses(t::Context& ctx) -> void {
-	auto const& b = tune_app::compiled_budget;
-	ctx.expect(b.cards == model::cards && b.sms_per_card == model::sm86_sms && b.card_memory_bytes == model::card_memory_bytes &&
-	               b.vmm_granularity_bytes == model::allocation_granularity && b.slots == model::slots && b.max_positions == model::max_positions &&
-	               b.workspace_bytes == model::workspace_bytes && b.driver_reserve_bytes == model::driver_reserve_bytes &&
-	               b.ple_host_bytes_bf16 == model::ple_host_bytes_bf16 && b.ple_host_bytes_fp8 == model::ple_host_bytes_fp8 &&
-	               b.embed_host_bytes == model::embed_host_bytes && b.min_1gib_hugepages_bf16 == 43 && b.min_1gib_hugepages_fp8 == 23,
-	           "hardware & host hugepage constants match model");
-	auto const expected = std::array<std::pair<std::size_t, tune_app::ContextVerdict>, 4>{{
-	    {model::tier_a_budget.fixed_total, tune_app::ContextVerdict::Fits1M},
-	    {model::tier_a_bf16_dense_budget.fixed_total, tune_app::ContextVerdict::Fits1M},
-	    {model::tier_b_fp8_kv_budget.fixed_total, tune_app::ContextVerdict::Fits1M},
-	    {model::tier_b_bf16_kv_budget.fixed_total, tune_app::ContextVerdict::Below1M},
-	}};
-	for (auto i = std::size_t{0}; i < expected.size(); ++i) {
-		ctx.expect(b.profiles[i].vram.fixed_total == expected[i].first && b.profiles[i].context_1m == expected[i].second, "tier budget matches");
+	auto const txt = tune_app::format_budget_text();
+	auto const body = tune_app::format_budget_json();
+	ctx.expect(txt.contains(std::format("{} x 1 GiB pages", engine::kv::host_snapshot_pages_1g)) &&
+	           txt.contains(std::format("{} x 2 MiB pages", engine::kv::host_aux_pages_2m)), "serving reservations");
+	for (auto const& budget : {model::tier_a_budget, model::tier_a_bf16_dense_budget, model::tier_b_fp8_kv_budget, model::tier_b_bf16_kv_budget}) {
+		ctx.expect(body.contains(std::format(R"("fixed_total_bytes":{})", budget.fixed_total)), "budget matches model");
 	}
-	auto const txt = tune_app::format_budget_text(b);
-	ctx.expect(txt.contains("442.00 MiB") && txt.contains("floor=43 x 1 GiB") && txt.contains("floor=23 x 1 GiB"), "budget text");
 	auto reader = json::Reader<report_json_bounds>::make();
-	ctx.expect(reader.has_value() && json::check_text(*reader, tune_app::format_budget_json(b)).has_value(), "budget JSON valid");
+	ctx.expect(reader.has_value() && json::check_text(*reader, body).has_value(), "budget JSON valid");
 }
 
 auto hadal_tune_check_topology_hugepages_bar0_and_json_report(t::Context& ctx) -> void {
@@ -445,27 +401,20 @@ auto hadal_tune_check_topology_hugepages_bar0_and_json_report(t::Context& ctx) -
 	auto const bar0_ok = base / "bar0_ok";
 	ctx.expect(write_text(bar0_ok / "gpu0" / "gddr6x_temp_c", "68\n") && write_text(bar0_ok / "gpu1" / "gddr6x_temp_c", "71\n"), "bar0");
 
-	// Sysfs hugepage pool parsing via `cli::read_small_text_file`: BF16 pass, FP8 warn, below-floor fail, missing, malformed, oversized.
-	struct HpCase {
-		std::string_view dir; std::optional<std::string_view> nr; std::optional<std::string_view> free_v;
-		std::optional<std::size_t> want_t; std::optional<std::size_t> want_f; tune_app::CheckStatus want_s;
+	auto const large = std::format("{}\n", engine::kv::host_snapshot_pages_1g);
+	auto const small = std::format(" {} \n", engine::kv::host_aux_pages_2m);
+	auto const put = [&](std::filesystem::path const& root, std::string_view big, std::string_view aux) {
+		ctx.expect(write_text(root / "hugepages-1048576kB" / "free_hugepages", big) &&
+		           write_text(root / "hugepages-2048kB" / "free_hugepages", aux), "hugepage fixtures");
+		return tune_app::probe_hugepages(root);
 	};
-	auto const big_hp = std::string(tune_app::max_sysfs_attribute_bytes + 8, '9');
-	for (auto const& c : std::array<HpCase, 6>{{
-	         {.dir = "hp_48", .nr = "48\n", .free_v = " 44 \n", .want_t = 48, .want_f = 44, .want_s = tune_app::CheckStatus::Pass},
-	         {.dir = "hp_24", .nr = "24\n", .free_v = "23\n", .want_t = 24, .want_f = 23, .want_s = tune_app::CheckStatus::Warn},
-	         {.dir = "hp_10", .nr = "10\n", .free_v = "10\n", .want_t = 10, .want_f = 10, .want_s = tune_app::CheckStatus::Fail},
-	         {.dir = "hp_missing", .nr = std::nullopt, .free_v = std::nullopt, .want_t = std::nullopt, .want_f = std::nullopt, .want_s = tune_app::CheckStatus::Warn},
-	         {.dir = "hp_bad", .nr = "abc\n", .free_v = "10\n", .want_t = std::nullopt, .want_f = 10, .want_s = tune_app::CheckStatus::Warn},
-	         {.dir = "hp_big", .nr = big_hp, .free_v = "10\n", .want_t = std::nullopt, .want_f = 10, .want_s = tune_app::CheckStatus::Warn}}}) {
-		auto const d = base / c.dir;
-		if (c.nr) { ctx.expect(write_text(d / "nr_hugepages", *c.nr), "nr_hugepages"); }
-		if (c.free_v) { ctx.expect(write_text(d / "free_hugepages", *c.free_v), "free_hugepages"); }
-		auto const hp = tune_app::probe_hugepages(d);
-		ctx.expect(hp.node0_1gib_total == c.want_t && hp.node0_1gib_free == c.want_f && hp.status == c.want_s, "sysfs hugepages parsed");
+	auto const ready = put(base / "full", large, small);
+	ctx.expect(ready.status == tune_app::CheckStatus::Pass && ready.node0_1gib_free == engine::kv::host_snapshot_pages_1g &&
+	           ready.node0_2mib_free == engine::kv::host_aux_pages_2m, "exact free page counts");
+	for (auto const& bad : {std::string{"0"}, std::string{"abc"}, std::string(tune_app::max_sysfs_attribute_bytes + 1, '9')}) {
+		ctx.expect(put(base / "bad_large", bad, small).status == tune_app::CheckStatus::Fail &&
+		           put(base / "bad_small", large, bad).status == tune_app::CheckStatus::Fail, "both page sizes are mandatory");
 	}
-
-	auto const hp_bf16 = base / "hp_48";
 	auto reader = json::Reader<report_json_bounds>::make();
 	if (!ctx.expect(reader.has_value(), "json::Reader")) { return; }
 
@@ -473,7 +422,7 @@ auto hadal_tune_check_topology_hugepages_bar0_and_json_report(t::Context& ctx) -
 		auto m = dd::Machine{};
 		mutate(m);
 		auto const fake = dd::Fake{std::move(m)};
-		auto const rep = tune_app::run_check_with(fake.driver(), bar0_ok, hp_bf16);
+		auto const rep = tune_app::check_report(tune_app::inspect_driver(fake.driver()), ready, tune_app::probe_bar0(bar0_ok));
 		ctx.expect(fake.nothing_live(), "no leaked handles");
 		verify(rep);
 	};
@@ -498,9 +447,9 @@ auto hadal_tune_check_topology_hugepages_bar0_and_json_report(t::Context& ctx) -
 
 	auto const unavail = core::Result<driver::Driver, driver::DeviceError>{std::unexpected(driver::DeviceError{
 	    .reason = driver::DriverUnavailable{.library = driver::Library::Cuda, .stage = driver::LoadStage::Open, .name = "libcuda.so.1"}})};
-	auto const rep = tune_app::run_check_with(unavail, base / "missing_bar0", base / "hp_24");
+	auto const rep = tune_app::check_report(tune_app::inspect_driver(unavail), tune_app::probe_hugepages(base / "missing"), tune_app::probe_bar0(base / "missing_bar0"));
 	ctx.expect(rep.overall == tune_app::CheckStatus::Fail && rep.driver_check.presence == tune_app::DriverPresence::Unavailable &&
-	               rep.hugepage_check.status == tune_app::CheckStatus::Warn && rep.bar0_check.status == tune_app::CheckStatus::Fail,
+	               rep.hugepage_check.status == tune_app::CheckStatus::Fail && rep.bar0_check.status == tune_app::CheckStatus::Fail,
 	           "DriverUnavailable structured failure");
 	auto const fail_json = tune_app::format_check_json(rep);
 	ctx.expect(json::check_text(*reader, fail_json).has_value() && fail_json.contains(R"("presence":"driver_unavailable")"), "failure JSON valid");

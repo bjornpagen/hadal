@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import std;
-import engine.core;
-import engine.grammar;
 import engine.grammar_support;
 import engine.json;
 import engine.process;
@@ -9,7 +7,6 @@ import engine.testing;
 
 namespace {
 
-namespace grammar = engine::grammar;
 namespace json = engine::json;
 namespace process = engine::process;
 namespace support = engine::grammar_support;
@@ -18,22 +15,13 @@ namespace t = engine::testing;
 using Clock = std::chrono::steady_clock;
 constexpr auto patience = std::chrono::milliseconds{10'000};
 
-enum class TapeMode : std::uint8_t { Omit, Include };
-
-[[nodiscard]] auto expected_tape_b64(std::string_view lark_text, std::string_view input) -> std::optional<std::string> {
-	auto const compiled = grammar::compile_lark(lark_text);
-	auto const tape = compiled ? grammar::extract_derivation_tape(*compiled, input, support::sha256_bytes(lark_text)) : std::nullopt;
-	return tape ? std::optional{grammar::base64_encode(*tape)} : std::nullopt;
-}
-
-[[nodiscard]] auto make_request(std::string_view lark_text, std::span<std::string_view const> inputs, TapeMode tape) -> std::string {
-	return json::encode([lark_text, inputs, tape](auto& out) {
-		json::write_object(out, [lark_text, inputs, tape]<class O>(json::Members<O>& m) {
+[[nodiscard]] auto make_request(std::string_view lark_text, std::span<std::string_view const> inputs) -> std::string {
+	return json::encode([lark_text, inputs](auto& out) {
+		json::write_object(out, [lark_text, inputs]<class O>(json::Members<O>& m) {
 			m.string("lark", lark_text);
 			m.array("inputs", [inputs](json::Elements<O>& list) {
 				for (auto const input : inputs) { list.string(input); }
 			});
-			m.boolean("tape", tape == TapeMode::Include);
 		});
 	});
 }
@@ -65,20 +53,23 @@ auto ndjson_batch_protocol_end_to_end(t::Context& ctx) -> void {
 	auto const fifty_a = std::string(50, 'a');
 
 	auto const requests = std::vector<std::string>{
-	    make_request(arith, std::array<std::string_view, 2>{"1+23", "1+"}, TapeMode::Include),
-	    make_request(rollback, std::array<std::string_view, 2>{"12.foo", "12.34"}, TapeMode::Include),
-	    make_request(leo, std::array<std::string_view, 2>{long_a, "b"}, TapeMode::Omit),
-	    make_request(leo, std::array<std::string_view, 1>{fifty_a}, TapeMode::Include),
-	    make_request(ambig, std::array<std::string_view, 1>{"1+2+3"}, TapeMode::Include),
-	    make_request("root: \"a\"\n", std::array<std::string_view, 1>{"a"}, TapeMode::Include),
-	    make_request("start: /a(?=b)/\n", std::array<std::string_view, 1>{"a"}, TapeMode::Omit),
+	    make_request(arith, std::array<std::string_view, 2>{"1+23", "1+"}),
+	    make_request(rollback, std::array<std::string_view, 2>{"12.foo", "12.34"}),
+	    make_request(leo, std::array<std::string_view, 2>{long_a, "b"}),
+	    make_request(leo, std::array<std::string_view, 1>{fifty_a}),
+	    make_request(ambig, std::array<std::string_view, 1>{"1+2+3"}),
+	    make_request("root: \"a\"\n", std::array<std::string_view, 1>{"a"}),
+	    make_request("start: /a(?=b)/\n", std::array<std::string_view, 1>{"a"}),
+	    std::format(R"({{"typecomb_hex":"{}","inputs":["","aa","aabb","abx","abxx","ab","ab","a",""]}})", support::balanced_hex),
+	    R"({"typecomb_hex":"54434231","inputs":[]})",
+	    R"({"typecomb_hex":"00","lark":"start","inputs":[]})",
+	    R"({"lark":"start: \"猫\"","inputs_hex":["e7","e78c","e78cab","e700"]})",
 	};
 	auto const lines = run_oracle(requests);
 	if (!lines) { ctx.fail("oracle process failed"); return; }
 	if (!ctx.expect_eq(lines->size(), requests.size())) { return; }
 
-	struct EntryCheck { bool accepted; std::optional<std::string> tape; };
-	auto const check_compiled = [&](std::size_t line_idx, std::string_view lark_text, std::span<EntryCheck const> expected) {
+	auto const check_compiled = [&](std::size_t line_idx, std::string_view lark_text, std::span<bool const> expected) {
 		auto const doc = support::parse_json((*lines)[line_idx]);
 		if (!ctx.expect(doc.has_value(), "valid JSON") || !doc) { return; }
 		ctx.expect_eq(doc->bool_at("compiled"), std::optional<bool>{true});
@@ -87,22 +78,29 @@ auto ndjson_batch_protocol_end_to_end(t::Context& ctx) -> void {
 		if (!ctx.expect(results.has_value(), "results array") || !results || !ctx.expect_eq(results->size(), expected.size())) { return; }
 		for (auto const [i, want] : std::views::enumerate(expected)) {
 			auto const& item = (*results)[static_cast<std::size_t>(i)];
-			ctx.expect_eq(item.bool_at("accepted"), std::optional<bool>{want.accepted});
-			auto const got_tape = item.string_at("tapeBase64");
-			if (want.tape) {
-				ctx.expect_eq(got_tape, std::optional<std::string_view>{*want.tape});
-			} else {
-				ctx.expect(!got_tape.has_value(), "omits tapeBase64");
+			ctx.expect_eq(item.bool_at("accepted"), std::optional<bool>{want});
+			auto const next = item.array_at("next");
+			if (ctx.expect(next.has_value(), "legal next bytes") && next) {
+				auto const eos = std::ranges::any_of(*next, [](auto const& elem) {
+					return elem.int_at({}) == support::byte_end;
+				});
+				ctx.expect_eq(eos, want);
 			}
 		}
 	};
-	check_compiled(0, arith, std::array<EntryCheck, 2>{{{.accepted = true, .tape = expected_tape_b64(arith, "1+23")}, {.accepted = false, .tape = std::nullopt}}});
-	check_compiled(1, rollback, std::array<EntryCheck, 2>{{{.accepted = true, .tape = expected_tape_b64(rollback, "12.foo")}, {.accepted = true, .tape = expected_tape_b64(rollback, "12.34")}}});
-	check_compiled(2, leo, std::array<EntryCheck, 2>{{{.accepted = true, .tape = std::nullopt}, {.accepted = false, .tape = std::nullopt}}});
-	check_compiled(3, leo, std::array<EntryCheck, 1>{{{.accepted = true, .tape = expected_tape_b64(leo, fifty_a)}}});
-	check_compiled(4, ambig, std::array<EntryCheck, 1>{{{.accepted = true, .tape = expected_tape_b64(ambig, "1+2+3")}}});
+	check_compiled(0, arith, std::array{true, false});
+	check_compiled(1, rollback, std::array{true, true});
+	check_compiled(2, leo, std::array{true, false});
+	check_compiled(3, leo, std::array{true});
+	check_compiled(4, ambig, std::array{true});
 
-	for (auto const& [idx, code] : std::to_array<std::pair<std::size_t, std::string_view>>({{5, "lark_no_start"}, {6, "regex_lookaround"}})) {
+	check_compiled(7, support::unhex(support::balanced_hex), std::array{true, false, true, false, false, true, true, false, true});
+	check_compiled(10, R"(start: "猫")", std::array{false, false, true, false});
+	if (auto const doc = support::parse_json((*lines)[10]); doc) {
+		ctx.expect_eq(doc->int_at({"results", 0UZ, "next", 0UZ}), std::optional<std::int64_t>{0x8c});
+		ctx.expect_eq(doc->int_at({"results", 1UZ, "next", 0UZ}), std::optional<std::int64_t>{0xab});
+	}
+	for (auto const& [idx, code] : std::to_array<std::pair<std::size_t, std::string_view>>({{5, "lark_no_start"}, {6, "regex_lookaround"}, {8, "typecomb_invalid"}, {9, "invalid_request"}})) {
 		if (auto const doc = support::parse_json((*lines)[idx]); ctx.expect(doc.has_value(), "refusal valid JSON") && doc) {
 			ctx.expect_eq(doc->bool_at("compiled"), std::optional<bool>{false});
 			ctx.expect_eq(doc->string_at("code"), std::optional<std::string_view>{code});

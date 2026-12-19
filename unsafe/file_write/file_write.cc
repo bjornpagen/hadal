@@ -24,8 +24,21 @@ export enum class Failure : std::uint8_t {
 	NoSpace,
 	Exhausted,
 	IsDirectory,
+	Exists,
 	Io,
 };
+
+constexpr auto write_failure_names = core::EnumMap<Failure, 7>{{{
+    {"destination parent directory does not exist", Failure::NotFound},
+    {"permission denied writing destination", Failure::Permission},
+    {"no space left on device", Failure::NoSpace},
+    {"process descriptor limit exhausted", Failure::Exhausted},
+    {"destination path is an existing directory", Failure::IsDirectory},
+    {"destination already exists", Failure::Exists},
+    {"filesystem I/O error", Failure::Io},
+}}};
+static_assert(write_failure_names.valid_unique());
+export [[nodiscard]] constexpr auto describe(Failure f) -> std::string_view { return write_failure_names.name(f); }
 
 export struct [[nodiscard]] WriteError {
 	Failure failure;
@@ -38,6 +51,7 @@ export struct [[nodiscard]] WriteError {
 		case Failure::NotFound:
 		case Failure::Permission:
 		case Failure::IsDirectory:
+		case Failure::Exists:
 		case Failure::Io:
 			return core::Retry::Permanent;
 		}
@@ -62,6 +76,8 @@ export struct [[nodiscard]] WriteError {
 	case EMFILE:
 	case ENFILE:
 		return Failure::Exhausted;
+	case EEXIST:
+		return Failure::Exists;
 	case EISDIR:
 		return Failure::IsDirectory;
 	default:
@@ -154,6 +170,18 @@ public:
 			offset += count;
 		}
 		return {};
+	}
+
+	/** Linking the complete, adjacent inode makes a fresh destination a single atomic filesystem decision. */
+	[[nodiscard]] auto install() && -> core::Result<void, WriteError> {
+		core::invariant(fd_.valid());
+		if (::fsync(fd_.get()) != 0 || ::link(temporary_.c_str(), destination_.c_str()) != 0) {
+			auto const error = errno;
+			discard();
+			return fail(error);
+		}
+		discard();
+		return sync_directory(destination_.has_parent_path() ? destination_.parent_path() : std::filesystem::path{"."});
 	}
 
 	/** Flushes, atomically renames over `destination`, and syncs its parent directory. */

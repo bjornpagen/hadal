@@ -30,6 +30,22 @@ export [[nodiscard]] auto byte_vocabulary() -> grammar::Vocabulary {
 	return grammar::Vocabulary::make(tokens, std::array{grammar::EndToken{.token = byte_end, .row = byte_end}}, byte_layout);
 }
 
+// Independent TCB1 vector for S → ε | a S b. The two bitsets select ASCII 97 and 98.
+export inline constexpr std::string_view balanced_hex =
+    "54434231" "01000000" "02000000" "03000000" "02000000"
+    "02000000" "00000000" "03000000"
+    "00000080" "00000000" "01000080"
+    "0000000000000000000000000200000000000000000000000000000000000000"
+    "0000000000000000000000000400000000000000000000000000000000000000";
+
+export [[nodiscard]] auto unhex(std::string_view text) -> std::string {
+	auto out = std::string{};
+	for (auto i = 0UZ; i < text.size(); i += 2) {
+		out.push_back(std::bit_cast<char>(core::parse_hex<std::uint8_t>(text.substr(i, 2)).value()));
+	}
+	return out;
+}
+
 export enum class Verdict : std::uint8_t { Accepted, Prefix, Refused };
 
 export [[nodiscard]] auto judge(grammar::Grammar grammar, grammar::Vocabulary const& bytes, std::string_view text) -> Verdict {
@@ -77,48 +93,9 @@ export template<class T>
 	return true;
 }
 
-export [[nodiscard]] auto sha256_bytes(std::string_view text) -> std::array<std::uint8_t, 32> {
-	auto const digest = sha256::digest(text);
-	auto out = std::array<std::uint8_t, 32>{};
-	std::ranges::transform(digest.bytes, out.begin(), [](std::byte b) { return std::to_integer<std::uint8_t>(b); });
-	return out;
-}
-
 export [[nodiscard]] auto sha256_hex(std::string_view text) -> std::string {
 	auto const chars = sha256::hex(sha256::digest(text).bytes);
 	return std::string{chars.data(), chars.size()};
-}
-
-export struct DecodedEvent {
-	std::uint32_t tag; std::uint32_t id; std::uint32_t branch; std::uint32_t start; std::uint32_t end;
-	[[nodiscard]] constexpr auto operator==(DecodedEvent const&) const -> bool = default;
-};
-
-export struct DecodedTape {
-	std::uint32_t flags; std::array<std::uint8_t, 32> sha256; std::vector<DecodedEvent> events; std::string text;
-};
-
-export [[nodiscard]] auto decode_tape(std::span<std::uint8_t const> bytes) -> std::optional<DecodedTape> {
-	if (bytes.size() < grammar::tape_header_bytes || !std::ranges::equal(bytes.first(4), grammar::tape_magic)) { return std::nullopt; }
-	auto const u32 = [bytes](std::size_t off) {
-		return std::uint32_t{bytes[off]} | (std::uint32_t{bytes[off + 1]} << 8U) | (std::uint32_t{bytes[off + 2]} << 16U) |
-		       (std::uint32_t{bytes[off + 3]} << 24U);
-	};
-	auto const count = u32(40);
-	auto const text_len = u32(44);
-	auto const events_end = grammar::tape_header_bytes + (std::size_t{count} * grammar::tape_record_bytes);
-	if (bytes.size() != events_end + std::size_t{text_len}) { return std::nullopt; }
-	auto out = DecodedTape{.flags = u32(4), .sha256 = {}, .events = {}, .text = {}};
-	std::ranges::copy(bytes.subspan(8, 32), out.sha256.begin());
-	out.events.reserve(count);
-	for (auto index = std::size_t{0}; index < count; ++index) {
-		auto const base = grammar::tape_header_bytes + (index * grammar::tape_record_bytes);
-		auto const w0 = u32(base);
-		out.events.push_back({.tag = w0 >> 31U, .id = w0 & 0x7fff'ffffU, .branch = u32(base + 4), .start = u32(base + 8), .end = u32(base + 12)});
-	}
-	out.text.reserve(text_len);
-	for (auto const byte : bytes.subspan(events_end, text_len)) { out.text.push_back(std::bit_cast<char>(byte)); }
-	return out;
 }
 
 export using Json = json_model::Model;
@@ -292,7 +269,7 @@ export [[nodiscard]] auto validates(Json const& root, Json const& schema, Json c
 }
 
 export struct Walker { std::vector<std::string> bytes; std::vector<bool> closer; std::vector<bool> structural; };
-export struct Walk { std::string text; bool ended; std::size_t tokens; std::vector<std::chrono::nanoseconds> masks; };
+export struct Walk { std::string text; bool ended; std::vector<tokenizer::Id> tokens; std::vector<std::chrono::nanoseconds> masks; };
 
 export [[nodiscard]] auto make_walker(engine::tokenizer::Tokenizer const& tokenizer) -> Walker {
 	auto walker = Walker{.bytes = {}, .closer = {}, .structural = {}};
@@ -309,13 +286,13 @@ export [[nodiscard]] auto make_walker(engine::tokenizer::Tokenizer const& tokeni
 }
 
 inline constexpr auto finishers = std::to_array<std::string_view>(
-    {"\n</parameter>\n", "</function>\n</tool_call>", "</think>", "<tool_call>", "\"", "}", "]", "1", "0", "a", ":", "\n"});
+    {"\n</parameter>\n", "</function>\n", "\"", "}", "]", "1", "0", "a", ":", "\n"});
 
 export [[nodiscard]] auto walk(grammar::Grammar const& compiled, grammar::Vocabulary const& vocabulary, Walker const& walker,
                                std::uint64_t seed, std::size_t explore, std::size_t limit) -> std::optional<Walk> {
 	auto random = engine::testing::generator(seed);
 	auto matcher = grammar::Matcher::make(compiled, grammar::engine_layout);
-	auto out = Walk{.text = {}, .ended = false, .tokens = 0, .masks = {}};
+	auto out = Walk{.text = {}, .ended = false, .tokens = {}, .masks = {}};
 	auto const chance = [&random](double p) { return std::bernoulli_distribution{p}(random); };
 	auto const byte_token = [&walker](char byte) {
 		return static_cast<grammar::Token>(std::ranges::find(walker.bytes, std::string(1, byte)) - walker.bytes.begin());
@@ -331,7 +308,8 @@ export [[nodiscard]] auto walk(grammar::Grammar const& compiled, grammar::Vocabu
 		auto ends = std::vector<grammar::Token>{};
 		for (auto const [index, word] : std::views::enumerate(mask->tokens)) {
 			for (auto bits = word; bits != 0; bits &= bits - 1) {
-				auto const token = static_cast<grammar::Token>((static_cast<std::size_t>(index) * 64) + static_cast<std::size_t>(std::countr_zero(bits)));
+				constexpr auto width = std::numeric_limits<decltype(bits)>::digits;
+				auto const token = core::narrow<grammar::Token>(index * width + std::countr_zero(bits));
 				if (vocabulary.ends_with(token)) { ends.push_back(token); continue; }
 				allowed.push_back(token);
 				if (walker.closer[token]) { closers.push_back(token); }
@@ -349,7 +327,17 @@ export [[nodiscard]] auto walk(grammar::Grammar const& compiled, grammar::Vocabu
 			return out;
 		}
 		if (finishing) {
-			// Fresh shuffle each step: in free text every finisher is accepted and a fixed first one would loop.
+			// A printed marker never ends reasoning or opens a call. Use the model's actual control ID.
+			constexpr auto boundaries = std::to_array<tokenizer::Added>({tokenizer::Added::think_end, tokenizer::Added::tool_call, tokenizer::Added::tool_call_end});
+			auto const control = std::ranges::find_if(boundaries, [&](auto marker) { return mask->allows(tokenizer::id(marker)); });
+			if (control != boundaries.end()) {
+				auto const token = tokenizer::id(*control);
+				if (!matcher.advance(vocabulary, token)) { return std::nullopt; }
+				out.tokens.push_back(token);
+				out.text.append(walker.bytes[token]);
+				continue;
+			}
+			// A fixed order can keep choosing a legal first byte forever.
 			auto order = std::vector<std::string_view>{finishers.begin(), finishers.end()};
 			std::ranges::shuffle(order, random);
 			auto const written = std::ranges::find_if(order, [&](std::string_view text) {
@@ -358,14 +346,18 @@ export [[nodiscard]] auto walk(grammar::Grammar const& compiled, grammar::Vocabu
 				}
 				return true;
 			});
-			if (written != order.end()) { out.text.append(*written); out.tokens += written->size(); continue; }
+			if (written != order.end()) {
+				out.text.append(*written);
+				std::ranges::transform(*written, std::back_inserter(out.tokens), byte_token);
+				continue;
+			}
 		}
 		auto const forced = allowed.size() <= 64 && (finishing || allowed.size() <= 16);
 		auto const chosen = !forced && !closers.empty() && chance(finishing ? 0.5 : 0.15) ? pick(closers)
 		                  : !forced && !structural.empty() && chance(finishing ? 0.9 : 0.5) ? pick(structural)
 		                                                                                    : pick(allowed);
 		if (!matcher.advance(vocabulary, chosen)) { std::println("  a masked token was refused"); return std::nullopt; }
-		++out.tokens;
+		out.tokens.push_back(chosen);
 		out.text.append(walker.bytes[chosen]);
 	}
 	return out;

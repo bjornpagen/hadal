@@ -122,16 +122,40 @@ auto swarm(t::Context& ctx, std::uint64_t first, Count runs, Count ops, Scale sc
 		if (checked.failure()) { ctx.fail(std::format("seed {}: {}", seed, *checked.failure())); held = false; }
 		total += checked.reached();
 	}
+	// Random churn can leave a free page at every insertion. Also drive the exact last-page boundary
+	// whenever this workload can fill the pool while keeping one requester waiting.
+	auto const pages = scale.longest / G.block_tokens;
+	if (pages * (model::slots - 1) >= G.pool_blocks) {
+		auto rng = t::generator(first);
+		auto checked = World<G>{};
+		auto free = G.pool_blocks;
+		for (auto slot = Count{0}; free > 0; ++slot) {
+			auto const count = std::min(pages, free);
+			auto const length = count * G.block_tokens;
+			ctx.expect(checked.open(slot, random_tokens(rng, length), {}, OpenMode::VramOnly) == 0 &&
+			               checked.prefill(slot, length) == world::Progress::Read, "every pressure page belongs to a live reader");
+			free -= count;
+		}
+		constexpr auto waiting = model::slots - 1;
+		ctx.expect(checked.open(waiting, random_tokens(rng, 1), {}, OpenMode::VramOnly) == 0 &&
+		               checked.prefill(waiting, 1) == world::Progress::Stalled, "no reader can steal a live page");
+		checked.close(0);
+		ctx.expect(checked.reached().direct_host == 1 && checked.prefill(waiting, 1) == world::Progress::Read,
+		           "direct parking releases the reader's pages and unblocks prefill");
+		checked.finish();
+		if (checked.failure()) { ctx.fail(*checked.failure()); held = false; }
+		total += checked.reached();
+	}
 	ctx.expect(held && wanted(total),
-	           std::format("prefix search passed (hits={}, tail_hits={}, waits={}, saved={}, present={}, refused={}, evicted={}, stalls={})",
-	                       total.hits, total.tail_hits, total.waits, total.saved, total.present, total.refused, total.evicted, total.stalls));
+	           std::format("prefix search passed (hits={}, tail_hits={}, waits={}, saved={}, present={}, direct_host={}, evicted={}, stalls={})",
+	                       total.hits, total.tail_hits, total.waits, total.saved, total.present, total.direct_host, total.evicted, total.stalls));
 }
 
 [[nodiscard]] auto everything(world::Reached const& r) -> bool {
-	return r.hits > 0 && r.tail_hits > 0 && r.waits > 0 && r.saved > 0 && r.present > 0 && r.refused > 0 && r.evicted > 0 && r.stalls > 0;
+	return r.hits > 0 && r.tail_hits > 0 && r.waits > 0 && r.saved > 0 && r.present > 0 && r.direct_host > 0 && r.evicted > 0 && r.stalls > 0;
 }
 [[nodiscard]] auto everything_but_tails(world::Reached const& r) -> bool {
-	return r.hits > 0 && r.waits > 0 && r.saved > 0 && r.present > 0 && r.refused > 0 && r.evicted > 0 && r.stalls > 0;
+	return r.hits > 0 && r.waits > 0 && r.saved > 0 && r.present > 0 && r.direct_host > 0 && r.evicted > 0 && r.stalls > 0;
 }
 [[nodiscard]] auto sharing(world::Reached const& r) -> bool {
 	return r.hits > 0 && r.tail_hits > 0 && r.waits > 0 && r.saved > 0 && r.present > 0 && r.evicted > 0;

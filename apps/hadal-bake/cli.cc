@@ -67,19 +67,10 @@ constexpr auto safetensors_failure_names = core::EnumMap<safetensors::Failure, 1
     {"safetensors data ranges do not tile the data section", safetensors::Failure::Untiled},
     {"malformed safetensors __metadata__ object", safetensors::Failure::MalformedMetadata},
 }}};
-constexpr auto write_failure_names = core::EnumMap<file_write::Failure, 6>{{{
-    {"destination parent directory does not exist", file_write::Failure::NotFound},
-    {"permission denied writing destination", file_write::Failure::Permission},
-    {"no space left on device", file_write::Failure::NoSpace},
-    {"process descriptor limit exhausted", file_write::Failure::Exhausted},
-    {"destination path is an existing directory", file_write::Failure::IsDirectory},
-    {"filesystem I/O error", file_write::Failure::Io},
-}}};
-static_assert(bake_failure_names.valid_unique() && safetensors_failure_names.valid_unique() && write_failure_names.valid_unique());
+static_assert(bake_failure_names.valid_unique() && safetensors_failure_names.valid_unique());
 
 export [[nodiscard]] constexpr auto describe_bake_failure(bake::Failure f) -> std::string_view { return bake_failure_names.name(f); }
 export [[nodiscard]] constexpr auto describe_safetensors_failure(safetensors::Failure f) -> std::string_view { return safetensors_failure_names.name(f); }
-export [[nodiscard]] constexpr auto describe_write_failure(file_write::Failure f) -> std::string_view { return write_failure_names.name(f); }
 
 export [[nodiscard]] auto from_file_error(std::filesystem::path const& path, file::FileError err) -> Error {
 	return {.failure = err.retry() == core::Retry::Transient ? Failure::FileReadTransient : Failure::FileReadFailed,
@@ -87,7 +78,7 @@ export [[nodiscard]] auto from_file_error(std::filesystem::path const& path, fil
 }
 export [[nodiscard]] auto from_write_error(std::filesystem::path const& path, file_write::WriteError err) -> Error {
 	return {.failure = err.retry() == core::Retry::Transient ? Failure::FileWriteTransient : Failure::FileWriteFailed,
-	        .detail = std::format("'{}': {}", path.string(), describe_write_failure(err.failure))};
+	        .detail = std::format("'{}': {}", path.string(), file_write::describe(err.failure))};
 }
 
 export enum class BakeCommand : std::uint8_t { Plan, Bake, Verify };
@@ -315,7 +306,7 @@ export [[nodiscard]] auto format_help() -> std::string {
 	    "  --input <dir>                 HF Qwen4-35B-A3B safetensors checkpoint directory.\n"
 	    "  --dflash2-dir <dir>           Optional RadixArk DFlash2 safetensors directory.\n"
 	    "  --ple-from <dir>              Optional checkpoint dir supplying PLE shards (defaults --ple to bf16).\n"
-	    "  --output <path.qw4i>          Output stem (<stem>.card0.qw4i, .card1.qw4i, .host.qw4i).\n"
+	    "  --output <path.qw4i>          Fresh output stem for .card0, .card1, .host and .bundle QW4I files.\n"
 	    "  --card <0|1|both>             Target TP2 GPU rank(s) emitted alongside .host.qw4i (default: both).\n"
 	    "  --threads <n>                 Worker threads in [1, {2}] (default: {3}).\n"
 	    "  --image <path.qw4i>           Baked \"QW4I\" image file to verify.\n"

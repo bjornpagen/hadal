@@ -21,15 +21,14 @@ export using kv_fake::chain_of;
 
 export enum class Phase : std::uint8_t { Free, Reading, Generating };
 export enum class OpenMode : std::uint8_t { VramOnly, PromoteHost };
-enum class Afterwards : std::uint8_t { Stays, Leaves };
 export enum class Progress : std::uint8_t { Advanced, Read, Stalled };
 
 export struct Reached {
-	Count hits; Count tail_hits; Count waits; Count saved; Count present; Count refused; Count evicted; Count stalls;
+	Count hits; Count tail_hits; Count waits; Count saved; Count present; Count direct_host; Count evicted; Count stalls;
 
 	constexpr auto operator+=(Reached const& r) -> Reached& {
 		hits += r.hits; tail_hits += r.tail_hits; waits += r.waits; saved += r.saved;
-		present += r.present; refused += r.refused; evicted += r.evicted; stalls += r.stalls;
+		present += r.present; direct_host += r.direct_host; evicted += r.evicted; stalls += r.stalls;
 		return *this;
 	}
 };
@@ -93,11 +92,16 @@ public:
 			std::ignore = evicted();
 			if (restored) {
 				auto const h_it = std::ranges::find_if(
-				    host_cached_, [&](Cached const& h) { return h.tokens.size() == *restored && starts_with(prompt, h.tokens); });
+				    host_cached_, [&](Parked const& h) { return h.tokens.size() == *restored && starts_with(prompt, h.tokens); });
 				core::invariant(h_it != host_cached_.end());
 				seq = h_it->tokens;
-				cached_.push_back({.tokens = seq, .mark = h_it->mark, .stamp = ++clock_});
-				host_cached_.erase(h_it);
+				auto blocks = kv_fake::table_of(*pool_, slot);
+				if (fits_snapshot(blocks)) {
+					cached_.push_back({.tokens = seq, .mark = h_it->mark, .stamp = ++clock_, .blocks = std::move(blocks)});
+					host_cached_.erase(h_it);
+				} else {
+					h_it->stamp = ++host_clock_;
+				}
 			} else {
 				match = cache_->lookup(prompt);
 			}
@@ -126,7 +130,7 @@ public:
 		auto& grown = *live_[index];
 		if (!grown.ahead.empty() && grown.ahead.front().position == stop) {
 			auto const kind = grown.ahead.front().kind;
-			insert(index, kind, Afterwards::Stays,
+			insert(index, kind,
 			       [&] { return cache_->insert(*device_, *pool_, Slot::at(index), grown.sequence, prefix::Mark{kind}); });
 		}
 		check();
@@ -147,7 +151,7 @@ public:
 		core::invariant(live_[index].has_value());
 		auto const seq = live_[index]->sequence;
 		if (seq.empty()) { return abandon(index); }
-		insert(index, prefix::SequenceEnd{}, Afterwards::Leaves, [&] { return cache_->close(*device_, *pool_, Slot::at(index), seq); });
+		insert(index, prefix::SequenceEnd{}, [&] { return cache_->close(*device_, *pool_, Slot::at(index), seq); });
 		live_[index].reset();
 		history_.push_back(seq);
 		check();
@@ -180,7 +184,8 @@ public:
 
 private:
 	struct Live { std::vector<Token> sequence; std::vector<Token> prompt; std::vector<prefix::Point> ahead; };
-	struct Cached { std::vector<Token> tokens; prefix::Mark mark; std::uint64_t stamp; };
+	struct Cached { std::vector<Token> tokens; prefix::Mark mark; std::uint64_t stamp; std::vector<BlockHandle> blocks; };
+	struct Parked { std::vector<Token> tokens; prefix::Mark mark; std::uint64_t stamp; };
 
 	auto expect(bool holds, std::string_view what) -> void { if (!holds && !failure_) { failure_ = std::string{what}; } }
 	[[nodiscard]] auto state_of(std::span<Token const> tokens) const -> kv::SnapshotState {
@@ -253,13 +258,27 @@ private:
 		std::ranges::sort(order);
 		expect(removed == order, "eviction takes leaves, oldest first");
 		std::erase_if(cached_, [&](Cached const& e) { return std::ranges::binary_search(removed, e.tokens); });
-		for (auto const& v : parked) {
-			std::erase_if(host_cached_, [&](Cached const& h) { return std::ranges::equal(h.tokens, v.tokens); });
-			if (host_cached_.size() == G.host_slab_capacity) { host_cached_.erase(std::ranges::min_element(host_cached_, {}, &Cached::stamp)); }
-			host_cached_.push_back({.tokens = v.tokens, .mark = v.mark, .stamp = ++host_clock_});
-		}
+		for (auto const& v : parked) { park(v.tokens, v.mark); }
 		reached_.evicted += removed.size();
 		return removed.size();
+	}
+
+	auto park(std::vector<Token> const& seq, prefix::Mark mark) -> void {
+		if (host_cached_.size() == G.host_slab_capacity) { host_cached_.erase(std::ranges::min_element(host_cached_, {}, &Parked::stamp)); }
+		host_cached_.push_back({.tokens = seq, .mark = mark, .stamp = ++host_clock_});
+	}
+
+	// Close releases its slot after attempting the save. Count those pages at the instant of the decision.
+	[[nodiscard]] auto fits_snapshot(std::span<BlockHandle const> candidate) const -> bool {
+		auto owned = std::set<std::uint64_t>{};
+		for (auto const block : candidate) { owned.insert(block.bits); }
+		for (auto const& saved : cached_) {
+			for (auto const block : saved.blocks) { owned.insert(block.bits); }
+		}
+		for (auto i = Count{0}; i < model::slots; ++i) {
+			for (auto const block : kv_fake::table_of(*pool_, Slot::at(i))) { owned.insert(block.bits); }
+		}
+		return cached_.size() < G.snapshot_capacity && owned.size() + (cached_.size() + 1) * G.snapshot_blocks <= G.pool_blocks;
 	}
 
 	[[nodiscard]] auto make_room(Count free) -> prefix::Evicted {
@@ -272,36 +291,32 @@ private:
 		return done;
 	}
 
-	[[nodiscard]] auto snapshot_would_be_refused() const -> std::optional<kv::SnapshotShortage> {
-		if (pool_->snapshots() == G.snapshot_capacity) { return kv::SnapshotShortage::Capacity; }
-		return pool_->free_blocks() < G.snapshot_blocks ? std::optional{kv::SnapshotShortage::Blocks} : std::nullopt;
-	}
-
 	template<class Call>
-	auto insert(Count index, prefix::Mark mark, Afterwards afterwards, Call call) -> void {
+	auto insert(Count index, prefix::Mark mark, Call call) -> void {
 		auto const seq = live_[index]->sequence;
+		auto blocks = kv_fake::table_of(*pool_, Slot::at(index));
 		auto const present = find_cached(seq);
-		auto const refused_before = snapshot_would_be_refused();
+		auto const room_before = fits_snapshot(blocks);
 		auto const done = call();
 		auto const removed = evicted();
 		std::erase_if(live_[index]->ahead, [&](prefix::Point const& p) { return p.position <= seq.size(); });
-		if (!done) {
-			reached_.refused += 1;
-			expect(!present && candidates(cached_).empty() &&
-			           (done.error().shortage == kv::SnapshotShortage::Capacity) == (pool_->snapshots() == G.snapshot_capacity) &&
-			           (afterwards == Afterwards::Leaves || snapshot_would_be_refused() == done.error().shortage),
-			       "insertion refused iff nothing evictable and shortage matches");
-			return;
-		}
+		static_assert(G.snapshot_blocks + G.table_blocks <= kv::host_dma_blocks);
+		if (!done) { return expect(false, "even a full VRAM pool can park one checkpoint directly on the host"); }
 		if (*done == prefix::Insertion::Present) {
 			reached_.present += 1;
 			expect(present && removed == 0, "present sequence reused without eviction");
 			cached_[present.value()].stamp = ++clock_;
 		} else {
-			reached_.saved += 1;
-			expect(!present && (removed == 0 || refused_before.has_value()), "new sequence saved, evicting only on shortage");
-			std::erase_if(host_cached_, [&](Cached const& h) { return std::ranges::equal(h.tokens, seq); });
-			cached_.push_back({.tokens = seq, .mark = mark, .stamp = ++clock_});
+			expect(!present && (removed == 0 || !room_before), "new sequence saved, evicting only on shortage");
+			std::erase_if(host_cached_, [&](Parked const& h) { return h.tokens == seq; });
+			if (fits_snapshot(blocks)) {
+				++reached_.saved;
+				cached_.push_back({.tokens = seq, .mark = mark, .stamp = ++clock_, .blocks = std::move(blocks)});
+			} else {
+				expect(candidates(cached_).empty(), "direct host save only after exhausting evictable snapshots");
+				++reached_.direct_host;
+				park(seq, mark);
+			}
 		}
 	}
 
@@ -328,21 +343,22 @@ private:
 		auto const host_views = cache_->host_entries();
 		expect(entries.size() == cached_.size() && host_views.size() == host_cached_.size(), "VRAM and HostSlab counts match");
 		for (auto const& hv : host_views) {
-			expect(std::ranges::any_of(host_cached_, [&](Cached const& hc) { return std::ranges::equal(hc.tokens, hv.tokens) && hc.mark == hv.mark; }) &&
+			expect(std::ranges::any_of(host_cached_, [&](Parked const& hc) { return hc.tokens == hv.tokens && hc.mark == hv.mark && hc.stamp == hv.stamp; }) &&
 			           hv.state == state_of(hv.tokens),
 			       "HostSlab entry matches reference and 4-state metadata");
 		}
-		auto nodes = std::map<std::vector<Token>, std::uint64_t>{};
+		auto nodes = std::set<std::vector<Token>>{};
 		auto holders = std::map<std::uint64_t, kv::References>{};
 		for (auto const& e : entries) {
 			auto const at = find_cached(e.tokens);
-			expect(at.has_value() && e.mark == cached_[*at].mark, "entry matches reference");
+			expect(at.has_value() && e.mark == cached_[*at].mark && e.blocks == cached_[*at].blocks, "snapshot retains its exact original pages");
 			if (e.blocks.size() != model::divide_up(e.tokens.size(), G.block_tokens)) { return expect(false, "entry blocks cover sequence"); }
 			for (auto const [block, handle] : std::views::enumerate(e.blocks)) {
 				auto const last = std::min(e.tokens.size(), (core::narrow<Count>(block) + 1) * G.block_tokens);
-				auto const [node, fresh] = nodes.emplace(kv_fake::subvec<Token>(e.tokens, 0, last), handle.bits);
-				expect(node->second == handle.bits && pool_->references(handle).has_value(), "one live block per prefix node");
-				holders[handle.bits].held += fresh ? 1 : 0;
+				// Equal token paths can have distinct execution histories. Each snapshot owns each page it saved.
+				nodes.insert(kv_fake::subvec<Token>(e.tokens, 0, last));
+				expect(pool_->references(handle).has_value(), "every cached page is live");
+				++holders[handle.bits].held;
 			}
 			expect(device_->reads_chain(*pool_, e.blocks, e.tokens) &&
 			           device_->snapshot_matches(*pool_, e.snapshot, kv_fake::chain_of(e.tokens), state_of(e.tokens)),
@@ -375,7 +391,7 @@ private:
 	std::unique_ptr<prefix::BasicCache<G>> cache_;
 	std::array<std::optional<Live>, model::slots> live_{};
 	std::vector<Cached> cached_;
-	std::vector<Cached> host_cached_;
+	std::vector<Parked> host_cached_;
 	std::uint64_t clock_ = 0;
 	std::uint64_t host_clock_ = 0;
 	std::vector<std::vector<Token>> history_;

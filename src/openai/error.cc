@@ -16,7 +16,7 @@ export enum class Code : std::uint8_t {
 	InvalidType, ConflictingParameters, TooManyItems, StringTooLong, ModelNotFound, InvalidToolName, DuplicateToolName, ToolTooLarge,
 	UnknownTool, ToolChoiceWithoutTools, MaxOutputTokensBelowOne, MaxOutputTokensAboveContext, TemperatureOutOfRange, TopPOutOfRange,
 	ResponseNotFound, PreviousResponseIncomplete, PreviousResponseMismatch, PreviousResponseUnavailable, ContextLengthExceeded,
-	GrammarOverrun, EngineLoading, EngineFailed, ServerError, EngineBusy, ResponseTooLarge, StreamBacklog,
+	GrammarOverrun, EngineLoading, EngineFailed, ServerError, EngineBusy, ResponseTooLarge, StreamBacklog, GrammarNotFound,
 };
 
 struct CodeMeta { Code code; std::string_view spelling; http::StatusCode status; core::Retry retry; };
@@ -30,7 +30,7 @@ constexpr auto ise = http::StatusCode::InternalServerError;
 constexpr auto perm = core::Retry::Permanent;
 constexpr auto tran = core::Retry::Transient;
 
-inline constexpr auto code_table = std::array<CodeMeta, 33>{{
+inline constexpr auto code_table = std::array<CodeMeta, 34>{{
     {.code = Code::InvalidJson, .spelling = "invalid_json", .status = bad, .retry = perm},
     {.code = Code::OutOfMemory, .spelling = "out_of_memory", .status = unavail, .retry = tran},
     {.code = Code::MissingRequiredParameter, .spelling = "missing_required_parameter", .status = bad, .retry = perm},
@@ -64,9 +64,10 @@ inline constexpr auto code_table = std::array<CodeMeta, 33>{{
     {.code = Code::EngineBusy, .spelling = "engine_busy", .status = unavail, .retry = tran},
     {.code = Code::ResponseTooLarge, .spelling = "response_too_large", .status = ise, .retry = perm},
     {.code = Code::StreamBacklog, .spelling = "stream_backlog", .status = bad, .retry = perm},
+    {.code = Code::GrammarNotFound, .spelling = "grammar_not_found", .status = nf, .retry = perm},
 }};
 
-inline constexpr auto refusal_table = std::array<RefusalMeta, 33>{{
+inline constexpr auto refusal_table = std::array<RefusalMeta, 34>{{
     {.refusal = grammar::Refusal::SchemaShape, .spelling = "schema_shape", .meaning = "a schema is neither an object nor a boolean"},
     {.refusal = grammar::Refusal::SchemaKeyword, .spelling = "schema_keyword", .meaning = "a schema keyword the engine does not implement"},
     {.refusal = grammar::Refusal::SchemaValue, .spelling = "schema_value", .meaning = "a schema keyword's value has the wrong shape"},
@@ -100,6 +101,7 @@ inline constexpr auto refusal_table = std::array<RefusalMeta, 33>{{
     {.refusal = grammar::Refusal::LarkTooLarge, .spelling = "lark_too_large", .meaning = "a lark grammar or regular expression longer than the engine's bounds"},
     {.refusal = grammar::Refusal::AutomatonTooLarge, .spelling = "automaton_too_large", .meaning = "a pattern whose automaton grows past the engine's bounds"},
     {.refusal = grammar::Refusal::GrammarTooLarge, .spelling = "grammar_too_large", .meaning = "a grammar with more lexemes, rules or symbols than the engine's bounds"},
+    {.refusal = grammar::Refusal::Typecomb, .spelling = "typecomb_invalid", .meaning = "invalid Typecomb grammar"},
 }};
 
 inline constexpr auto regex_table = std::array<RegexMeta, 19>{{
@@ -137,7 +139,7 @@ template<class Entry, class Key, std::size_t N>
 	case Code::TemperatureOutOfRange: case Code::TopPOutOfRange: case Code::ResponseNotFound:
 	case Code::PreviousResponseIncomplete: case Code::PreviousResponseMismatch: case Code::PreviousResponseUnavailable:
 	case Code::ContextLengthExceeded: case Code::GrammarOverrun: case Code::EngineLoading: case Code::EngineFailed:
-	case Code::ServerError: case Code::EngineBusy: case Code::ResponseTooLarge: case Code::StreamBacklog:
+	case Code::ServerError: case Code::EngineBusy: case Code::ResponseTooLarge: case Code::StreamBacklog: case Code::GrammarNotFound:
 		return std::to_underlying(c) < code_table.size();
 	}
 	return false;
@@ -155,7 +157,7 @@ template<class Entry, class Key, std::size_t N>
 	case grammar::Refusal::LarkPriority: case grammar::Refusal::LarkTemplate: case grammar::Refusal::LarkDirective:
 	case grammar::Refusal::LarkToken: case grammar::Refusal::LarkOption: case grammar::Refusal::LarkOperator:
 	case grammar::Refusal::Regex: case grammar::Refusal::SchemaTooLarge: case grammar::Refusal::SchemaTooMany:
-	case grammar::Refusal::LarkTooLarge: case grammar::Refusal::AutomatonTooLarge: case grammar::Refusal::GrammarTooLarge:
+	case grammar::Refusal::LarkTooLarge: case grammar::Refusal::AutomatonTooLarge: case grammar::Refusal::GrammarTooLarge: case grammar::Refusal::Typecomb:
 		return std::to_underlying(r) < refusal_table.size();
 	}
 	return false;
@@ -174,8 +176,8 @@ template<class Entry, class Key, std::size_t N>
 	return false;
 }
 
-static_assert(table_valid(code_table, &CodeMeta::code) && check_exhaustive(Code::StreamBacklog));
-static_assert(table_valid(refusal_table, &RefusalMeta::refusal) && check_exhaustive(grammar::Refusal::GrammarTooLarge));
+static_assert(table_valid(code_table, &CodeMeta::code) && check_exhaustive(Code::GrammarNotFound));
+static_assert(table_valid(refusal_table, &RefusalMeta::refusal) && check_exhaustive(grammar::Refusal::Typecomb));
 static_assert(table_valid(regex_table, &RegexMeta::fault) && check_exhaustive(regex::Fault::GroupSyntax));
 
 export [[nodiscard]] constexpr auto spelling(Code code) -> std::string_view { return code_table[std::to_underlying(code)].spelling; }

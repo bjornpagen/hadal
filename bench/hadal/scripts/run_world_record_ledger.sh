@@ -3,6 +3,7 @@
 exec python3 -B - "$0" "$@" <<'PY'
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import shlex
@@ -29,6 +30,7 @@ p.add_argument("--teacher-prompts", help="JSONL corpus with id and token_ids")
 p.add_argument("--teacher-cache", help="BF16 scores from verify_teacher.py --dump-teacher-only")
 p.add_argument("--student-logprobs", help="Tier scores for the same token prefixes")
 p.add_argument("--teacher-model")
+p.add_argument("--max-kl", type=float, help="frozen maximum renormalized teacher top-k KL")
 p.add_argument("--teacher-max-tokens", type=int)
 p.add_argument("--oc-duration", default="60")
 oc = p.add_mutually_exclusive_group(required=True)
@@ -43,11 +45,15 @@ inputs = (a.teacher_prompts, a.teacher_cache, a.student_logprobs)
 if not a.skip_teacher and not all(inputs):
     p.error("provide --teacher-prompts, --teacher-cache and --student-logprobs or --skip-teacher")
 
+if not a.skip_teacher and (a.max_kl is None or not 0 <= a.max_kl < math.inf):
+    p.error("provide a finite nonnegative --max-kl for teacher comparison")
+
 bench = [a.hadal_bench, "--server", a.server, "--api", a.api, "--model", a.model]
 if a.no_status:
     bench.append("--no-status")
 teacher = [sys.executable, "-B", scripts / "verify_teacher.py", "--tier", a.tier, "--model", a.model,
-           "--prompts-file", a.teacher_prompts, "--teacher-cache", a.teacher_cache, "--student-logprobs", a.student_logprobs]
+           "--prompts-file", a.teacher_prompts, "--teacher-cache", a.teacher_cache, "--student-logprobs", a.student_logprobs,
+           "--max-kl", str(a.max_kl)]
 if a.teacher_model:
     teacher += ["--teacher-model", a.teacher_model]
 if a.teacher_max_tokens is not None:
@@ -76,7 +82,9 @@ def metric(name, data):
     if data["schema_version"] != 2 or data["status"] != "passed":
         raise ValueError("expected passing v2 report")
     if name == "verify_teacher":
-        return f"ΔNLL {data['delta_nll']:+.6f} over {data['total_scored_tokens']} tokens"
+        if data["kl_positions"] != data["total_scored_tokens"] or not 0 <= data["kl_topk_mean"] <= a.max_kl:
+            raise ValueError("incomplete or failing teacher KL")
+        return f"ΔNLL {data['delta_nll']:+.6f}, restricted KL {data['kl_topk_mean']:.6f} over {data['total_scored_tokens']} tokens"
     if name == "needle_1m":
         return f"{data['passed_cells']}/{data['total_cells']} exact"
     records = data["records"]
@@ -97,6 +105,8 @@ def metric(name, data):
     return ", ".join(rates)
 
 
+if a.dry_run and not a.skip_teacher:
+    teacher += ["--sources-sha256", "<read from /status>"]
 if not a.dry_run:
     if not os.access(a.hadal_bench, os.X_OK):
         p.error(f"cannot execute {a.hadal_bench}")
@@ -110,6 +120,11 @@ if not a.dry_run:
         if health["status"] != "ok":
             p.error("server is not ready")
         write_json(out / "00_health.json", health)
+    if not a.skip_teacher:
+        with urllib.request.urlopen(url + "/status", timeout=10) as response:
+            status = json.load(response)
+        write_json(out / "00_status.json", status)
+        teacher += ["--sources-sha256", status["engine"]["sources_sha256"]]
     with (out / "00_hardware.txt").open("w") as log:
         print(stamp, os.uname(), file=log, flush=True)
         subprocess.run(["git", "-C", root, "describe", "--always", "--dirty"], stdout=log, timeout=10)

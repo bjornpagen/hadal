@@ -25,6 +25,7 @@ import :error;
 import :image;
 import :weights;
 import :backend;
+import :timing;
 
 namespace engine::engine {
 
@@ -43,6 +44,8 @@ export struct SpecHistogram {
 
 	[[nodiscard]] constexpr auto operator==(SpecHistogram const&) const -> bool = default;
 };
+
+using openai::PhaseTimes;
 
 /** Synchronous request diagnostics. */
 export struct RuntimeStatus {
@@ -68,6 +71,7 @@ export struct RuntimeStatus {
 	std::uint64_t prefix_cache_misses;
 	std::uint64_t prefix_cache_host_hits;
 	SpecHistogram spec_histogram;
+	PhaseTimes decode_wall, prefill_wall;
 
 	[[nodiscard]] constexpr auto operator==(RuntimeStatus const&) const -> bool = default;
 };
@@ -116,6 +120,7 @@ using Constraint = std::variant<std::monostate, grammar::Matcher, openai::Overra
 struct SlotExecution {
 	std::unique_ptr<ReplyPresence> presence;
 	std::optional<spec::SpecController> spec_controller;
+	std::chrono::steady_clock::time_point queued = profile_stamp();
 	std::string tag;
 	std::optional<openai::Reply> reply;
 	Constraint grammar;
@@ -221,7 +226,7 @@ static_assert(kv::Device<KvCollector>);
 }
 
 [[nodiscard]] auto bring_up_hardware(driver::Driver const& drv, RuntimeConfig const& config, model::VramBudget const& budget,
-                                     BakedBundle& bundle) -> core::Result<DeviceHardware, EngineError> {
+                                     auto& bundle) -> core::Result<DeviceHardware, EngineError> {
 	auto verified = verify_machine(drv, budget);
 	if (!verified) {
 		return std::unexpected(verified.error());
@@ -256,6 +261,14 @@ static_assert(kv::Device<KvCollector>);
 	if (!transfer_streams) { return std::unexpected(transfer_streams.error()); }
 	auto completions = acquire([&](std::size_t c) { return contexts[c].create_event(); });
 	if (!completions) { return std::unexpected(completions.error()); }
+	auto const markers = [&]<driver::Timing Mode> {
+		if constexpr (Mode == driver::Timing::On) { return acquire([&](auto i) { return contexts[i].create_timed_event(); }); }
+		else { return core::Result<std::array<driver::TimedEvent, 0>, EngineError>{std::in_place}; }
+	};
+	auto phase_begin = markers.template operator()<phase_timing>();
+	if (!phase_begin) { return std::unexpected(phase_begin.error()); }
+	auto phase_end = markers.template operator()<phase_timing>();
+	if (!phase_end) { return std::unexpected(phase_end.error()); }
 	auto mega = acquire([&](std::size_t c) { return contexts[c].load<qwen4_mega::MegaProgram>(); });
 	if (!mega) { return std::unexpected(mega.error()); }
 	auto prefill = acquire([&](std::size_t c) { return contexts[c].load<qwen4_prefill::PrefillProgram>(); });
@@ -309,6 +322,8 @@ static_assert(kv::Device<KvCollector>);
 	    .compute_streams = std::move(*compute_streams),
 	    .transfer_streams = std::move(*transfer_streams),
 	    .completions = std::move(*completions),
+	    .phase_begin = *std::move(phase_begin),
+	    .phase_end = *std::move(phase_end),
 	    .mega_programs = std::move(*mega),
 	    .prefill_programs = std::move(*prefill),
 	    .draft_programs = std::move(*draft),
@@ -337,7 +352,7 @@ class BasicRuntime {
 public:
 	using SchedulerType = sched::BasicScheduler<G, sched::max_verify_rows, sched::tuning>;
 
-	[[nodiscard]] static auto open(Backend backend, BakedBundle bundle, RuntimeConfig config)
+	[[nodiscard]] static auto open(Backend backend, Backend::Bundle bundle, RuntimeConfig config)
 	    -> core::Result<BasicRuntime, EngineError> {
 		// A physical backend must use exactly the pool and snapshot geometry of its weight and KV precision.
 		if constexpr (requires { backend.accepts_geometry(G, model::tier_a_budget); }) {
@@ -378,7 +393,7 @@ public:
 
 	[[nodiscard]] auto tokenizer() const -> tokenizer::Tokenizer const& { return tokenizer_; }
 	[[nodiscard]] auto grammar_vocabulary() const -> grammar::Vocabulary const& { return grammar_vocab_; }
-	[[nodiscard]] auto bundle() const -> BakedBundle const& { return bundle_; }
+	[[nodiscard]] auto bundle() const -> Backend::Bundle const& { return bundle_; }
 	[[nodiscard]] auto config() const -> RuntimeConfig const& { return config_; }
 	[[nodiscard]] auto scheduler() const -> SchedulerType const& { return *scheduler_; }
 	[[nodiscard]] auto backend() -> Backend& { return backend_; }
@@ -427,8 +442,14 @@ public:
 		for (auto const& ev : all_events) {
 			if (auto const admitted = core::alternative<sched::Admitted>(ev)) {
 				(admitted->cached > 0 ? prefix_cache_hits_ : prefix_cache_misses_) += 1;
+				if constexpr (phase_timing == driver::Timing::On) {
+					++hardware_->profile.admissions;
+					hardware_->profile.queue += profile_stamp() - slots_.at(admitted->request.bits).queued;
+				}
 			} else if (auto const finished = core::alternative<sched::Finished>(ev)) {
 				emit_finished(*finished, outputs);
+			} else if constexpr (phase_timing == driver::Timing::On) {
+				if (auto const paused = core::alternative<sched::Paused>(ev)) { slots_.at(paused->request.bits).queued = profile_stamp(); }
 			}
 		}
 
@@ -438,7 +459,50 @@ public:
 			return StepOutcome{.progress = StepProgress::Idle, .outputs = std::move(outputs), .events = std::move(all_events)};
 		}
 
-		auto const deadline = std::chrono::steady_clock::now() + config_.step_deadline;
+		using Clock = std::chrono::steady_clock;
+		auto const deadline = Clock::now() + config_.step_deadline;
+		// These spans run on the GPUs. They overlap host submission, so never add them to scheduler time.
+		auto const launch = [&](auto submit) -> core::Result<void, EngineError> {
+			if constexpr (phase_timing == driver::Timing::On) {
+				auto const mark = [&](PhaseEvents const& events) {
+					return both_cards([&](auto c) { return events[c].record(hardware_->compute_streams[c]).transform_error(from_device_error); });
+				};
+				if (auto r = mark(hardware_->phase_begin); !r) { return r; }
+				if (auto r = submit(); !r) { return r; }
+				auto result = mark(hardware_->phase_end);
+				// Timing failures can occur after both kernels have acquired the launch buffers.
+				if (!result) {
+					if (auto r = wait_streams(*hardware_, hardware_->compute_streams, deadline, "profile"); !r) { return r; }
+				}
+				return result;
+			} else { return submit(); }
+		};
+		auto const sample = [&](auto& stream_times) {
+			return both_cards([&](auto c) -> core::Result<void, EngineError> {
+				auto const& start = hardware_->phase_begin[c];
+				auto const& end = hardware_->phase_end[c];
+				for (auto const& events : {std::cref(hardware_->phase_begin), std::cref(hardware_->phase_end)}) {
+					auto done = events.get()[c].wait_until(deadline);
+					if (!done) { return std::unexpected(from_device_error(done.error())); }
+					if (*done != driver::EventState::Complete) { return refuse(EngineFault::RuntimeFailed, "profile event timed out"); }
+				}
+				auto const duration = end.since(start);
+				if (!duration) { return std::unexpected(from_device_error(duration.error())); }
+				if (!*duration) { return refuse(EngineFault::RuntimeFailed, "profile interval unavailable"); }
+				stream_times[c] += std::chrono::duration_cast<std::chrono::nanoseconds>(**duration);
+				return {};
+			});
+		};
+		// Waiting after the last launch alone misses speculative work and device progress during enqueue.
+		auto const charge = [](PhaseTimes& times, Clock::time_point start, Clock::time_point submitting,
+		                       Clock::time_point queued, std::chrono::nanoseconds replay) {
+			auto const end = Clock::now();
+			times.prepare += submitting - start;
+			times.submit += queued - submitting;
+			times.finish += end - queued - replay;
+			times.replay += replay;
+			return std::max(std::chrono::nanoseconds{1}, end - start);
+		};
 
 		auto const both = core::alternative<sched::Both>(*planned.cycle);
 		auto const decoding = both ? std::optional<sched::Batch&>{both->batch} : core::alternative<sched::Batch>(*planned.cycle);
@@ -448,7 +512,7 @@ public:
 		auto const fetch = ple::Prefetcher{bundle_.ple_format()};
 		auto const stage = [&](std::span<std::byte>& dst, ple::PleHistory& history, std::span<tokenizer::Id const> tokens)
 		    -> core::Result<void, EngineError> {
-			auto const gathered = fetch.gather(table, tokens, history, dst);
+			auto const gathered = backend_.gather_ple(fetch, table, tokens, history, dst);
 			if (!gathered) { return std::unexpected(from_ple_error(gathered.error())); }
 			dst = dst.subspan(*gathered);
 			return {};
@@ -458,7 +522,9 @@ public:
 		// Prefill reuses the control DMA source and the GDN replay arena. Both ranks must have committed first.
 		auto decode_rows = std::vector<DecodeRowInput>{};
 		auto decode_out = std::optional<DecodeStepOutput>{};
+		auto batch_done = std::optional<sched::BatchDone>{};
 		if (decoding) {
+			auto const start = Clock::now();
 			auto decode_in = build_decode_input(*decoding, deadline);
 			if (!decode_in) { return std::unexpected(decode_in.error()); }
 			auto dst = hardware_->ple_staging_slab.host();
@@ -470,16 +536,24 @@ public:
 					if (auto ok = stage(dst, history, tokens); !ok) { return std::unexpected(ok.error()); }
 				}
 			}
-			auto dec = backend_.launch_decode(*hardware_, *decode_in, presence)
-			               .and_then([&] { return backend_.complete_decode(*hardware_, *decode_in); });
+			auto const submitting = Clock::now();
+			if (auto r = launch([&] { return backend_.launch_decode(*hardware_, *decode_in, presence); }); !r) { return std::unexpected(r.error()); }
+			auto const queued = Clock::now();
+			auto dec = backend_.complete_decode(*hardware_, *decode_in);
 			if (!dec) { return std::unexpected(dec.error()); }
+			batch_done.emplace(sched::BatchDone{.rows = {}, .took = charge(decode_wall_, start, submitting, queued, dec->replay)});
+			if constexpr (phase_timing == driver::Timing::On) {
+				if (auto r = sample(hardware_->profile.decode_stream); !r) { return std::unexpected(r.error()); }
+			}
 			decode_rows = std::move(decode_in->rows);
 			decode_out = std::move(*dec);
 		}
 
 		auto prefill_request = std::optional<sched::RequestHandle>{};
 		auto pre_out = std::optional<PrefillStepOutput>{};
+		auto chunk_done = std::optional<sched::ChunkDone>{};
 		if (prefill) {
+			auto const start = Clock::now();
 			auto const& slot = slots_.at(prefill->request.bits);
 			auto input = PrefillStepInput{.chunk = std::move(*prefill), .grammar_masks = {}, .deadline = deadline, .logprobs = slot.logprobs};
 			auto const& chunk = input.chunk;
@@ -489,17 +563,22 @@ public:
 			auto dst = hardware_->ple_staging_slab.host();
 			auto history = ple::history_after({}, scheduler_->context(chunk.request).first(chunk.from));
 			if (auto ok = stage(dst, history, chunk.tokens); !ok) { return std::unexpected(ok.error()); }
-			auto pre = backend_.launch_prefill(*hardware_, input, presence)
-			               .and_then([&] { return backend_.complete_prefill(*hardware_, input); });
+			auto const submitting = Clock::now();
+			if (auto r = launch([&] { return backend_.launch_prefill(*hardware_, input, presence); }); !r) { return std::unexpected(r.error()); }
+			auto const queued = Clock::now();
+			auto pre = backend_.complete_prefill(*hardware_, input);
 			if (!pre) { return std::unexpected(pre.error()); }
+			chunk_done.emplace(sched::ChunkDone{.sampled = pre->sampled, .took = charge(prefill_wall_, start, submitting, queued, {})});
+			if constexpr (phase_timing == driver::Timing::On) {
+				if (auto r = sample(hardware_->profile.prefill_stream); !r) { return std::unexpected(r.error()); }
+			}
 			prefill_request = chunk.request;
 			pre_out = std::move(*pre);
 		}
 
-		auto batch_done = std::optional<sched::BatchDone>{};
 		if (decode_out) {
 			core::invariant(decode_rows.size() == decode_out->rows.size());
-			auto& batch = batch_done.emplace(sched::BatchDone{.rows = {}, .took = decode_out->took});
+			auto& batch = batch_done.value();
 			batch.rows.reserve(decode_out->rows.size());
 			for (auto [row_in, row_res] : std::views::zip(decode_rows, decode_out->rows)) {
 				auto& slot = slots_.at(row_in.row.request.bits);
@@ -511,9 +590,9 @@ public:
 				                      .drafted_count = row_in.proposals.size(), .accepted_drafts = outcome.accepted_drafts});
 			}
 		}
-		auto const done = batch_done && pre_out ? sched::Done{sched::BothDone{.batch = *std::move(batch_done), .chunk = pre_out->done}}
-		                 : batch_done            ? sched::Done{*std::move(batch_done)}
-		                                         : sched::Done{pre_out.value().done};
+		auto const done = batch_done && chunk_done ? sched::Done{sched::BothDone{.batch = *std::move(batch_done), .chunk = *chunk_done}}
+		                 : batch_done              ? sched::Done{*std::move(batch_done)}
+		                                           : sched::Done{chunk_done.value()};
 		auto post_ops = KvCollector{};
 		auto settled_events = scheduler_->settle(post_ops, done);
 		if (auto applied = apply_kv(post_ops.ops); !applied) { return std::unexpected(std::move(applied.error())); }
@@ -621,6 +700,7 @@ public:
 		    .prefix_cache_misses = prefix_cache_misses_,
 		    .prefix_cache_host_hits = restored_.count,
 		    .spec_histogram = spec_histogram_,
+		    .decode_wall = decode_wall_, .prefill_wall = prefill_wall_,
 		};
 	}
 
@@ -631,12 +711,14 @@ public:
 		auto const& slab = cache.host_slab();
 		auto snap = openai::Snapshot{.slots = {}, .queued = facts.queued, .pool = facts.pool, .counters = facts.counters,
 		    .host = {.blocks = kv::host_dma_blocks, .used_blocks = slab.used_blocks(), .snapshots = slab.live_count(),
-		             .capacity = slab.capacity(), .evictions = cache.host_evictions(), .parked = parked_, .restored = restored_}};
+		             .capacity = slab.capacity(), .evictions = cache.host_evictions(), .parked = parked_, .restored = restored_},
+		    .sources = bundle_.summary().sources, .decode_wall = decode_wall_, .prefill_wall = prefill_wall_};
+		if constexpr (phase_timing == driver::Timing::On) { snap.profile = hardware_->profile; }
 		for (auto [out, slot] : std::views::zip(snap.slots, facts.slots)) {
-			if (auto p = core::alternative<sched::Prefilling>(slot)) {
+			if (auto const p = core::alternative<sched::Prefilling>(slot)) {
 				out = openai::Prefilling<std::string>{.tag = slots_.at(p->request.bits).tag, .prompt_tokens = p->prompt_tokens,
 				                                       .cached_tokens = p->cached_tokens, .prefilled_tokens = p->prefilled_tokens};
-			} else if (auto d = core::alternative<sched::Decoding>(slot)) {
+			} else if (auto const d = core::alternative<sched::Decoding>(slot)) {
 				out = openai::Decoding<std::string>{.tag = slots_.at(d->request.bits).tag, .prompt_tokens = d->prompt_tokens,
 				                                     .cached_tokens = d->cached_tokens, .generated_tokens = d->generated_tokens};
 			}
@@ -652,7 +734,7 @@ public:
 	}
 
 private:
-	BasicRuntime(Backend backend, BakedBundle bundle, RuntimeConfig config, spec::ControllerConfig spec_cfg,
+	BasicRuntime(Backend backend, Backend::Bundle bundle, RuntimeConfig config, spec::ControllerConfig spec_cfg,
 	             DeviceHardware hardware, tokenizer::Tokenizer tokenizer, grammar::Vocabulary vocab)
 	    : backend_{std::move(backend)},
 	      bundle_{std::move(bundle)},
@@ -745,7 +827,7 @@ private:
 			}
 			auto const count = spec::draft_count(*planned_spec);
 			auto proposals = core::match(*planned_spec,
-			    [&](spec::Dflash2Plan plan) { return draft_tokens(*hardware_, row, plan, grammar_masks, deadline); },
+			    [&](spec::Dflash2Plan plan) { return backend_.draft_tokens(*hardware_, row, plan, grammar_masks, deadline); },
 			    [](spec::NoDraftPlan) -> core::Result<std::vector<tokenizer::Id>, EngineError> { return std::vector<tokenizer::Id>{}; },
 			    [](auto& plan) -> core::Result<std::vector<tokenizer::Id>, EngineError> { return std::move(plan.tokens); });
 			if (!proposals) { return std::unexpected(proposals.error()); }
@@ -763,7 +845,7 @@ private:
 				proposals->resize(visible + 1);
 			}
 			auto const width = proposals->size() + 1;
-			if (grammar_masks && std::holds_alternative<std::monostate>(slot.grammar)) { grammar_masks->append_open(host, width); }
+			if (grammar_masks && std::holds_alternative<std::monostate>(slot.grammar)) { grammar_masks->append_open(width); }
 			packed += width;
 			core::invariant(packed <= batch.verify_rows && (!grammar_masks || grammar_masks->size() == packed));
 			auto const source = proposals->empty() ? spec::DraftSource::None : spec::draft_source(*planned_spec);
@@ -800,6 +882,7 @@ private:
 				}
 			}
 			if (slot.reply) {
+				auto const start = profile_stamp();
 				auto lp = std::optional<json::TokenLogprob>{};
 				if (slot.logprobs == json::Logprobs::On) {
 					auto const& row = scores[core::narrow<std::size_t>(tok_idx)];
@@ -810,13 +893,18 @@ private:
 				for (auto& out : produced) {
 					outputs.push_back(RequestOutput{.request = generated.request, .output = std::move(out)});
 				}
+				profile_interval(hardware_->profile.assembly, start, profile_stamp());
 			}
 		}
-		if (matcher && scheduler_->contains(generated.request)) { refresh_mask(generated.request, slot.grammar); }
+		if (matcher) {
+			matcher->discard_tentative();
+			if (scheduler_->contains(generated.request)) { refresh_mask(generated.request, slot.grammar); }
+		}
 		return {};
 	}
 
 	auto emit_finished(sched::Finished const& finished, std::vector<RequestOutput>& outputs) -> void {
+		auto const start = profile_stamp();
 		auto found = slots_.find(finished.request.bits);
 		core::invariant(found != slots_.end());
 		auto& slot = found->second;
@@ -834,12 +922,13 @@ private:
 				outputs.push_back(RequestOutput{.request = finished.request, .output = std::move(out)});
 			}
 		}
+		profile_interval(hardware_->profile.assembly, start, profile_stamp());
 		// Destroying `SlotExecution` destroys its reply-scoped `PresenceSet` and bitset, preventing cross-turn leakage.
 		slots_.erase(found);
 	}
 
 	Backend backend_;
-	BakedBundle bundle_;
+	Backend::Bundle bundle_;
 	RuntimeConfig config_;
 	spec::ControllerConfig spec_config_;
 	std::unique_ptr<DeviceHardware> hardware_;
@@ -851,6 +940,7 @@ private:
 	std::uint64_t prefix_cache_hits_ = 0;
 	std::uint64_t prefix_cache_misses_ = 0;
 	SpecHistogram spec_histogram_{.suffix_wide = 0, .grammar_jump_forward = 0, .dflash2 = 0, .no_draft = 0};
+	PhaseTimes decode_wall_{}, prefill_wall_{};
 };
 
 /** Production runtime bound to `CudaBackend` (`libcuda.so.1`) and Qwen4's full model KV geometry. */

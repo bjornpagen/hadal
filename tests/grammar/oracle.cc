@@ -15,7 +15,7 @@ namespace regex = engine::regex;
 namespace sha256 = engine::sha256;
 
 inline constexpr json::Bounds oracle_bounds{
-    .document_bytes = std::size_t{16} << 20U, .depth = 32, .string_bytes = std::size_t{4} << 20U, .members = 1024, .number_chars = 64};
+    .document_bytes = std::size_t{16} << 20U, .depth = 32, .string_bytes = std::size_t{8} << 20U, .members = 1024, .number_chars = 64};
 inline constexpr grammar::Token byte_end = 256;
 inline constexpr grammar::Layout byte_layout{.tokens = 257, .rows = 257};
 
@@ -28,7 +28,7 @@ inline constexpr grammar::Layout byte_layout{.tokens = 257, .rows = 257};
 	return grammar::Vocabulary::make(tokens, std::array{grammar::EndToken{.token = byte_end, .row = byte_end}}, byte_layout);
 }
 
-constexpr auto refusal_names = core::EnumMap<grammar::Refusal, 33>{{{
+constexpr auto refusal_names = core::EnumMap<grammar::Refusal, 34>{{{
     {"schema_shape", grammar::Refusal::SchemaShape}, {"schema_keyword", grammar::Refusal::SchemaKeyword},
     {"schema_value", grammar::Refusal::SchemaValue}, {"schema_type", grammar::Refusal::SchemaType},
     {"schema_reference", grammar::Refusal::SchemaReference}, {"schema_format", grammar::Refusal::SchemaFormat},
@@ -45,7 +45,7 @@ constexpr auto refusal_names = core::EnumMap<grammar::Refusal, 33>{{{
     {"lark_operator", grammar::Refusal::LarkOperator}, {"regex", grammar::Refusal::Regex},
     {"schema_too_large", grammar::Refusal::SchemaTooLarge}, {"schema_too_many", grammar::Refusal::SchemaTooMany},
     {"lark_too_large", grammar::Refusal::LarkTooLarge}, {"automaton_too_large", grammar::Refusal::AutomatonTooLarge},
-    {"grammar_too_large", grammar::Refusal::GrammarTooLarge},
+    {"grammar_too_large", grammar::Refusal::GrammarTooLarge}, {"typecomb_invalid", grammar::Refusal::Typecomb},
 }}};
 static_assert(refusal_names.valid_unique());
 
@@ -67,17 +67,15 @@ static_assert(regex_names.valid_unique());
 	return error.refusal == grammar::Refusal::Regex && error.regex ? regex_names.name(error.regex->fault) : refusal_names.name(error.refusal);
 }
 
-enum class TapeOption : std::uint8_t { Omit, Include };
+using Definition = std::variant<grammar::LarkInput, std::string>;
 
 struct OracleRequest {
-	std::string lark;
+	Definition definition;
 	std::vector<std::string> inputs;
-	TapeOption tape;
 };
 
 struct InputOutcome {
-	bool accepted;
-	std::optional<std::string> tape_base64;
+	std::vector<grammar::Token> next;
 };
 
 [[nodiscard]] auto encode_refusal(std::string_view code, std::string_view message) -> std::string {
@@ -94,8 +92,10 @@ struct InputOutcome {
 			m.array("results", [outcomes](json::Elements<O>& results) {
 				for (auto const& item : outcomes) {
 					results.object([&item](json::Members<O>& entry) {
-						entry.boolean("accepted", item.accepted);
-						if (item.tape_base64) { entry.string("tapeBase64", *item.tape_base64); }
+						entry.boolean("accepted", std::ranges::contains(item.next, byte_end));
+						entry.array("next", [&item](json::Elements<O>& list) {
+							for (auto const candidate : item.next) { list.integer(candidate); }
+						});
 					});
 				}
 			});
@@ -103,20 +103,38 @@ struct InputOutcome {
 	});
 }
 
+[[nodiscard]] auto unhex(std::string_view text) -> std::optional<std::string> {
+	if (text.size() % 2 != 0) { return std::nullopt; }
+	auto bytes = std::string{};
+	bytes.reserve(text.size() / 2);
+	for (auto i = 0UZ; i < text.size(); i += 2) {
+		auto const b = core::parse_hex<std::uint8_t>(text.substr(i, 2));
+		if (!b) { return std::nullopt; }
+		bytes.push_back(std::bit_cast<char>(*b));
+	}
+	return bytes;
+}
+
 [[nodiscard]] auto parse_request(json::Reader<oracle_bounds>& reader, std::string_view line) -> std::optional<OracleRequest> {
 	auto doc = json::parse_dom(reader, line, json::RawNumber{});
 	if (!doc) { return std::nullopt; }
 	auto const obj = core::alternative<json::DomObject>(doc->held);
 	if (!obj) { return std::nullopt; }
-	auto lark = std::optional<std::string>{};
+	auto definition = std::optional<Definition>{};
 	auto inputs = std::optional<std::vector<std::string>>{};
-	auto tape = TapeOption::Omit;
 	for (auto& [name, val] : obj->members) {
-		if (name == "lark") {
+		if (name == "lark" || name == "typecomb_hex") {
 			auto const s = core::alternative<std::string>(val.held);
-			if (!s) { return std::nullopt; }
-			lark = std::move(*s);
-		} else if (name == "inputs") {
+			if (!s || definition) { return std::nullopt; }
+			if (name == "lark") {
+				definition = grammar::LarkInput{.definition = std::move(*s)};
+			} else {
+				auto bytes = unhex(*s);
+				if (!bytes) { return std::nullopt; }
+				definition = *std::move(bytes);
+			}
+		} else if (name == "inputs" || name == "inputs_hex") {
+			if (inputs) { return std::nullopt; }
 			auto const arr = core::alternative<json::DomArray>(val.held);
 			if (!arr) { return std::nullopt; }
 			auto list = std::vector<std::string>{};
@@ -124,49 +142,67 @@ struct InputOutcome {
 			for (auto& elem : *arr) {
 				auto const s = core::alternative<std::string>(elem.held);
 				if (!s) { return std::nullopt; }
-				list.push_back(std::move(*s));
+				// A tokenizer may end a piece inside a scalar, which a JSON string cannot express.
+				if (name == "inputs_hex") {
+					auto bytes = unhex(*s);
+					if (!bytes) { return std::nullopt; }
+					list.push_back(*std::move(bytes));
+				} else {
+					list.push_back(std::move(*s));
+				}
 			}
 			inputs = std::move(list);
-		} else if (name == "tape") {
-			auto const flag = core::alternative<bool>(val.held);
-			if (!flag) { return std::nullopt; }
-			tape = *flag ? TapeOption::Include : TapeOption::Omit;
 		} else {
 			return std::nullopt;
 		}
 	}
-	if (!lark || !inputs) { return std::nullopt; }
-	return OracleRequest{.lark = std::move(*lark), .inputs = std::move(*inputs), .tape = tape};
+	if (!definition || !inputs) { return std::nullopt; }
+	return OracleRequest{.definition = std::move(*definition), .inputs = std::move(*inputs)};
 }
 
 [[nodiscard]] auto handle_line(json::Reader<oracle_bounds>& reader, grammar::Vocabulary const& vocab, std::string_view line) -> std::string {
 	auto const request = parse_request(reader, line);
 	if (!request) {
-		return encode_refusal("invalid_request", "expected JSON object with 'lark' string, 'inputs' string array, and optional 'tape' bool");
+		return encode_refusal("invalid_request", "expected 'lark' or 'typecomb_hex' string and 'inputs' or 'inputs_hex' string array");
 	}
-	auto compiled = grammar::compile_lark(request->lark);
+	auto compiled = core::match(
+	    request->definition,
+	    [](grammar::LarkInput const& lark) { return grammar::compile_lark(lark.definition); },
+	    [](std::string const& wire) { return grammar::read_typecomb(wire).and_then(grammar::compile_typecomb); });
 	if (!compiled) {
 		auto const code = error_code(compiled.error());
 		auto const msg = compiled.error().at.empty() ? std::string{code} : std::format("{} ({})", code, compiled.error().at);
 		return encode_refusal(code, msg);
 	}
-	auto const digest = sha256::digest(request->lark);
+	auto const digest = core::match(
+	    request->definition,
+	    [](grammar::LarkInput const& lark) { return sha256::digest(lark.definition); },
+	    [](std::string const& wire) { return sha256::digest(wire); });
 	auto const hex_chars = sha256::hex(digest.bytes);
-	auto sha_bytes = std::array<std::uint8_t, 32>{};
-	std::ranges::transform(digest.bytes, sha_bytes.begin(), [](std::byte b) { return std::to_integer<std::uint8_t>(b); });
 	auto outcomes = std::vector<InputOutcome>{};
 	outcomes.reserve(request->inputs.size());
+	auto matcher = grammar::Matcher::make(*std::move(compiled), byte_layout);
+	auto retained = std::string_view{};
 	for (auto const& input : request->inputs) {
-		auto matcher = grammar::Matcher::make(*compiled, byte_layout);
-		auto const accepted = std::ranges::all_of(input, [&](char ch) { return matcher.advance(vocab, std::bit_cast<std::uint8_t>(ch)).has_value(); }) &&
-		                      matcher.accepting();
-		auto tape_b64 = std::optional<std::string>{};
-		if (accepted && request->tape == TapeOption::Include) {
-			auto const tape = matcher.extract_derivation_tape(sha_bytes);
-			core::invariant(tape.has_value());
-			tape_b64 = grammar::base64_encode(tape.value());
+		auto& result = outcomes.emplace_back();
+		// Differential runs ask about successive prefixes. A refused suffix never entered the parser.
+		auto const prefix = core::narrow<std::size_t>(std::ranges::mismatch(retained, input).in2 - input.begin());
+		matcher.rollback(matcher.committed() - prefix);
+		for (auto const ch : std::string_view{input}.substr(prefix)) {
+			auto const step = matcher.advance(vocab, std::bit_cast<std::uint8_t>(ch));
+			if (!step) {
+				if (step.error().fault != grammar::MatchFault::Refused) { return encode_refusal("match_error", "matcher exhausted"); }
+				break;
+			}
 		}
-		outcomes.push_back(InputOutcome{.accepted = accepted, .tape_base64 = std::move(tape_b64)});
+		retained = std::string_view{input}.substr(0, matcher.committed());
+		if (retained.size() != input.size()) { continue; }
+		auto const mask = matcher.mask(vocab);
+		if (!mask) { return encode_refusal("match_error", "matcher exhausted"); }
+		if (mask->allows(byte_end) != matcher.accepting()) { return encode_refusal("match_error", "inconsistent EOS mask"); }
+		for (auto token = 0U; token <= byte_end; ++token) {
+			if (mask->allows(token)) { result.next.push_back(token); }
+		}
 	}
 	return encode_outcomes({hex_chars.data(), hex_chars.size()}, outcomes);
 }

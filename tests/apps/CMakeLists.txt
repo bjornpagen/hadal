@@ -13,6 +13,7 @@ engine_test(apps
 		engine_file_write
 		engine_hugepage
 		engine_json
+		engine_kv
 		engine_model
 		engine_sha256
 )

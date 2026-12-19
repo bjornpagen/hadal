@@ -299,7 +299,7 @@ __attribute__((device, always_inline)) inline void run_lm_head_last(PrefillLmHea
 	qwen4::screen_and_rescore_cta<top_k, model::sm86_sms>(
 	    planes, sh.x_smem, sh.scores, sh.cta_top64,
 	    params.cta_top64 + static_cast<model::Count>(cta) * lm_head_top_k, sh.warp_l1, sh.warp_l2, tid, prims::warp_in_block(),
-	    ln, sync, params.grammar_mask,
+	    ln, sync, params.work, params.grammar_mask,
 	    [&] __attribute__((always_inline)) (unsigned local_row) -> float {
 		    return params.presence_penalty > 0.0F && qwen4::present(params.presence_bitset, local_row) ? params.presence_penalty : 0.0F;
 	    });

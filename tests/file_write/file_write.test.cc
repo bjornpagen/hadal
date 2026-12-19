@@ -75,6 +75,22 @@ auto dropped_output_leaves_nothing(t::Context& ctx) -> void {
 	ctx.expect_eq(entries(directory), std::size_t{0});
 }
 
+auto install_preserves_an_existing_file(t::Context& ctx) -> void {
+	auto const directory = scratch("install");
+	auto const path = directory / "image";
+	auto const expected = std::vector<std::byte>(3, std::byte{7});
+	auto first = Output::create(path, expected.size());
+	auto second = Output::create(path, 5);
+	if (!ctx.expect(first && second, "create both candidate files")) { return; }
+	ctx.expect(first->write(0, expected).has_value(), "write first image");
+	ctx.expect(std::move(*first).install().has_value(), "publish first");
+	auto result = std::move(*second).install();
+	ctx.expect(!result && result.error().failure == Failure::Exists, "a competing bake cannot replace an image");
+	auto const bytes = contents(path);
+	ctx.expect(bytes.has_value() && *bytes == expected, "the first installed bytes survive");
+	ctx.expect_eq(entries(directory), std::size_t{1});
+}
+
 auto commit_replaces_an_existing_file_whole(t::Context& ctx) -> void {
 	auto const directory = scratch("replace");
 	auto const destination = directory / "image";
@@ -117,7 +133,7 @@ auto directory_destination_is_refused_and_cleaned(t::Context& ctx) -> void {
 }
 
 auto classification_is_pinned(t::Context& ctx) -> void {
-	for (auto const failure : {Failure::NotFound, Failure::Permission, Failure::IsDirectory, Failure::Io}) {
+	for (auto const failure : {Failure::NotFound, Failure::Permission, Failure::IsDirectory, Failure::Exists, Failure::Io}) {
 		ctx.expect_eq(WriteError{.failure = failure}.retry(), engine::core::Retry::Permanent);
 	}
 	for (auto const failure : {Failure::NoSpace, Failure::Exhausted}) {
@@ -134,6 +150,7 @@ auto main(int argc, char** argv) -> int {
 	                  t::test("committed_file_over_zeros_seed_2", [](t::Context& ctx) { committed_file_is_the_writes_over_zeros(ctx, 2); }),
 	                  t::test("committed_file_over_zeros_seed_3", [](t::Context& ctx) { committed_file_is_the_writes_over_zeros(ctx, 3); }),
 	                  t::test("dropped_output_leaves_nothing", dropped_output_leaves_nothing),
+	                  t::test("install_preserves_existing_file", install_preserves_an_existing_file),
 	                  t::test("commit_replaces_existing_file_whole", commit_replaces_an_existing_file_whole),
 	                  t::test("missing_directory_is_not_found", missing_directory_is_not_found),
 	                  t::test("directory_destination_refused_and_cleaned", directory_destination_is_refused_and_cleaned),

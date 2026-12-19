@@ -219,6 +219,7 @@ private:
 export struct BodyBounds {
 	std::size_t bytes;
 	std::size_t padding;
+	std::size_t grammar_bytes = bytes;
 };
 
 export template<BodyBounds B>
@@ -251,6 +252,7 @@ private:
 export struct ResourceId { std::string text; [[nodiscard]] auto operator==(ResourceId const&) const -> bool = default; };
 export struct QueryParameter { std::string name; std::string value; [[nodiscard]] auto operator==(QueryParameter const&) const -> bool = default; };
 export struct Query { std::vector<QueryParameter> parameters; [[nodiscard]] auto operator==(Query const&) const -> bool = default; };
+export template<BodyBounds B> struct RegisterGrammar { Body<B> body; [[nodiscard]] auto operator==(RegisterGrammar const&) const -> bool = default; };
 export template<BodyBounds B> struct CreateResponse { Body<B> body; [[nodiscard]] auto operator==(CreateResponse const&) const -> bool = default; };
 export template<BodyBounds B> struct CreateChatCompletion { Body<B> body; [[nodiscard]] auto operator==(CreateChatCompletion const&) const -> bool = default; };
 export struct RetrieveResponse { ResourceId id; Query query; [[nodiscard]] auto operator==(RetrieveResponse const&) const -> bool = default; };
@@ -262,7 +264,7 @@ export struct Health { [[nodiscard]] constexpr auto operator==(Health const&) co
 export struct ServerStatus { [[nodiscard]] constexpr auto operator==(ServerStatus const&) const -> bool = default; };
 
 export template<BodyBounds B>
-using Route = std::variant<CreateResponse<B>, CreateChatCompletion<B>, RetrieveResponse, DeleteResponse, ListInputItems, CancelResponse,
+using Route = std::variant<RegisterGrammar<B>, CreateResponse<B>, CreateChatCompletion<B>, RetrieveResponse, DeleteResponse, ListInputItems, CancelResponse,
                            ListModels, Health, ServerStatus>;
 
 export enum class Persistence : std::uint8_t { KeepAlive, Close };

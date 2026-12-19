@@ -4,7 +4,6 @@ export module engine.openai:validate;
 import std;
 import engine.chat;
 import engine.core;
-import engine.grammar;
 import engine.json;
 import engine.model;
 import engine.sampling;
@@ -12,7 +11,6 @@ import engine.sched;
 import engine.store;
 import :boundary;
 import :error;
-import :compile;
 
 /** Boundary validation shared by Responses and Chat Completions: refuses invalid requests by name before admission. */
 namespace engine::openai {
@@ -20,8 +18,21 @@ namespace engine::openai {
 // @limitKind published: OpenAI Responses/Chat tool name ceiling (`[a-zA-Z0-9_-]{1,64}`, openai-python v3.59.0).
 inline constexpr std::size_t max_tool_name_bytes = 64;
 
+export struct Binding {
+	std::string tag;
+	Prompt prompt;
+	std::vector<json::Tool> tools;
+	json::ToolChoice choice;
+	json::TextFormat format;
+	json::Effort effort;
+	sampling::Params sampling;
+	sched::Limit limit;
+	json::Logprobs logprobs = json::Logprobs::Off;
+	std::uint8_t top_logprobs = 0;
+};
+
 export struct AdmittedChat {
-	Submission submission;
+	Binding binding;
 	std::string completion_id;
 	std::int64_t created;
 	std::optional<std::int64_t> max_tokens;
@@ -32,7 +43,7 @@ export struct AdmittedChat {
 };
 
 export struct Admitted {
-	Submission submission;
+	Binding binding;
 	json::Response response;
 	std::vector<json::StoredInput> input;
 	json::Delivery delivery;
@@ -120,13 +131,12 @@ export struct Admitted {
 }
 
 struct CommonChecked {
-	std::optional<grammar::Grammar> grammar;
 	sched::Limit limit;
 	sampling::Params sampling;
 };
 
 [[nodiscard]] auto validate_common(std::optional<std::string> const& model, std::span<json::Tool const> tools, json::ToolChoice const& choice,
-                                   json::TextFormat const& format, json::Effort effort, std::optional<std::int64_t> max_tokens,
+                                   json::Effort effort, std::optional<std::int64_t> max_tokens,
                                    std::string_view limit_param, std::optional<double> temperature, std::optional<double> top_p,
                                    std::uint64_t seed) -> core::Result<CommonChecked, ApiError> {
 	if (model && *model != model_id) {
@@ -134,11 +144,10 @@ struct CommonChecked {
 	}
 	return check_tools(tools)
 	    .and_then([&] { return check_choice(choice, tools); })
-	    .and_then([&] { return compile_output(output_request(tools, choice, format, effort)); })
-	    .and_then([&](std::optional<grammar::Grammar> g) {
+	    .and_then([&] {
 		    return limit_of(max_tokens, limit_param).and_then([&](sched::Limit lim) {
 			    return sampling_of(temperature, top_p, effort, seed).transform([&](sampling::Params s) {
-				    return CommonChecked{.grammar = std::move(g), .limit = lim, .sampling = s};
+				    return CommonChecked{.limit = lim, .sampling = s};
 			    });
 		    });
 	    });
@@ -183,8 +192,6 @@ struct CommonChecked {
 export template<class L>
 concept Lookup = requires(L& lookup, store::ResponseId id) { { lookup.find(id) } -> std::same_as<std::optional<store::Stored const&>>; };
 
-export struct Storeless { [[nodiscard]] constexpr auto operator==(Storeless const&) const -> bool = default; };
-
 template<Lookup L>
 [[nodiscard]] auto prompt_of(json::CreateRequest const& request, L& store) -> core::Result<Prompt, ApiError> {
 	if (!request.previous_response_id) {
@@ -194,21 +201,9 @@ template<Lookup L>
 	return continued(request, id ? store.find(*id) : std::nullopt);
 }
 
-[[nodiscard]] inline auto prompt_of(json::CreateRequest const& request, Storeless /*storeless*/) -> core::Result<Prompt, ApiError> {
-	return request.previous_response_id
-	           ? core::Result<Prompt, ApiError>{refuse(Code::PreviousResponseUnavailable,
-	                                                   "this caller keeps no stored responses to continue", "previous_response_id")}
-	           : core::Result<Prompt, ApiError>{fresh(request)};
-}
-
-export template<class P>
-concept Previous = requires(P& previous, json::CreateRequest const& request) {
-	{ prompt_of(request, previous) } -> std::same_as<core::Result<Prompt, ApiError>>;
-};
-
-export template<Sources S, Previous P>
+export template<Sources S, Lookup P>
 [[nodiscard]] auto admit(json::CreateRequest request, std::string_view tag, S& sources, P& previous) -> core::Result<Admitted, ApiError> {
-	auto common = validate_common(request.model, request.tools, request.tool_choice, request.format, request.effort,
+	auto common = validate_common(request.model, request.tools, request.tool_choice, request.effort,
 	                              request.max_output_tokens, "max_output_tokens", request.temperature, request.top_p, sources.draw());
 	if (!common) { return std::unexpected(common.error()); }
 	auto prompt = prompt_of(request, previous);
@@ -240,8 +235,9 @@ export template<Sources S, Previous P>
 		input.push_back(json::StoredInput{.id = fresh_id(sources, input_prefix(request.input[i])), .item = std::move(request.input[i])});
 	}
 	return Admitted{
-	    .submission = Submission{.tag = std::string{tag}, .prompt = *std::move(prompt), .grammar = std::move(common->grammar),
-	                             .tools = std::move(request.tools), .sampling = common->sampling, .limit = common->limit},
+	    .binding = Binding{.tag = std::string{tag}, .prompt = *std::move(prompt),
+	                             .tools = std::move(request.tools), .choice = std::move(request.tool_choice),
+	                             .format = std::move(request.format), .effort = request.effort, .sampling = common->sampling, .limit = common->limit},
 	    .response = std::move(response), .input = std::move(input), .delivery = request.delivery,
 	};
 }
@@ -258,13 +254,14 @@ export template<Sources S>
 	auto const limit_param =
 	    request.limit_field == json::TokenLimitField::MaxTokens ? std::string_view{"max_tokens"} : std::string_view{"max_completion_tokens"};
 	auto const seed = request.seed ? std::bit_cast<std::uint64_t>(*request.seed) : sources.draw();
-	return validate_common(request.model, request.tools, request.tool_choice, request.format, request.effort, request.max_completion_tokens,
+	return validate_common(request.model, request.tools, request.tool_choice, request.effort, request.max_completion_tokens,
 	                       limit_param, request.temperature, request.top_p, seed)
 	    .transform([&](CommonChecked common) {
 		    auto conv = chat::chat_conversation({.messages = request.messages, .tools = request.tools, .effort = request.effort});
 		    return AdmittedChat{
-		        .submission = Submission{.tag = std::string{tag}, .prompt = Fresh{.conversation = std::move(conv)},
-		                                 .grammar = std::move(common.grammar), .tools = std::move(request.tools),
+		        .binding = Binding{.tag = std::string{tag}, .prompt = Fresh{.conversation = std::move(conv)},
+		                                 .tools = std::move(request.tools), .choice = std::move(request.tool_choice),
+	                             .format = std::move(request.format), .effort = request.effort,
 		                                 .sampling = common.sampling, .limit = common.limit,
 		                                 .logprobs = request.logprobs, .top_logprobs = top_logprobs},
 		        .completion_id = fresh_id(sources, "chatcmpl"),
@@ -288,24 +285,14 @@ public:
 		});
 	}
 
-	template<Sources S, Previous P>
+	template<Sources S, Lookup P>
 	[[nodiscard]] auto admit_padded(json::PaddedView body, std::string_view tag, S& sources, P& previous) -> core::Result<Admitted, ApiError> {
 		return decoder_.decode(body).transform_error(refusal).and_then(
-		    [&](json::CreateRequest req) { return admit(std::move(req), tag, sources, previous); });
-	}
-	template<Sources S, Previous P>
-	[[nodiscard]] auto admit_text(std::string_view body, std::string_view tag, S& sources, P& previous) -> core::Result<Admitted, ApiError> {
-		return decoder_.decode_copy(body).transform_error(refusal).and_then(
 		    [&](json::CreateRequest req) { return admit(std::move(req), tag, sources, previous); });
 	}
 	template<Sources S>
 	[[nodiscard]] auto admit_chat_padded(json::PaddedView body, std::string_view tag, S& sources) -> core::Result<AdmittedChat, ApiError> {
 		return chat_decoder_.decode(body).transform_error(refusal).and_then(
-		    [&](json::ChatCompletionRequest req) { return admit_chat(std::move(req), tag, sources); });
-	}
-	template<Sources S>
-	[[nodiscard]] auto admit_chat_text(std::string_view body, std::string_view tag, S& sources) -> core::Result<AdmittedChat, ApiError> {
-		return chat_decoder_.decode_copy(body).transform_error(refusal).and_then(
 		    [&](json::ChatCompletionRequest req) { return admit_chat(std::move(req), tag, sources); });
 	}
 
@@ -315,18 +302,5 @@ private:
 	json::RequestDecoder decoder_;
 	json::ChatRequestDecoder chat_decoder_;
 };
-
-export template<Sources S>
-[[nodiscard]] auto say(std::string text, std::string_view tag, S& sources) -> core::Result<Admitted, ApiError> {
-	auto storeless = Storeless{};
-	return admit(json::CreateRequest{.model = std::nullopt,
-	                                 .input = {json::MessageItem{.role = json::Role::User, .text = std::move(text)}},
-	                                 .instructions = std::nullopt, .tools = {}, .tool_choice = json::ToolChoiceMode::Auto,
-	                                 .format = json::TextFormatMode::Text, .effort = json::Effort::High,
-	                                 .max_output_tokens = std::nullopt, .temperature = std::nullopt, .top_p = std::nullopt,
-	                                 .delivery = json::Delivery::Whole, .storage = json::Storage::Unstored,
-	                                 .previous_response_id = std::nullopt, .metadata = {}},
-	             tag, sources, storeless);
-}
 
 }

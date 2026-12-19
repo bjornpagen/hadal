@@ -9,7 +9,7 @@ import :core;
 namespace engine::json {
 
 export enum class Role : std::uint8_t { User, Assistant, System, Developer };
-export enum class GrammarSyntax : std::uint8_t { Lark, HadalLark, Regex };
+export enum class GrammarSyntax : std::uint8_t { Lark, Typecomb, Regex };
 export enum class ToolChoiceMode : std::uint8_t { None, Auto, Required };
 export enum class TextFormatMode : std::uint8_t { Text, JsonObject };
 export enum class Effort : std::uint8_t { None, Low, High, XHigh };
@@ -118,7 +118,7 @@ inline constexpr auto effort_names = core::EnumMap<Effort, 4>{{{
 inline constexpr auto tool_choice_names = core::EnumMap<ToolChoiceMode, 3>{{{
     {"none", ToolChoiceMode::None}, {"auto", ToolChoiceMode::Auto}, {"required", ToolChoiceMode::Required},
 }}};
-inline constexpr auto grammar_syntax_names = core::EnumMap<GrammarSyntax, 3>{{{{"lark", GrammarSyntax::Lark}, {"hadal-lark", GrammarSyntax::HadalLark}, {"regex", GrammarSyntax::Regex}}}};
+inline constexpr auto grammar_syntax_names = core::EnumMap<GrammarSyntax, 3>{{{{"lark", GrammarSyntax::Lark}, {"typecomb", GrammarSyntax::Typecomb}, {"regex", GrammarSyntax::Regex}}}};
 inline constexpr auto text_format_names = core::EnumMap<TextFormatMode, 2>{{{{"text", TextFormatMode::Text}, {"json_object", TextFormatMode::JsonObject}}}};
 static_assert(role_names.valid_unique() && effort_names.valid_unique() && tool_choice_names.valid_unique() &&
               grammar_syntax_names.valid_unique() && text_format_names.valid_unique());

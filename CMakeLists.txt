@@ -248,13 +248,13 @@ endforeach()
 # Hard physical LOC cap enforced on every ctest run (preventing bloat creep across zones).
 engine_loc_gate(BUDGETS
 	apps:2600
-	bench:2750
+	bench:4200
 	cmake:750
-	device:15500
+	device:14050
 	foreign:5250
 	linux:860
-	src:30000
-	tests:23200
+	src:29200
+	tests:24000
 	unsafe:3250
 	TOTAL:83500
 )

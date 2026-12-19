@@ -12,24 +12,9 @@ namespace support = engine::grammar_support;
 namespace t = engine::testing;
 
 using Texts = std::vector<std::string_view>;
-using Event = support::DecodedEvent;
 
 [[nodiscard]] auto behaves(grammar::Vocabulary const& bytes, std::string_view lark, Texts const& accepted, Texts const& rejected) -> bool {
 	return support::check_behaves(grammar::compile_lark(lark), bytes, accepted, rejected);
-}
-
-[[nodiscard]] constexpr auto tok(std::uint32_t id, std::uint32_t s, std::uint32_t e) -> Event { return {.tag = 0, .id = id, .branch = 0, .start = s, .end = e}; }
-[[nodiscard]] constexpr auto red(std::uint32_t id, std::uint32_t b, std::uint32_t s, std::uint32_t e) -> Event { return {.tag = 1, .id = id, .branch = b, .start = s, .end = e}; }
-
-auto check_tape(t::Context& ctx, grammar::Grammar const& compiled, std::array<std::uint8_t, 32> const& digest, std::string_view input,
-                std::span<Event const> expected, std::string_view label) -> void {
-	auto const tape = grammar::extract_derivation_tape(compiled, input, digest);
-	auto const decoded = tape ? support::decode_tape(*tape) : std::nullopt;
-	if (!ctx.expect(decoded.has_value(), label) || !decoded) { return; }
-	ctx.expect_eq(decoded->flags, grammar::tape_flag_unambiguous);
-	ctx.expect(decoded->sha256 == digest, label);
-	ctx.expect_eq(decoded->text, std::string{input});
-	ctx.expect(std::ranges::equal(decoded->events, expected), label);
 }
 
 struct BehaviorCase {
@@ -170,107 +155,6 @@ auto main(int argc, char** argv) -> int {
 		ctx.expect(behaves(vocab, "start: (ABCD | A | BC | B | C | X)+\nA: \"a\"\nB: \"b\"\nC: \"c\"\nBC: \"bc\"\nABCD: \"abcd\"\nX: \"x\"\n",
 		                   {"abx", "abcx", "abcdx", "ab", "abc", "ababc"}, {"abz"}),
 		           "chained multi-byte rollback");
-	});
-	suite.add("derivation_tape_unambiguous_and_metadata", [&](t::Context& ctx) {
-		auto const& vocab = get_bytes();
-		auto const lark_text = std::string_view{"start: expr\nexpr: expr \"+\" NUM | NUM\nNUM: /[0-9]+/\n"};
-		auto const compiled = grammar::compile_lark(lark_text);
-		if (!ctx.expect(compiled.has_value(), "arithmetic grammar compiles")) { return; }
-		if (auto const meta = compiled->lark_meta(); ctx.expect(meta.has_value(), "lark metadata populated")) {
-			ctx.expect_eq(meta->rules.size(), std::size_t{2});
-			ctx.expect_eq(meta->rules[0].name, std::string{"start"});
-			ctx.expect_eq(meta->rules[0].branches, std::uint32_t{1});
-			ctx.expect_eq(meta->rules[1].name, std::string{"expr"});
-			ctx.expect_eq(meta->rules[1].branches, std::uint32_t{2});
-			ctx.expect_eq(meta->terminals.size(), std::size_t{1});
-			ctx.expect_eq(meta->terminals[0], std::string{"NUM"});
-		}
-		auto matcher = grammar::Matcher::make(*compiled, support::byte_layout);
-		for (auto const ch : std::string_view{"1+23+4"}) { ctx.expect(matcher.advance(vocab, std::bit_cast<std::uint8_t>(ch)).has_value(), "advances"); }
-		auto const digest = support::sha256_bytes(lark_text);
-		auto const before = matcher.extract_derivation_tape(digest);
-		ctx.expect(matcher.advance(vocab, support::byte_end).has_value(), "commits EOS");
-		auto const after = matcher.extract_derivation_tape(digest);
-		if (!ctx.expect(before.has_value() && after.has_value(), "tapes extracted")) { return; }
-		ctx.expect(*before == *after, "tape identical before and after EOS");
-		auto const expected = std::array<Event, 7>{
-		    tok(0, 0, 1), red(1, 1, 0, 1), tok(0, 2, 4), red(1, 0, 0, 4), tok(0, 5, 6), red(1, 0, 0, 6), red(0, 0, 0, 6),
-		};
-		if (auto const decoded = support::decode_tape(*after); ctx.expect(decoded.has_value(), "tape decodes cleanly") && decoded) {
-			ctx.expect_eq(decoded->flags, grammar::tape_flag_unambiguous);
-			ctx.expect(decoded->sha256 == digest, "exact 32-byte SHA-256 embedded");
-			ctx.expect_eq(decoded->text, std::string{"1+23+4"});
-			ctx.expect(std::ranges::equal(decoded->events, expected), "exact post-order TOK and REDUCE sequence");
-		}
-	});
-	suite.add("derivation_tape_leo_unfolding", [&](t::Context& ctx) {
-		auto const right_rec = std::string_view{"start: \"a\" start | \"a\"\n"};
-		auto const compiled = grammar::compile_lark(right_rec);
-		if (!ctx.expect(compiled.has_value(), "compiles")) { return; }
-		auto const input = std::string(5000, 'a');
-		auto const tape = grammar::extract_derivation_tape(*compiled, input, support::sha256_bytes(right_rec));
-		auto const decoded = tape ? support::decode_tape(*tape) : std::nullopt;
-		if (!ctx.expect(decoded.has_value(), "5000-element Leo tape decodes") || !decoded) { return; }
-		ctx.expect_eq(decoded->flags, grammar::tape_flag_unambiguous);
-		ctx.expect_eq(decoded->text, input);
-		ctx.expect_eq(decoded->events.size(), std::size_t{5000});
-		ctx.expect(decoded->events.front() == red(0, 1, 4999, 5000), "innermost base first");
-		ctx.expect(decoded->events[1] == red(0, 0, 4998, 5000), "second wraps [4998, 5000)");
-		ctx.expect(decoded->events.back() == red(0, 0, 0, 5000), "outermost spans [0, 5000)");
-		auto const mutual = std::string_view{"start: a\na: \"x\" b\nb: a | \"y\"\n"};
-		if (auto const cm = grammar::compile_lark(mutual); ctx.expect(cm.has_value(), "mutual compiles")) {
-			check_tape(ctx, *cm, support::sha256_bytes(mutual), "xxy",
-			           std::array<Event, 5>{red(2, 1, 2, 3), red(1, 0, 1, 3), red(2, 0, 1, 3), red(1, 0, 0, 3), red(0, 0, 0, 3)},
-			           "mutual unit-rule Leo chain exact post-order");
-		}
-	});
-	suite.add("derivation_tape_ignore_rollback_and_nullable_terminal", [&](t::Context& ctx) {
-		auto const ignored = std::string_view{"start: NUM (\",\" NUM)*\n%import common.NUMBER -> NUM\n%import common.WS\n%ignore WS\n"};
-		if (auto const cg = grammar::compile_lark(ignored); ctx.expect(cg.has_value(), "ignore compiles")) {
-			auto const d = support::sha256_bytes(ignored);
-			check_tape(ctx, *cg, d, " 1 , 23 ", std::array<Event, 3>{tok(0, 1, 2), tok(0, 5, 7), red(0, 0, 1, 7)}, "ignore trimmed spans");
-			check_tape(ctx, *cg, d, " 7 ", std::array<Event, 2>{tok(0, 1, 2), red(0, 0, 1, 2)}, "single item trimmed span");
-		}
-		auto const rollback = std::string_view{"start: (FLOAT | NUM | DOT | IDENT)+\nNUM: /[0-9]+/\nFLOAT: /[0-9]+\\.[0-9]+/\nDOT: /\\./\nIDENT: /[a-z]+/\n"};
-		if (auto const cg = grammar::compile_lark(rollback); ctx.expect(cg.has_value(), "rollback compiles")) {
-			check_tape(ctx, *cg, support::sha256_bytes(rollback), "12.foo",
-			           std::array<Event, 4>{tok(0, 0, 2), tok(2, 2, 3), tok(3, 3, 6), red(0, 0, 0, 6)}, "rollback byte offsets");
-		}
-		auto const nullable = std::string_view{"start: OPT \"x\"\nOPT: /[a-z]*/\n%ignore \" \"\n"};
-		if (auto const cg = grammar::compile_lark(nullable); ctx.expect(cg.has_value(), "nullable compiles")) {
-			auto const d = support::sha256_bytes(nullable);
-			check_tape(ctx, *cg, d, " x ", std::array<Event, 2>{tok(0, 1, 1), red(0, 0, 1, 2)}, "empty nullable terminal span");
-			check_tape(ctx, *cg, d, " hi x ", std::array<Event, 2>{tok(0, 1, 3), red(0, 0, 1, 5)}, "non-empty nullable terminal span");
-		}
-	});
-	suite.add("derivation_tape_ambiguous_stops_early", [&](t::Context& ctx) {
-		struct Case { std::string_view lark; std::string_view input; std::string_view label; };
-		auto constexpr cases = std::to_array<Case>({
-		    {.lark = "start: expr\nexpr: expr \"+\" expr | NUM\nNUM: /[0-9]+/\n", .input = "1+2+3", .label = "ambiguous infix"},
-		    {.lark = "start: a | b\na: \"x\"\nb: \"x\"\n", .input = "x", .label = "ambiguous duplicate branches"},
-		    {.lark = "start: a\na: a | \"x\"\n", .input = "x", .label = "ambiguous unit cycle"},
-		    {.lark = "start: \"a\" start | \"a\" \"a\" start | \"a\"\n", .input = "aaa", .label = "ambiguous right recursion"},
-		});
-		for (auto const& tc : cases) {
-			auto const compiled = grammar::compile_lark(tc.lark);
-			auto const digest = support::sha256_bytes(tc.lark);
-			auto const tape = compiled ? grammar::extract_derivation_tape(*compiled, tc.input, digest) : std::nullopt;
-			auto const decoded = tape ? support::decode_tape(*tape) : std::nullopt;
-			if (!ctx.expect(decoded.has_value(), tc.label) || !tape || !decoded) { continue; }
-			ctx.expect_eq(tape->size(), grammar::tape_header_bytes + tc.input.size());
-			ctx.expect_eq(decoded->flags, std::uint32_t{0});
-			ctx.expect(decoded->events.empty(), tc.label);
-			ctx.expect(decoded->sha256 == digest, tc.label);
-			ctx.expect_eq(decoded->text, std::string{tc.input});
-		}
-	});
-	suite.add("base64_encode_rfc4648_vectors", [](t::Context& ctx) {
-		for (auto const& [in, out] : std::to_array<std::pair<std::string_view, std::string_view>>(
-		         {{"", ""}, {"f", "Zg=="}, {"fo", "Zm8="}, {"foo", "Zm9v"}, {"foob", "Zm9vYg=="}, {"fooba", "Zm9vYmE="}, {"foobar", "Zm9vYmFy"}})) {
-			auto raw = std::vector<std::uint8_t>{};
-			for (auto const c : in) { raw.push_back(std::bit_cast<std::uint8_t>(c)); }
-			ctx.expect_eq(grammar::base64_encode(raw), std::string{out});
-		}
 	});
 	return suite.run(argc, argv);
 }

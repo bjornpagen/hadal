@@ -242,6 +242,7 @@ struct PrefillLmHeadParams {
 	sampling::Rule rule;
 	qwen4::StepResults* results;
 	qwen4::ScoreOutput score_output;
+	qwen4::LogitWork work;
 };
 
 template<class... T>

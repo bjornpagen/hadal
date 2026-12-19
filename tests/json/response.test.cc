@@ -109,7 +109,7 @@ enum class Shown : std::uint8_t { Opening, Whole };
 		    auto const syntax_name = [](json::GrammarSyntax s) -> std::string_view {
 			    switch (s) {
 			    case json::GrammarSyntax::Lark: return "lark";
-			    case json::GrammarSyntax::HadalLark: return "hadal-lark";
+			    case json::GrammarSyntax::Typecomb: return "typecomb";
 			    case json::GrammarSyntax::Regex: return "regex";
 			    }
 			    std::unreachable();

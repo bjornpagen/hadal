@@ -76,12 +76,15 @@ def read_row(entries: Any, target: int, site: str) -> dict[int, float]:
     return scores
 
 
-def read_scores(path: pathlib.Path, model: str, tier: str, digest: str, prompts: dict[str, list[int]]) -> dict:
+def read_scores(path: pathlib.Path, model: str, tier: str, digest: str, prompts: dict[str, list[int]],
+                sources: str | None = None) -> dict:
     doc = read_json(path)
     if not isinstance(doc, dict) or type(doc.get("schema_version")) is not int or doc["schema_version"] != 2 or doc.get("corpus_sha256") != digest:
         fail_closed(f"{path} score format or corpus digest mismatch")
     if doc.get("model") != model or doc.get("tier") != tier:
         fail_closed(f"{path} expected {model} tier {tier}")
+    if sources is not None and doc.get("sources_sha256") != sources:
+        fail_closed(f"{path} student provenance differs from the served source checkpoint")
     seqs = doc.get("sequences")
     if not isinstance(seqs, dict) or seqs.keys() != prompts.keys():
         fail_closed(f"{path} sequence IDs differ from the corpus")
@@ -131,6 +134,7 @@ def main() -> int:
     p.add_argument("--student-logprobs", type=pathlib.Path)
     p.add_argument("--tier", choices=NLL_LIMIT)
     p.add_argument("--model", default=DEFAULT_MODEL_ID)
+    p.add_argument("--sources-sha256", help="source checkpoint digest from the served bundle")
     p.add_argument("--max-kl", type=float)
     args = p.parse_args()
     if not 2 <= args.max_eval_tokens <= MODEL_MAX_POSITIONS or args.top_k < 2:
@@ -138,25 +142,27 @@ def main() -> int:
     prompts = load_prompts(args.prompts_file, args.max_eval_tokens)
     digest = hashlib.sha256(args.prompts_file.read_bytes()).hexdigest()
     if args.dump_teacher_only:
-        if args.student_logprobs or args.tier or args.max_kl is not None:
+        if args.student_logprobs or args.tier or args.sources_sha256 is not None or args.max_kl is not None:
             fail_closed("student and threshold options require --teacher-cache")
         write_json(args.out, {"schema_version": 2, "corpus_sha256": digest, "model": args.teacher_model, "tier": "BF16",
                               "sequences": teacher_scores(args.teacher_model, prompts, args.top_k)})
         return 0
     if args.tier is None or args.student_logprobs is None:
         fail_closed("comparison needs --tier and --student-logprobs")
-    if args.max_kl is not None and not 0 <= args.max_kl < math.inf:
-        fail_closed("--max-kl must be finite and nonnegative")
+    if args.max_kl is None or not 0 <= args.max_kl < math.inf:
+        fail_closed("comparison requires a finite nonnegative --max-kl fixed before the run")
+    if not args.sources_sha256 or len(args.sources_sha256) != 64 or any(c not in "0123456789abcdef" for c in args.sources_sha256):
+        fail_closed("comparison requires --sources-sha256 in lowercase hexadecimal")
     t = read_scores(args.teacher_cache, args.teacher_model, "BF16", digest, prompts)
-    s = read_scores(args.student_logprobs, args.model, args.tier, digest, prompts)
+    s = read_scores(args.student_logprobs, args.model, args.tier, digest, prompts, args.sources_sha256)
     metrics = evaluate(prompts, t, s, args.top_k)
     kl = metrics["kl_topk_mean"]
-    passed = metrics["delta_nll"] <= NLL_LIMIT[args.tier] and (args.max_kl is None or (kl is not None and kl <= args.max_kl))
+    passed = metrics["delta_nll"] <= NLL_LIMIT[args.tier] and kl is not None and kl <= args.max_kl
     status = "passed" if passed else "failed"
     write_json(args.out, {"schema_version": 2, "timestamp_utc": utc_stamp(), "status": status, "tier": args.tier,
                           "teacher_model": args.teacher_model, "student_model": args.model, "corpus_sha256": digest,
-                          "max_delta_nll": NLL_LIMIT[args.tier], "top_k": args.top_k, "max_kl": args.max_kl, **metrics})
-    print(f"{status} | {metrics['total_scored_tokens']} tokens | delta NLL {metrics['delta_nll']:+.6f} | top-{args.top_k} KL {kl}")
+                          "sources_sha256": args.sources_sha256, "max_delta_nll": NLL_LIMIT[args.tier], "top_k": args.top_k, "max_kl": args.max_kl, **metrics})
+    print(f"{status} | {metrics['total_scored_tokens']} tokens | delta NLL {metrics['delta_nll']:+.6f} | renormalized top-{args.top_k} KL {kl} over {metrics['kl_positions']} positions")
     return 0 if passed else 1
 
 

@@ -169,7 +169,7 @@ enum class HcKind : std::uint8_t { Block, Mixer };
 	return shard;
 }
 
-export [[nodiscard]] auto resolve_card_weights(BakedBundle const& bundle, model::Card card, driver::CUdeviceptr weights_slab_base,
+export [[nodiscard]] auto resolve_card_weights(auto const& bundle, model::Card card, driver::CUdeviceptr weights_slab_base,
                                                std::size_t weights_slab_bytes, driver::CUdeviceptr host_embed_addr,
                                                driver::CUdeviceptr host_df2_pred_addr)
     -> core::Result<CardWeightTables, EngineError> {
@@ -269,7 +269,7 @@ export [[nodiscard]] auto resolve_card_weights(BakedBundle const& bundle, model:
 
 /** Both card mappings and their copy plans must live through the final transfer. */
 export [[nodiscard]] auto upload_bundle_weights(
-    BakedBundle& bundle, std::array<driver::Context, model::cards> const& contexts,
+    auto& bundle, std::array<driver::Context, model::cards> const& contexts,
     std::array<driver::Stream, model::cards> const& transfer_streams, std::array<driver::Event, model::cards> const& completions,
     std::array<driver::VmmBuffer, model::cards> const& weights_slabs,
     std::array<driver::VmmBuffer, model::cards> const& state_slabs, std::array<driver::VmmBuffer, model::cards> const& workspace_slabs,

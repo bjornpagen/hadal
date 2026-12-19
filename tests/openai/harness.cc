@@ -64,7 +64,8 @@ struct Harness {
 
 	[[nodiscard]] auto ask(client::Client& peer, std::string_view request) -> std::optional<client::Parsed> {
 		auto const before = client::parse_responses(peer.received).complete.size();
-		if (!push(peer, request) || !pump(peer, [&] { return client::parse_responses(peer.received).complete.size() > before; }, 10000ms)) {
+		// Asynchronous admission can span many reactor turns. Observe the server's own deadline for a terminal response.
+		if (!push(peer, request) || !pump(peer, [&] { return client::parse_responses(peer.received).complete.size() > before; }, openai::read_timeout)) {
 			return std::nullopt;
 		}
 		return client::parse_responses(peer.received).complete[before];
@@ -76,7 +77,7 @@ export template<class Service, class Make>
 	auto server = openai::Server::open({.endpoint = {.address = net::loopback, .port = 0},
 	                                    .read_timeout = timeouts.read, .write_timeout = timeouts.write, .id_seed = 11});
 	if (!server) { std::println("server open failed: errno {}", server.error().code); return nullptr; }
-	auto service = Service::open(make(server->poster()), sources);
+	auto service = Service::open(make(server->poster()), sources, server->poster());
 	return service ? std::make_unique<Harness<Service>>(Harness<Service>{.server = std::move(*server), .service = std::move(*service)}) : nullptr;
 }
 

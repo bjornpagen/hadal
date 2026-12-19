@@ -176,20 +176,25 @@ auto running_cancel_releases_at_boundary(t::Context& ctx) -> void {
 
 auto forks_share_stored_response(t::Context& ctx) -> void {
 	auto run = World<roomy>{10, world::Waits::Possible};
-	if (!ctx.expect(run.submit(script(distinct(40, 30), {}, 7, 99)).has_value() && drain(run), "initial")) { return; }
+	auto const prompt = distinct(40, 30);
+	if (!ctx.expect(run.submit(script(prompt, {}, 7, 99)).has_value() && drain(run), "initial")) { return; }
 	auto const ended = core::alternative<sched::Finished>(run.events().back());
 	auto const trunc = ended ? core::alternative<sched::Truncated>(ended->ending) : std::nullopt;
 	if (!trunc) { ctx.expect(false, "Truncated"); return; }
 	auto const stored = trunc->sequence;
 	auto const closed = std::vector<Token>{stored.begin(), stored.end() - 1};
-	ctx.expect(std::ranges::any_of(run.scheduler().cache().entries(), [&](auto const& e) { return e.tokens == closed; }), "closed cached");
+	auto const entries = run.scheduler().cache().entries();
+	auto const prior = std::vector<Token>{prompt.begin(), prompt.end() - 1};
+	auto const start = std::ranges::find_if(entries, [&](auto const& e) { return e.tokens == prior; });
+	auto const finish = std::ranges::find_if(entries, [&](auto const& e) { return e.tokens == closed; });
+	if (!ctx.expect(entries.size() == 2 && start != entries.end() && finish != entries.end(), "both prompt and response cached")) { return; }
 	constexpr auto forks = model::slots - 2;
 	auto const first = run.cycles().size();
 	auto const before = admissions(run).size();
 	for (auto i = Count{0}; i < forks; ++i) {
-		auto prompt = stored;
-		prompt.append_range(distinct(700 + (i * 11), 5));
-		if (!ctx.expect(run.submit(script(std::move(prompt), {}, 3, 200 + i)).has_value(), "submit fork")) { return; }
+		auto branch = stored;
+		branch.append_range(distinct(700 + (i * 11), 5));
+		if (!ctx.expect(run.submit(script(std::move(branch), {}, 3, 200 + i)).has_value(), "submit fork")) { return; }
 	}
 	if (!ctx.expect(run.plan(), "plan forks")) { return; }
 	auto const& pool = run.scheduler().pool();
@@ -199,10 +204,13 @@ auto forks_share_stored_response(t::Context& ctx) -> void {
 	}
 	if (ctx.expect_eq(slots.size(), forks)) {
 		for (auto e = Count{0}; e < closed.size() / roomy.block_tokens; ++e) {
-			auto const block = pool.entry(slots.front(), e);
-			ctx.expect(std::ranges::all_of(slots, [&](kv::Slot s) { return pool.entry(s, e) == block; }) &&
-			               pool.references(block) == kv::References{.tables = forks, .held = 1},
-			           "all forks share exact KV block with refcount == forks + cache");
+			auto const block = finish->blocks.at(e);
+			// The prompt snapshot also retains full pages. Its partial tail detached before generation.
+			auto const shared = e < prior.size() / roomy.block_tokens;
+			ctx.expect((e >= start->blocks.size() || (start->blocks[e] == block) == shared) &&
+			               std::ranges::all_of(slots, [&](kv::Slot s) { return pool.entry(s, e) == block; }) &&
+			               pool.references(block) == kv::References{.tables = forks, .held = shared ? 2UZ : 1UZ},
+			           "each fork and each snapshot retains the exact response page");
 		}
 	}
 	run.settle();

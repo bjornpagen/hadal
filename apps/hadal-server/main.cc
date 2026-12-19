@@ -37,7 +37,7 @@ using CliAction = std::variant<cli::HelpRequested, cli::VersionRequested, Server
 	    "Usage:\n"
 	    "  {0} --image <stem-or-path.qw4i> [options]\n\n"
 	    "Required:\n"
-	    "  --image <stem-or-path.qw4i>  Baked QW4I v2 bundle stem or sibling .qw4i file.\n"
+	    "  --image <stem-or-path.qw4i>  Baked QW4I v3 bundle stem or sibling .qw4i file.\n"
 	    "                               Requires {1}.\n\n"
 	    "Options:\n"
 	    "  --host <ip>                  IPv4 bind address or localhost (default: 127.0.0.1).\n"

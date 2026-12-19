@@ -35,12 +35,8 @@ struct BruteMatch {
 	for (auto len = std::min(suffix.size(), tokens.size() - 1); len >= 1; --len) {
 		auto const needle = suffix.last(len);
 		auto latest_non_tail = std::optional<std::size_t>{};
-		for (auto end = len - 1; end < tokens.size(); ++end) {
-			if (std::ranges::equal(tokens.subspan(end + 1 - len, len), needle)) {
-				if (end + 1 < tokens.size()) {
-					latest_non_tail = end;
-				}
-			}
+		for (auto end = len - 1; end + 1 < tokens.size(); ++end) {
+			if (std::ranges::equal(tokens.subspan(end + 1 - len, len), needle)) { latest_non_tail = end; }
 		}
 		if (latest_non_tail) {
 			auto const cont_pos = *latest_non_tail + 1;
@@ -331,9 +327,21 @@ auto grammar_jump_forward_extension_and_rollback_safety(t::Context& ctx, tokeniz
 	ctx.expect(matcher.committed() == initial_committed && !matcher.ended() &&
 	               matcher.mask(vocab.vocabulary).value().count() == initial_allowed,
 	           "matcher rolled back cleanly after Jump-Forward");
+	auto const expanded = matcher.probe(vocab.vocabulary, [&](grammar::Matcher& trial) -> core::Result<void, grammar::MatchError> {
+		for (auto const id : jump->tokens) {
+			if (auto step = trial.advance(vocab.vocabulary, id); !step) { return step; }
+			if (auto next = trial.mask(vocab.vocabulary); !next) { return std::unexpected(next.error()); }
+		}
+		return {};
+	});
+	ctx.expect(expanded.has_value(), "the verifier reuses the same forced and suffix route");
+	ctx.expect_eq(matcher.mask_builds(), jump->tokens.size() + 1);
 	for (auto const id : jump->tokens) {
 		ctx.expect(matcher.advance(vocab.vocabulary, id).has_value(), "Jump-Forward token is grammar-legal");
 	}
+	matcher.discard_tentative();
+	ctx.expect(matcher.mask(vocab.vocabulary).has_value(), "committed anchor mask remains available");
+	ctx.expect_eq(matcher.mask_builds(), jump->tokens.size() + 1);
 	ctx.expect(matcher.accepting(), "advancing forced + legal suffix accepts");
 	matcher.rollback(jump->tokens.size());
 	ctx.expect_eq(matcher.committed(), initial_committed);
@@ -365,7 +373,10 @@ auto spec_controller_adaptive_transitions(t::Context& ctx, tokenizer::Tokenizer 
 	};
 	auto const s1 = ctrl.plan_step(tok, solo_ctx, std::nullopt).value();
 	auto const wide = core::alternative<spec::SuffixWidePlan>(s1);
-	if (!ctx.expect(wide && wide->tokens.size() >= 10, "solo wide draft selected on strong suffix match")) { return; }
+	if (!wide || wide->tokens.size() < 10) {
+		ctx.expect(false, "solo wide draft selected on strong suffix match");
+		return;
+	}
 	auto committed = std::vector<Token>{wide->tokens.begin(), wide->tokens.begin() + 10};
 	committed.push_back(501);
 	ctx.expect(ctrl.on_verified(tok, spec::DraftSource::SuffixWide, wide->tokens.size(),
