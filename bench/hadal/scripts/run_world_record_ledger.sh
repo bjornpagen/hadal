@@ -16,14 +16,14 @@ sys.argv.pop(0)
 scripts = Path(sys.argv[0]).resolve().parent
 root = scripts.parents[2]
 sys.path.insert(0, str(scripts))
-from _common import DEFAULT_MODEL_ID, utc_stamp, write_json
+from _common import DEFAULT_MODEL_ID, MODEL_MAX_POSITIONS, utc_stamp, write_json
 
 stamp = utc_stamp()
 p = argparse.ArgumentParser(description="Run the Hadal measurement ledger. Skipping a stage marks it partial.")
 p.add_argument("--server", required=True, metavar="IP:PORT")
-p.add_argument("--tier", required=True, choices=("A", "B"))
+p.add_argument("--tier", required=True, choices=("A",))
 p.add_argument("--api", default="chat", choices=("chat", "responses"))
-p.add_argument("--model", default=DEFAULT_MODEL_ID)
+p.add_argument("--model", default=DEFAULT_MODEL_ID, choices=(DEFAULT_MODEL_ID,))
 p.add_argument("--hadal-bench", type=Path, default=root / "build/release/bench/hadal/hadal-bench")
 p.add_argument("--out-dir", type=Path, default=root / f"out/bench/ledger_{stamp}")
 p.add_argument("--teacher-prompts", help="JSONL corpus with id and token_ids")
@@ -32,7 +32,7 @@ p.add_argument("--student-logprobs", help="Tier scores for the same token prefix
 p.add_argument("--teacher-model")
 p.add_argument("--max-kl", type=float, help="frozen maximum renormalized teacher top-k KL")
 p.add_argument("--teacher-max-tokens", type=int)
-p.add_argument("--oc-duration", default="60")
+p.add_argument("--oc-duration", type=int, default=60)
 oc = p.add_mutually_exclusive_group(required=True)
 oc.add_argument("--bench-cmd")
 oc.add_argument("--step-log")
@@ -48,6 +48,10 @@ if not a.skip_teacher and not all(inputs):
 if not a.skip_teacher and (a.max_kl is None or not 0 <= a.max_kl < math.inf):
     p.error("provide a finite nonnegative --max-kl for teacher comparison")
 
+if a.teacher_max_tokens is not None and not 2 <= a.teacher_max_tokens <= MODEL_MAX_POSITIONS:
+    p.error("invalid --teacher-max-tokens")
+if not a.skip_oc_jitter and (a.oc_duration < 1 or not (a.step_log or a.bench_cmd)):
+    p.error("jitter checks require positive duration and a command or step log")
 bench = [a.hadal_bench, "--server", a.server, "--api", a.api, "--model", a.model]
 if a.no_status:
     bench.append("--no-status")
@@ -57,13 +61,13 @@ teacher = [sys.executable, "-B", scripts / "verify_teacher.py", "--tier", a.tier
 if a.teacher_model:
     teacher += ["--teacher-model", a.teacher_model]
 if a.teacher_max_tokens is not None:
-    teacher += ["--max-eval-tokens", a.teacher_max_tokens]
+    teacher += ["--max-eval-tokens", str(a.teacher_max_tokens)]
 needle = [sys.executable, "-B", scripts / "needle_1m.py", "--server-url", url, "--model", a.model]
-jitter = ["bash", root / "linux/tune/verify_oc_jitter.sh", "--duration-sec", a.oc_duration, "--strict"]
+jitter = ["bash", root / "linux/tune/verify_oc_jitter.sh", "--duration-sec", str(a.oc_duration), "--strict"]
 jitter += ["--step-log", a.step_log] if a.step_log else ["--bench-cmd", a.bench_cmd]
 plan = [
-    ("repeat_check", bench + ["--preset", "plan-m5-repeat-check"]),
     ("verify_teacher", None if a.skip_teacher else teacher),
+    ("repeat_check", bench + ["--preset", "plan-m5-repeat-check"]),
     ("needle_1m", None if a.skip_needle else needle),
     ("cold_prefill", bench + ["--preset", "plan-m5-prefill"]),
     ("prefix_cache", bench + ["--preset", "plan-m5-prefix-cache"]),
@@ -105,6 +109,13 @@ def metric(name, data):
     return ", ".join(rates)
 
 
+def checkpoint(artifact):
+    with urllib.request.urlopen(url + "/status", timeout=10) as response:
+        status = json.load(response)
+    write_json(out / artifact, status)
+    return status["engine"]["sources_sha256"]
+
+
 if a.dry_run and not a.skip_teacher:
     teacher += ["--sources-sha256", "<read from /status>"]
 if not a.dry_run:
@@ -112,6 +123,8 @@ if not a.dry_run:
         p.error(f"cannot execute {a.hadal_bench}")
     if not a.skip_teacher and not all(Path(f).is_file() for f in inputs):
         p.error("missing corpus or score file")
+    if a.step_log and not Path(a.step_log).is_file():
+        p.error("missing OC step log")
     out.mkdir(parents=True, exist_ok=True)
     if any(out.iterdir()):
         p.error(f"output directory must be empty: {out}")
@@ -120,11 +133,9 @@ if not a.dry_run:
         if health["status"] != "ok":
             p.error("server is not ready")
         write_json(out / "00_health.json", health)
+    sources = None if a.no_status and a.skip_teacher else checkpoint("00_status.json")
     if not a.skip_teacher:
-        with urllib.request.urlopen(url + "/status", timeout=10) as response:
-            status = json.load(response)
-        write_json(out / "00_status.json", status)
-        teacher += ["--sources-sha256", status["engine"]["sources_sha256"]]
+        teacher += ["--sources-sha256", sources]
     with (out / "00_hardware.txt").open("w") as log:
         print(stamp, os.uname(), file=log, flush=True)
         subprocess.run(["git", "-C", root, "describe", "--always", "--dirty"], stdout=log, timeout=10)
@@ -157,14 +168,19 @@ for i, (name, cmd) in enumerate(plan, 1):
         print(f"{name} failed: {exc}", file=sys.stderr)
     if artifact.is_file():
         stage["artifact"] = artifact.name
+    # No subsequent measurement can substantiate a run against a failing reference.
+    if name == "verify_teacher" and stage["status"] == "FAILED":
+        break
 
 if a.dry_run:
     sys.exit(0)
+if sources is not None and checkpoint("99_status.json") != sources:
+    stages.append({"stage": "checkpoint_identity", "status": "FAILED", "error": "source changed during measurement"})
 failed = sum(s["status"] == "FAILED" for s in stages)
 skipped = sum(s["status"] == "SKIPPED_BY_OPERATOR" for s in stages)
 status = "FAILED" if failed else "PARTIAL" if skipped else "PASSED"
 write_json(out / "ledger.json", {"schema_version": 2, "timestamp_utc": stamp, "server": a.server, "tier": a.tier,
-           "model": a.model, "status": status, "failures": failed, "skipped_by_operator": skipped, "stages": stages})
+           "model": a.model, "sources_sha256": sources, "status": status, "failures": failed, "skipped_by_operator": skipped, "stages": stages})
 md = [f"# {a.model} · Tier {a.tier} · {status}", "", f"{stamp} · {a.server}", "",
       "| Stage | Status | Measurement |", "|---|---|---|"]
 for s in stages:

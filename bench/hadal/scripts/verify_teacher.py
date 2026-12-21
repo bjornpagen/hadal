@@ -10,7 +10,7 @@ import math
 import pathlib
 from typing import Any
 
-from _common import DEFAULT_MODEL_ID, DEFAULT_TEACHER_MODEL, MODEL_MAX_POSITIONS, fail_closed, read_json, read_jsonl, utc_stamp, write_json
+from _common import DEFAULT_MODEL_ID, DEFAULT_TEACHER_MODEL, MODEL_MAX_POSITIONS, fail_closed, fresh, read_json, read_jsonl, utc_stamp, write_json
 
 NLL_LIMIT = {"A": 0.008, "B": 0.004}
 
@@ -37,10 +37,14 @@ def teacher_scores(model_id: str, prompts: dict[str, list[int]], k: int) -> dict
         fail_closed(f"BF16 scoring needs torch and transformers ({exc})")
 
     model = AutoModelForCausalLM.from_pretrained(model_id, torch_dtype=torch.bfloat16, device_map="auto", trust_remote_code=False)
+    if model.dtype != torch.bfloat16 or getattr(model, "is_quantized", False):
+        fail_closed("reference scoring requires an unquantized BF16 teacher")
     model.eval()
     sequences = {}
     with torch.inference_mode():
         for sid, ids in prompts.items():
+            if max(ids) >= model.get_input_embeddings().num_embeddings or k > model.get_output_embeddings().weight.size(0):
+                fail_closed(f"token or top-k exceeds the teacher vocabulary for {sid}")
             tokens = torch.tensor([ids], dtype=torch.long, device=model.device)
             # Position i predicts token i+1. The last token has no target.
             logits = model(input_ids=tokens[:, :-1], use_cache=False).logits[0]
@@ -52,6 +56,7 @@ def teacher_scores(model_id: str, prompts: dict[str, list[int]], k: int) -> dict
                 row = [[i, v] for i, v in zip(ranked, probs)]
                 if tid not in ranked:
                     row.append([tid, lp])
+                read_row(row, tid, f"teacher {sid}[{len(rows)}]")
                 rows.append(row)
             sequences[sid] = rows
     return sequences
@@ -77,7 +82,7 @@ def read_row(entries: Any, target: int, site: str) -> dict[int, float]:
 
 
 def read_scores(path: pathlib.Path, model: str, tier: str, digest: str, prompts: dict[str, list[int]],
-                sources: str | None = None) -> dict:
+                sources: str | None = None, k: int | None = None) -> dict:
     doc = read_json(path)
     if not isinstance(doc, dict) or type(doc.get("schema_version")) is not int or doc["schema_version"] != 2 or doc.get("corpus_sha256") != digest:
         fail_closed(f"{path} score format or corpus digest mismatch")
@@ -85,12 +90,21 @@ def read_scores(path: pathlib.Path, model: str, tier: str, digest: str, prompts:
         fail_closed(f"{path} expected {model} tier {tier}")
     if sources is not None and doc.get("sources_sha256") != sources:
         fail_closed(f"{path} student provenance differs from the served source checkpoint")
+    width = doc.get("top_k")
+    if tier == "BF16" and (type(width) is not int or width < 2 or (k is not None and k != width)):
+        fail_closed(f"{path} missing or mismatched teacher top_k")
     seqs = doc.get("sequences")
     if not isinstance(seqs, dict) or seqs.keys() != prompts.keys():
         fail_closed(f"{path} sequence IDs differ from the corpus")
     for sid, ids in prompts.items():
         if not isinstance(seqs[sid], list) or len(seqs[sid]) != len(ids) - 1:
             fail_closed(f"{path} needs {len(ids)-1} scored positions for {sid}")
+        for pos, target in enumerate(ids[1:]):
+            row = read_row(seqs[sid][pos], target, f"{tier} {sid}[{pos}]")
+            # Only an out-of-top-k target can extend the teacher support by one.
+            if tier == "BF16" and len(row) != width and not (len(row) == width + 1 and row[target] == min(row.values())):
+                fail_closed(f"{path} invalid top-{width} support at {sid}[{pos}]")
+            seqs[sid][pos] = row
     return seqs
 
 
@@ -103,11 +117,11 @@ def normalized(scores: dict[int, float], ids: list[int]) -> list[float]:
 
 def evaluate(prompts: dict, teacher: dict, student: dict, k: int) -> dict:
     count = covered = 0
-    nll_t = nll_s = kl = 0.0
+    nll_t = nll_s = kl = delta = 0.0
     for sid, ids in prompts.items():
         for pos, target in enumerate(ids[1:]):
-            t = read_row(teacher[sid][pos], target, f"teacher {sid}[{pos}]")
-            s = read_row(student[sid][pos], target, f"student {sid}[{pos}]")
+            t, s = teacher[sid][pos], student[sid][pos]
+            delta += t[target] - s[target]
             count += 1
             nll_t -= t[target]
             nll_s -= s[target]
@@ -118,7 +132,7 @@ def evaluate(prompts: dict, teacher: dict, student: dict, k: int) -> dict:
                 kl += max(0.0, math.fsum(math.exp(x) * (x - y) for x, y in zip(p, q)))
                 covered += 1
     return {"total_scored_tokens": count, "teacher_nll": nll_t / count, "student_nll": nll_s / count,
-            "delta_nll": (nll_s - nll_t) / count, "kl_positions": covered, "kl_topk_mean": kl / count if covered == count else None}
+            "delta_nll": delta / count, "kl_positions": covered, "kl_topk_mean": kl / count if covered == count else None}
 
 
 def main() -> int:
@@ -137,6 +151,7 @@ def main() -> int:
     p.add_argument("--sources-sha256", help="source checkpoint digest from the served bundle")
     p.add_argument("--max-kl", type=float)
     args = p.parse_args()
+    fresh(args.out)
     if not 2 <= args.max_eval_tokens <= MODEL_MAX_POSITIONS or args.top_k < 2:
         fail_closed("invalid token limit or top-k")
     prompts = load_prompts(args.prompts_file, args.max_eval_tokens)
@@ -144,7 +159,7 @@ def main() -> int:
     if args.dump_teacher_only:
         if args.student_logprobs or args.tier or args.sources_sha256 is not None or args.max_kl is not None:
             fail_closed("student and threshold options require --teacher-cache")
-        write_json(args.out, {"schema_version": 2, "corpus_sha256": digest, "model": args.teacher_model, "tier": "BF16",
+        write_json(args.out, {"schema_version": 2, "corpus_sha256": digest, "model": args.teacher_model, "tier": "BF16", "top_k": args.top_k,
                               "sequences": teacher_scores(args.teacher_model, prompts, args.top_k)})
         return 0
     if args.tier is None or args.student_logprobs is None:
@@ -153,7 +168,7 @@ def main() -> int:
         fail_closed("comparison requires a finite nonnegative --max-kl fixed before the run")
     if not args.sources_sha256 or len(args.sources_sha256) != 64 or any(c not in "0123456789abcdef" for c in args.sources_sha256):
         fail_closed("comparison requires --sources-sha256 in lowercase hexadecimal")
-    t = read_scores(args.teacher_cache, args.teacher_model, "BF16", digest, prompts)
+    t = read_scores(args.teacher_cache, args.teacher_model, "BF16", digest, prompts, k=args.top_k)
     s = read_scores(args.student_logprobs, args.model, args.tier, digest, prompts, args.sources_sha256)
     metrics = evaluate(prompts, t, s, args.top_k)
     kl = metrics["kl_topk_mean"]

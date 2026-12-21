@@ -11,7 +11,7 @@ import struct
 import subprocess
 import tempfile
 
-from _common import DEFAULT_MODEL_ID, DEFAULT_TEACHER_MODEL, MODEL_MAX_POSITIONS, fail_closed, write_json
+from _common import DEFAULT_MODEL_ID, DEFAULT_TEACHER_MODEL, MODEL_MAX_POSITIONS, fail_closed, fresh, write_json
 from verify_teacher import load_prompts, read_row, read_scores
 
 
@@ -31,6 +31,7 @@ def main() -> int:
     p.add_argument("--model", default=DEFAULT_MODEL_ID, choices=[DEFAULT_MODEL_ID])
     p.add_argument("--out", type=pathlib.Path, required=True)
     args = p.parse_args()
+    fresh(args.out)
     prompts = load_prompts(args.prompts_file, MODEL_MAX_POSITIONS)
     digest = hashlib.sha256(args.prompts_file.read_bytes()).hexdigest()
     teacher = read_scores(args.teacher_cache, args.teacher_model, "BF16", digest, prompts)
@@ -41,8 +42,7 @@ def main() -> int:
         with request.open("wb") as stream:
             for sid, ids in prompts.items():
                 stream.write(pack(ids))
-                for pos, target in enumerate(ids[1:]):
-                    support = read_row(teacher[sid][pos], target, f"teacher {sid}[{pos}]")
+                for support in teacher[sid]:
                     stream.write(pack(sorted(support)))
         with output.open("wb") as stream:
             result = subprocess.run([args.scorer.resolve(), args.image, request], stdout=stream, check=False)
@@ -58,7 +58,7 @@ def main() -> int:
                 rows = []
                 for pos, target in enumerate(ids[1:]):
                     row = []
-                    for token in sorted(pair[0] for pair in teacher[sid][pos]):
+                    for token in sorted(teacher[sid][pos]):
                         fields = stream.readline().split()
                         if len(fields) != 2 or fields[0] != str(token):
                             fail_closed(f"unexpected scorer output at {sid}[{pos}] for token {token}")

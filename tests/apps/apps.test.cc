@@ -455,6 +455,48 @@ auto hadal_tune_check_topology_hugepages_bar0_and_json_report(t::Context& ctx) -
 	ctx.expect(json::check_text(*reader, fail_json).has_value() && fail_json.contains(R"("presence":"driver_unavailable")"), "failure JSON valid");
 }
 
+auto hadal_tune_peer_copies_both_directions(t::Context& ctx) -> void {
+	namespace hp = engine::hugepage;
+	constexpr auto policy = hp::AllocationPolicy{.page_size = hp::PageSize::Size2MiB, .numa = hp::NumaPolicy::Any, .lock = hp::MemoryLock::None};
+	auto const command = tune_app::parse_cli(std::array<std::string_view, 1>{"peer"});
+	ctx.expect(command && core::alternative<tune_app::SetupCommand>(*command) == tune_app::SetupCommand::Peer, "peer command");
+	ctx.expect(!tune_app::parse_cli(std::array<std::string_view, 3>{"peer", "--format", "json"}), "unknown option");
+	{
+		auto machine = dd::Machine{};
+		machine.pending_queries = 2;
+		auto const fake = dd::Fake{std::move(machine)};
+		auto const report = tune_app::probe_peer_with(fake.driver(), policy, [](auto const&, auto const&, hp::AllocationPolicy) {
+			return tune_app::PeerReport{.status = tune_app::CheckStatus::Pass, .summary = "test double"};
+		});
+		ctx.expect_eq(report.status, tune_app::CheckStatus::Pass);
+		for (auto const ordinal : {0, 1}) {
+			ctx.expect(std::ranges::count_if(fake.transfers(), [&](auto const& tfr) {
+				return tfr.kind == dd::TransferKind::Peer && tfr.ordinal == ordinal && tfr.bytes == hp::page_bytes;
+			}) == 1, "one full peer transfer into each card");
+		}
+		ctx.expect(fake.nothing_live() && fake.violations().empty(), "all transfer resources released");
+	}
+	{
+		auto machine = dd::Machine{};
+		machine.cards[1].links[2] = dd::LinkModel::Elsewhere;
+		auto const fake = dd::Fake{std::move(machine)};
+		ctx.expect_eq(tune_app::probe_peer(fake.driver(), policy).status, tune_app::CheckStatus::Fail);
+		ctx.expect(fake.transfers().empty() && fake.nothing_live(), "wrong remote PCI endpoint refused before transfer");
+	}
+	{
+		auto const fake = dd::Fake{dd::Machine{}};
+		auto drv = fake.driver();
+		drv.cuda.memcpy_peer_async.function = [](auto...) { return driver::Status::Success; };
+		ctx.expect_eq(tune_app::probe_peer(drv, policy).status, tune_app::CheckStatus::Fail);
+		ctx.expect(fake.nothing_live(), "a successful call that loses data fails verification");
+	}
+	{
+		auto const fake = dd::Fake{dd::Machine{}};
+		ctx.expect_eq(tune_app::probe_peer(fake.driver(), policy).status, tune_app::CheckStatus::Fail);
+		ctx.expect(fake.launches().size() == 2 && fake.nothing_live() && fake.violations().empty(), "empty peer kernels cannot pass");
+	}
+}
+
 auto hadal_tune_error_retry_classification(t::Context& ctx) -> void {
 	for (auto const f : {tune_app::Failure::InvalidArguments, tune_app::Failure::Bar0NotFound, tune_app::Failure::Bar0ReadFailed,
 	                     tune_app::Failure::Bar0Malformed, tune_app::Failure::Bar0OutOfRange}) {
@@ -478,5 +520,6 @@ auto main(int argc, char** argv) -> int {
 	    t::test("hadal_tune_budget_matches_engine_model_and_json_parses", hadal_tune_budget_matches_engine_model_and_json_parses),
 	    t::test("hadal_tune_check_topology_hugepages_bar0_and_json_report", hadal_tune_check_topology_hugepages_bar0_and_json_report),
 	    t::test("hadal_tune_error_retry_classification", hadal_tune_error_retry_classification),
+	    t::test("hadal_tune_peer_copies_both_directions", hadal_tune_peer_copies_both_directions),
 	});
 }

@@ -43,16 +43,21 @@ auto tiles(t::Context& ctx) -> void {
 auto corpus(t::Context& ctx) -> void {
 	auto const data = std::array{3U, 1U, 3U, 7U, 2U, 2U, 3U, 1U, 7U};
 	auto const bytes = std::as_bytes(std::span{data});
-	for (auto n = 0UZ; n < bytes.size(); ++n) { ctx.expect(!score::read_sequence(bytes.first(n)), "truncation rejected"); }
-	auto const sequence = score::read_sequence(bytes);
-	if (!ctx.expect(sequence.has_value(), "complete sequence")) { return; }
-	ctx.expect_eq(sequence->prefix, (std::vector<std::uint32_t>{1, 3}));
-	ctx.expect_eq(sequence->support.size(), 2UZ);
-	ctx.expect_eq(sequence->bytes, bytes.size());
+	for (auto n = 0UZ; n < bytes.size(); ++n) { ctx.expect(!score::read_corpus(bytes.first(n)), "truncation rejected"); }
+	auto const valid = score::read_corpus(bytes);
+	if (!ctx.expect(valid && valid->size() == 1, "complete sequence")) { return; }
+	ctx.expect_eq(valid->front().prefix, (std::vector<std::uint32_t>{1, 3}));
+	ctx.expect_eq(valid->front().support.size(), 2UZ);
+	auto both = std::array{data, data};
+	auto const packed = std::as_bytes(std::span{both});
+	auto const loaded = score::read_corpus(packed);
+	ctx.expect(loaded && loaded->size() == 2, "consecutive records");
+	both.back().front() = 1;
+	ctx.expect(!score::read_corpus(packed), "reject a bad suffix before initializing either GPU");
 	for (auto const id : {0U, 2U, 4U, 0xffffffffU}) {
 		auto bad = data;
 		bad[6] = id;
-		ctx.expect(!score::read_sequence(std::as_bytes(std::span{bad})), "unordered, duplicate or missing target");
+		ctx.expect(!score::read_corpus(std::as_bytes(std::span{bad})), "unordered, duplicate or missing target");
 	}
 }
 

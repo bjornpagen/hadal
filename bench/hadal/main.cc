@@ -2,6 +2,7 @@
 import std;
 import engine.cli;
 import engine.core;
+import engine.file_write;
 import engine.hadal;
 import engine.model;
 import engine.net;
@@ -140,13 +141,16 @@ auto apply_preset_defaults(h::PresetKind preset, DraftCli& d) -> void {
 	auto const& s = preset_specs.at(std::to_underlying(preset));
 	auto const fill = []<class T>(std::optional<T>& slot, T val) { if (!slot) { slot = std::move(val); } };
 	auto const fill_opt = []<class T>(std::optional<T>& slot, std::optional<T> val) { if (!slot && val) { slot = std::move(*val); } };
-	auto const fill_vec = [](std::optional<std::vector<std::size_t>>& slot, std::optional<std::span<std::size_t const>> src) {
-		if (!slot && src) { slot = std::vector<std::size_t>{src->begin(), src->end()}; }
-	};
 	fill(d.timeout, h::provisional_timeout); fill(d.mode, s.mode); fill(d.workload, s.workload);
-	fill(d.effort, s.effort); fill(d.max_tokens, s.max_tokens);
+	fill(d.effort, s.effort);
+	auto const allowance = d.max_tokens.value_or(s.max_tokens);
+	d.max_tokens = allowance;
 	fill_opt(d.runs, s.runs); fill_opt(d.repeats, s.repeats); fill_opt(d.context_tokens, s.context_tokens); fill_opt(d.turns, s.turns);
-	fill_vec(d.concurrency, s.concurrency); fill_vec(d.prompt_tokens, s.prompt_tokens);
+	if (!d.concurrency && s.concurrency) { d.concurrency.emplace(s.concurrency->begin(), s.concurrency->end()); }
+	// The last preset point fills the context, including the caller's requested output allowance.
+	if (!d.prompt_tokens && s.prompt_tokens) {
+		d.prompt_tokens.emplace(s.prompt_tokens->begin(), s.prompt_tokens->end()).back() -= allowance;
+	}
 }
 
 [[nodiscard]] auto parse_cli(std::span<std::string_view const> args) -> CliOutcome {
@@ -204,6 +208,10 @@ auto apply_preset_defaults(h::PresetKind preset, DraftCli& d) -> void {
 		return fail("prefill and prefix-cache use fixed plain prompts");
 	}
 
+	auto const fits = [max_tokens](std::size_t n) { return n > 0 && n <= max_pos - max_tokens; };
+	if ((d.prompt_tokens && !std::ranges::all_of(*d.prompt_tokens, fits)) || (d.context_tokens && !fits(*d.context_tokens))) {
+		return fail("prompt plus --max-tokens exceeds the model context");
+	}
 	auto custom_prompt = std::optional<std::string>{};
 	if (d.prompt_file) {
 		if (mode != h::Mode::Decode) { return fail("--prompt-file requires decode mode"); }
@@ -249,7 +257,14 @@ auto apply_preset_defaults(h::PresetKind preset, DraftCli& d) -> void {
 	auto ec = std::error_code{};
 	std::ignore = std::filesystem::create_directories(parent, ec);
 	if (ec) { return std::unexpected(cli::CliError{.message = std::format("failed creating '{}': {}", parent.string(), ec.message())}); }
-	return cli::write_text_file(path, text);
+	// A concurrent benchmark may win the same timestamp. Installing the whole file is exclusive.
+	return engine::file_write::Output::create(path, text.size())
+	    .and_then([&](auto out) {
+		    return out.write(0, std::as_bytes(std::span{text})).and_then([&] { return std::move(out).install(); });
+	    })
+	    .transform_error([&](auto e) {
+		    return cli::CliError{.message = std::format("cannot install '{}': {}", path.string(), engine::file_write::describe(e.failure))};
+	    });
 }
 
 }

@@ -17,12 +17,10 @@ export struct [[nodiscard]] Error {
 export struct Sequence {
 	std::vector<std::uint32_t> prefix;
 	std::vector<std::vector<std::uint32_t>> support;
-	std::size_t bytes;
 };
 
 /** Each length-prefixed u32 list is either a complete sequence or a sorted teacher support plus target. */
-export [[nodiscard]] auto read_sequence(std::span<std::byte const> bytes) -> core::Result<Sequence, Error> {
-	auto input = bytes;
+export [[nodiscard]] auto read_corpus(std::span<std::byte const> input) -> core::Result<std::vector<Sequence>, Error> {
 	auto const take = [&](std::size_t max_count, Fault fault) -> core::Result<std::vector<std::uint32_t>, Error> {
 		if (input.size() < sizeof(std::uint32_t)) { return std::unexpected(Error{.fault = fault}); }
 		auto const n = core::read_le<std::uint32_t>(input, 0);
@@ -32,22 +30,26 @@ export [[nodiscard]] auto read_sequence(std::span<std::byte const> bytes) -> cor
 		input = input.subspan(n * sizeof(n));
 		return list;
 	};
-	auto tokens = take(model::max_positions, Fault::Tokens);
-	if (!tokens || tokens->size() < 2 || std::ranges::max(*tokens) >= model::sampled_vocabulary) {
-		return std::unexpected(Error{.fault = Fault::Tokens});
-	}
-	auto rows = std::vector<std::vector<std::uint32_t>>{};
-	rows.reserve(tokens->size() - 1);
-	for (auto const next : std::span{*tokens}.subspan(1)) {
-		auto support = take(model::vocab, Fault::Support);
-		if (!support || support->back() >= model::vocab ||
-		    std::ranges::adjacent_find(*support, std::greater_equal{}) != support->end() || !std::ranges::binary_search(*support, next)) {
-			return std::unexpected(Error{.fault = Fault::Support});
+	auto result = std::vector<Sequence>{};
+	do {
+		auto tokens = take(model::max_positions, Fault::Tokens);
+		if (!tokens || tokens->size() < 2 || std::ranges::max(*tokens) >= model::sampled_vocabulary) {
+			return std::unexpected(Error{.fault = Fault::Tokens});
 		}
-		rows.push_back(*std::move(support));
-	}
-	tokens->pop_back();
-	return Sequence{.prefix = *std::move(tokens), .support = std::move(rows), .bytes = bytes.size() - input.size()};
+		auto rows = std::vector<std::vector<std::uint32_t>>{};
+		rows.reserve(tokens->size() - 1);
+		for (auto const next : std::span{*tokens}.subspan(1)) {
+			auto support = take(model::vocab, Fault::Support);
+			if (!support || support->back() >= model::vocab ||
+			    std::ranges::adjacent_find(*support, std::greater_equal{}) != support->end() || !std::ranges::binary_search(*support, next)) {
+				return std::unexpected(Error{.fault = Fault::Support});
+			}
+			rows.push_back(*std::move(support));
+		}
+		tokens->pop_back();
+		result.push_back({.prefix = *std::move(tokens), .support = std::move(rows)});
+	} while (!input.empty());
+	return result;
 }
 
 /** Both shards contribute to the partition function, even when no requested ID belongs to one of them. */

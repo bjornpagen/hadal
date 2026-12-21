@@ -22,7 +22,9 @@ export enum class TrialStatus : std::uint8_t { Passed, FailedVerification, Incom
 export enum class SourceMode : std::uint8_t { Live, OfflineReplay };
 export enum class MeasurementClass : std::uint8_t { RealRun, TestFixture };
 export enum class ReplayPolicy : std::uint8_t { AllowFixtures, RequireRealRun };
-export enum class ModelProbe : std::uint8_t { Verify, Skip };
+export inline constexpr std::size_t max_haystack_blocks = (json::request_bounds.string_bytes - eval_json_bounds.string_bytes - 160) / 96;
+export inline constexpr std::uint32_t max_output_budget = 65'536;
+export inline constexpr auto max_eval_timeout = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::hours{24});
 export enum class EvalFault : std::uint8_t { InvalidCorpus, InvalidReplay, MixedMetadata, UnsupportedConfig, NoMemory, Network };
 
 export inline constexpr auto backend_names = core::EnumMap<BackendKind, 2>{{{
@@ -86,15 +88,17 @@ export struct TaskSpec {
 	std::size_t haystack_blocks = 0, depth_percent = 50;
 };
 export struct Corpus { std::string corpus_id, sha256_hex; std::vector<TaskSpec> tasks; };
-export struct MeasuredMemory { double peak_vram_mib_rank0 = 0.0, peak_vram_mib_rank1 = 0.0; std::optional<double> host_rss_mib; std::string source; };
+export struct MeasuredMemory {
+	double peak_vram_mib_rank0 = 0.0;
+	std::optional<double> peak_vram_mib_rank1, host_rss_mib;
+	std::string source;
+};
 export struct RunSpec {
 	BackendKind backend = BackendKind::HadalQwen4;
-	std::string runtime_id, model_id, reasoning_effort;
-	double temperature = 0.0;
-	std::int64_t seed = 0;
+	std::string runtime_id, model_id, reasoning_effort, machine_id;
 	std::size_t trials_per_task = 1;
 	std::chrono::milliseconds timeout = std::chrono::seconds{120};
-	ModelProbe model_probe = ModelProbe::Verify;
+	std::optional<std::uint32_t> max_tokens_override;
 	std::optional<std::size_t> long_context_blocks_override;
 	std::optional<MeasuredMemory> measured_memory;
 };
@@ -191,7 +195,8 @@ export [[nodiscard]] auto parse_corpus(std::string_view raw) -> EvalResult<Corpu
 		auto const id = dom_str(*obj, "id"), ks = dom_str(*obj, "kind");
 		auto const kind = ks ? task_kind_names.parse(*ks) : std::nullopt;
 		auto const max_tok = dom_u64(*obj, "max_tokens");
-		if (!id || id->empty() || !kind || !max_tok || *max_tok == 0 || *max_tok > 65536) { return fail_eval(EvalFault::InvalidCorpus, "invalid task header"); }
+		if (!id || id->empty() || !kind || !max_tok || *max_tok == 0 || *max_tok > max_output_budget) { return fail_eval(EvalFault::InvalidCorpus, "invalid task header"); }
+		if (std::ranges::contains(tasks, *id, &TaskSpec::id)) { return fail_eval(EvalFault::InvalidCorpus, "duplicate task id"); }
 		auto task = TaskSpec{};
 		task.id = std::string{*id};
 		task.kind = *kind;
@@ -199,7 +204,7 @@ export [[nodiscard]] auto parse_corpus(std::string_view raw) -> EvalResult<Corpu
 		if (*kind == TaskKind::LongContextRetrieval) {
 			auto const needle = dom_str(*obj, "needle");
 			auto const blocks = dom_u64(*obj, "haystack_blocks"), depth = dom_u64(*obj, "depth_percent");
-			if (!needle || needle->empty() || !blocks || *blocks == 0 || !depth || *depth == 0 || *depth >= 100) {
+			if (!needle || needle->empty() || !blocks || *blocks == 0 || *blocks > max_haystack_blocks || !depth || *depth == 0 || *depth >= 100) {
 				return fail_eval(EvalFault::InvalidCorpus, "invalid long_context_retrieval task");
 			}
 			task.needle = std::string{*needle}; task.expected_exact = task.needle;
@@ -246,7 +251,7 @@ export [[nodiscard]] auto parse_corpus(std::string_view raw) -> EvalResult<Corpu
 }
 
 [[nodiscard]] auto build_haystack_prompt(TaskSpec const& task, std::size_t blocks) -> std::string {
-	auto const cut = std::clamp((blocks * task.depth_percent) / 100, std::size_t{1}, blocks > 1 ? blocks - 1 : std::size_t{1});
+	auto const cut = (blocks * task.depth_percent) / 100;
 	auto out = std::string{};
 	out.reserve(blocks * 96 + 160);
 	for (auto i = std::size_t{0}; i < blocks; ++i) {
@@ -257,6 +262,12 @@ export [[nodiscard]] auto parse_corpus(std::string_view raw) -> EvalResult<Corpu
 }
 
 export [[nodiscard]] auto build_request(RunSpec const& spec, TaskSpec const& task) -> EvalResult<BuiltRequest> {
+	if (spec.max_tokens_override && (*spec.max_tokens_override == 0 || *spec.max_tokens_override > max_output_budget)) {
+		return fail_eval(EvalFault::UnsupportedConfig, "invalid output token budget");
+	}
+	if (spec.long_context_blocks_override && (*spec.long_context_blocks_override == 0 || *spec.long_context_blocks_override > max_haystack_blocks)) {
+		return fail_eval(EvalFault::UnsupportedConfig, "invalid long-context block count");
+	}
 	auto const effort = std::string_view{spec.reasoning_effort};
 	if (spec.backend == BackendKind::MuseGlimmer && effort != "low" && effort != "medium" && effort != "high" && effort != "xhigh") {
 		return fail_eval(EvalFault::UnsupportedConfig, "muse-glimmer supports reasoning_effort in {low, medium, high, xhigh}");
@@ -276,9 +287,10 @@ export [[nodiscard]] auto build_request(RunSpec const& spec, TaskSpec const& tas
 		});
 		b.boolean("stream", true);
 		b.object("stream_options", [](json::Members<O>& o) { o.boolean("include_usage", true); });
-		b.real("temperature", spec.temperature);
-		if (hadal) { b.integer("seed", spec.seed); b.integer("max_completion_tokens", task.max_tokens); }
-		else { b.integer("max_tokens", task.max_tokens); }
+		b.real("temperature", 0.0);
+		auto const budget = spec.max_tokens_override.value_or(task.max_tokens);
+		if (hadal) { b.integer("seed", 0); b.integer("max_completion_tokens", budget); }
+		else { b.integer("max_tokens", budget); }
 		b.string("reasoning_effort", effort);
 		if (task.kind == TaskKind::StructuredNative) {
 			b.object("response_format", [](json::Members<O>& rf) {

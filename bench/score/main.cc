@@ -84,6 +84,10 @@ static_assert(row_bytes * model::prefill_max_chunk_tokens <= kv::host_dma_bytes)
 }
 
 [[nodiscard]] auto run(std::string_view image, std::span<std::byte const> input) -> Result {
+	auto corpus = scoring::read_corpus(input);
+	if (!corpus) {
+		return eng::refuse(eng::EngineFault::CliInvalid, corpus.error().fault == scoring::Fault::Tokens ? "invalid corpus tokens" : "invalid teacher support");
+	}
 	auto bundle = eng::BakedBundle::open(image);
 	if (!bundle) { return std::unexpected(bundle.error()); }
 	auto runtime = eng::Runtime::open(eng::CudaBackend{}, *std::move(bundle),
@@ -97,14 +101,8 @@ static_assert(row_bytes * model::prefill_max_chunk_tokens <= kv::host_dma_bytes)
 	if (!second) { return std::unexpected(eng::from_device_error(second.error())); }
 	auto const programs = Programs{*std::move(first), *std::move(second)};
 	std::println("{}", runtime->bundle().summary().sources);
-	while (!input.empty()) {
-		auto sequence = scoring::read_sequence(input);
-		if (!sequence) {
-			return eng::refuse(eng::EngineFault::CliInvalid,
-			                   sequence.error().fault == scoring::Fault::Tokens ? "invalid corpus tokens" : "invalid teacher support");
-		}
-		input = input.subspan(sequence->bytes);
-		if (auto r = score(*runtime, programs, *sequence); !r) { return r; }
+	for (auto const& sequence : *corpus) {
+		if (auto r = score(*runtime, programs, sequence); !r) { return r; }
 	}
 	return {};
 }

@@ -17,8 +17,8 @@ static_assert(max_concurrency <= http::max_connections && max_concurrency == mod
 
 export inline constexpr auto published_prefill_lengths =
     std::array<std::size_t, 6>{1'024, 10'240, 65'536, 131'072, 524'288, model::max_positions};
-export inline constexpr auto published_concurrency_levels = std::array<std::size_t, 5>{1, 2, 4, 16, max_concurrency};
-export inline constexpr auto published_repeat_lengths = std::array<std::size_t, 5>{24, 1'024, 16'384, 131'072, model::max_positions};
+export inline constexpr auto published_concurrency_levels = std::array<std::size_t, 6>{1, 2, 4, model::slots, 16, max_concurrency};
+export inline constexpr auto published_repeat_lengths = std::array<std::size_t, 5>{512, 1'024, 16'384, 131'072, model::max_positions};
 
 // @limitKind provisional: CLI sweep bounds and preset defaults sized for 2x 3090 runs up to 1M context.
 export inline constexpr std::size_t max_sweep_points = 32;

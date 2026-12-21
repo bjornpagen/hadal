@@ -2,6 +2,8 @@
 export module engine.hadal:client;
 
 import std;
+import engine.chat;
+import engine.tokenizer;
 import engine.core;
 import engine.handle;
 import engine.http;
@@ -86,23 +88,6 @@ using BenchResult = core::Result<T, BenchError>;
 
 struct MessageTurn { std::string role; std::string content; };
 using Turns = std::vector<MessageTurn>;
-
-/** Deterministic UTF-8 prompt sized to ~3.6 bytes/token; stamped with `nonce` to defeat prefix cache on cold prefill. */
-[[nodiscard]] auto build_sized_prompt(std::size_t target_tokens, std::uint64_t nonce, std::string_view task_footer) -> std::string {
-	core::invariant(target_tokens > 0 && target_tokens <= model::max_positions);
-	// 3.6 bytes/token keeps 1,048,576-token prompts comfortably below `json::request_bounds.document_bytes`.
-	auto const target_bytes = (target_tokens * 18) / 5;
-	auto text = std::string{};
-	text.reserve(target_bytes + task_footer.size() + 128);
-	text += std::format("Session nonce {:016x} for Qwen4-35B-A3B benchmark.\n", nonce);
-	for (auto block = std::size_t{0}; text.size() + task_footer.size() < target_bytes; ++block) {
-		text += std::format("Block {:06}: In a dual-3090 NVLink4 tensor-parallel persistent kernel, layer {} routes eight experts "
-		                    "across 256 hidden columns with XOR-swizzled shared memory and FP32 accumulation.\n",
-		                    block, block % model::layers);
-	}
-	if (text.size() > target_bytes && target_bytes > task_footer.size() + 32) { text.resize(target_bytes - task_footer.size()); }
-	return text + '\n' + std::string{task_footer};
-}
 
 [[nodiscard]] auto workload_prompt(WorkloadKind workload, std::optional<std::string> const& custom) -> std::string {
 	switch (workload) {
@@ -311,6 +296,85 @@ auto put_tool_fn_fields(json::Members<O>& obj) -> void {
 			}
 		});
 	});
+}
+
+inline constexpr std::string_view prefix_system = "You are a senior CUDA/C++26 kernel engineer reviewing a dual-3090 inference codebase. Be concise.";
+
+[[nodiscard]] auto decode_prompt(ApiEndpoint api, std::string_view body) -> BenchResult<chat::Conversation> {
+	// The two endpoints encode tool definitions and message bodies differently.
+	if (api == ApiEndpoint::ChatCompletions) {
+		auto decoder = json::ChatRequestDecoder::make();
+		if (!decoder) { return fail_bench(BenchFault::NoMemory, "chat request decoder"); }
+		auto request = decoder->decode_copy(body);
+		if (!request) { return fail_bench(BenchFault::JsonDecode, "invalid benchmark chat request"); }
+		return chat::chat_conversation({.messages = request->messages, .tools = request->tools, .effort = request->effort});
+	}
+	auto decoder = json::RequestDecoder::make();
+	if (!decoder) { return fail_bench(BenchFault::NoMemory, "responses request decoder"); }
+	auto request = decoder->decode_copy(body);
+	if (!request) { return fail_bench(BenchFault::JsonDecode, "invalid benchmark responses request"); }
+	return chat::conversation({.instructions = std::nullopt, .items = request->input, .tools = request->tools, .effort = request->effort});
+}
+
+struct SizedRequest {
+	std::string text;
+	std::size_t prompt_tokens;
+	std::size_t first_turn;
+
+	// The template can share its system prefix. No token from the user turn may be reused.
+	[[nodiscard]] auto cold(TokenUsage const& usage) const -> bool {
+		return usage.prompt_tokens == prompt_tokens && usage.cached_tokens <= first_turn;
+	}
+};
+
+[[nodiscard]] auto sized_request(BenchConfig const& cfg, std::size_t target, std::uint64_t nonce,
+                                 std::string_view task) -> BenchResult<SizedRequest> {
+	if (target > model::max_positions || cfg.max_tokens > model::max_positions - target) {
+		return fail_bench(BenchFault::HttpProtocol, "prompt plus reply exceeds context");
+	}
+	auto tokenizer = tokenizer::load();
+	auto renderer = chat::Renderer::make();
+	if (!tokenizer || !renderer) { return fail_bench(BenchFault::NoMemory, "loading prompt renderer"); }
+	auto const render = [&](std::string const& text) -> BenchResult<chat::Prompt> {
+		auto turns = Turns{};
+		if (cfg.mode == Mode::PrefixCache) { turns.push_back({.role = "system", .content = std::string{prefix_system}}); }
+		turns.push_back({.role = "user", .content = text});
+		auto conversation = decode_prompt(cfg.api, encode_request_body(cfg, turns));
+		if (!conversation) { return std::unexpected(conversation.error()); }
+		auto prompt = renderer->render(*tokenizer, *conversation);
+		if (!prompt) { return fail_bench(BenchFault::JsonDecode, "cannot render benchmark request"); }
+		return *std::move(prompt);
+	};
+	// Qwen splits digits individually. Fixed-width decimal fields keep each prose block the same size.
+	auto const block = [](std::size_t i) {
+		return std::format("Block {:06}: In a dual-3090 NVLink4 tensor-parallel persistent kernel, layer {:02} routes eight experts "
+		                   "across 256 hidden columns with XOR-swizzled shared memory and FP32 accumulation.\n", i, i % model::layers);
+	};
+	auto text = std::format("Session {:020}\n", nonce);
+	auto const suffix = std::format("0\n{}", task);
+	auto const base = render(text + suffix);
+	if (!base) { return std::unexpected(base.error()); }
+	auto const minimum = base->ids.size();
+	if (minimum > target) { return fail_bench(BenchFault::HttpProtocol, std::format("request needs at least {} prompt tokens", minimum)); }
+	auto const one = render(text + block(0) + suffix);
+	if (!one) { return std::unexpected(one.error()); }
+	core::invariant(one->ids.size() > minimum);
+	auto const width = one->ids.size() - minimum;
+	auto const extra = target - minimum;
+	for (auto i = 0UZ; i < extra / width; ++i) { text += block(i); }
+	text.append(extra % width, '0');
+	text += suffix;
+	// Check the full, chunked wire request before the timer starts or any traffic is sent.
+	auto const actual = render(text);
+	if (!actual) { return std::unexpected(actual.error()); }
+	auto const length = actual->ids.size();
+	if (length != target) { return fail_bench(BenchFault::HttpProtocol, std::format("rendered {} tokens, expected {}", length, target)); }
+	return SizedRequest{.text = std::move(text), .prompt_tokens = length, .first_turn = actual->first_turn};
+}
+
+export [[nodiscard]] auto sized_prompt(BenchConfig const& cfg, std::size_t target, std::uint64_t nonce,
+                                        std::string_view task) -> BenchResult<std::string> {
+	return sized_request(cfg, target, nonce, task).transform([](SizedRequest request) { return std::move(request.text); });
 }
 
 [[nodiscard]] auto build_http_post(BenchConfig const& cfg, Turns const& turns) -> std::string {
@@ -788,15 +852,18 @@ template<class MakeReqs>
 	records.reserve(cfg.prompt_tokens.size());
 	auto nonce = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
 	for (auto const len : cfg.prompt_tokens) {
-		auto waves = collect_waves(cfg, cfg.runs, [&](std::size_t) {
-			return std::array{Turns{{.role = "user", .content = build_sized_prompt(len, ++nonce, "Reply with the single word OK.")}}};
-		});
-		if (!waves) { return std::unexpected(waves.error()); }
-		auto rec = aggregate_waves(std::format("prefill_{}", len), 1, len, *waves);
-		if (std::ranges::any_of(*waves, [](MeasuredWave const& w) {
-			    auto const& usage = w.samples.front().usage;
-			    return usage.cached_tokens == usage.prompt_tokens;
-		    })) { rec.outcome = Outcome::Failed; }
+		auto waves = std::vector<MeasuredWave>{};
+		auto outcome = Outcome::Passed;
+		for (auto run = 0UZ; run < cfg.runs; ++run) {
+			auto request = sized_request(cfg, len, ++nonce, "Reply with the single word OK.");
+			if (!request) { return std::unexpected(request.error()); }
+			auto wave = measure_wave(cfg, std::array{Turns{{.role = "user", .content = std::move(request->text)}}});
+			if (!wave) { return std::unexpected(wave.error()); }
+			if (!request->cold(wave->samples.front().usage)) { outcome = Outcome::Failed; }
+			waves.push_back(std::move(*wave));
+		}
+		auto rec = aggregate_waves(std::format("prefill_{}", len), 1, len, waves);
+		rec.outcome = outcome;
 		records.push_back(std::move(rec));
 	}
 	return records;
@@ -806,10 +873,11 @@ template<class MakeReqs>
 	auto records = std::vector<CaseRecord>{};
 	records.reserve(cfg.turns + 1);
 	auto const nonce = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+	auto request = sized_request(cfg, cfg.context_tokens, nonce, "Turn 0: Summarize the memory layout of the persistent kernel in two sentences.");
+	if (!request) { return std::unexpected(request.error()); }
 	auto requests = std::array{Turns{
-	    {.role = "system", .content = "You are a senior CUDA/C++26 kernel engineer reviewing a dual-3090 inference codebase. Be concise."},
-	    {.role = "user", .content = build_sized_prompt(cfg.context_tokens, nonce,
-	                                                   "Turn 0: Summarize the memory layout of the persistent kernel in two sentences.")},
+	    {.role = "system", .content = std::string{prefix_system}},
+	    {.role = "user", .content = std::move(request->text)},
 	}};
 	auto& history = requests.front();
 	for (auto turn = std::size_t{0}; turn <= cfg.turns; ++turn) {
@@ -825,7 +893,7 @@ template<class MakeReqs>
 		auto const single = std::array{std::move(*wave)};
 		auto rec = aggregate_waves(turn == 0 ? std::string{"turn_0_cold"} : std::format("turn_{}_warm", turn), 1, cfg.context_tokens, single);
 		// A warm latency measurement requires the engine to have reused some of this prefix.
-		if (turn > 0 && rec.total_usage.cached_tokens == 0) { rec.outcome = Outcome::Failed; }
+		if (turn == 0 ? !request->cold(rec.total_usage) : rec.total_usage.cached_tokens <= request->first_turn) { rec.outcome = Outcome::Failed; }
 		records.push_back(std::move(rec));
 		history.push_back({.role = "assistant", .content = std::move(reply)});
 	}
@@ -867,10 +935,13 @@ template<class MakeReqs>
 		auto const nonce = static_cast<std::uint64_t>(cfg.seed) ^ static_cast<std::uint64_t>(len);
 		auto const task = cfg.workload == WorkloadKind::Plain ? "List the exact prime numbers between 100 and 150 and explain how each is verified."
 		                                                      : workload_prompt(cfg.workload, cfg.custom_prompt);
-		auto const requests = std::array{Turns{{.role = "user", .content = build_sized_prompt(len, nonce, task)}}};
+		auto text = sized_prompt(cfg, len, nonce, task);
+		if (!text) { return std::unexpected(text.error()); }
+		auto const requests = std::array{Turns{{.role = "user", .content = std::move(*text)}}};
 		auto waves = collect_waves(cfg, cfg.repeats, [&](std::size_t) { return std::span{requests}; });
 		if (!waves) { return std::unexpected(waves.error()); }
 		auto const& base = waves->front().samples.front();
+		if (base.usage.prompt_tokens != len) { return fail_bench(BenchFault::HttpProtocol, "unexpected repeat prompt token count"); }
 		auto detail = RepeatDetail{.first_mismatch_run = std::nullopt,
 		                           .first_mismatch_byte = std::nullopt, .baseline_output_tokens = base.usage.output_tokens,
 		                           .observed_output_tokens = base.usage.output_tokens};

@@ -55,7 +55,7 @@ struct StreamDouble {
 	auto service = StreamDouble{.inbox = inbox, .scripts = {first, second}};
 	auto cfg = h::BenchConfig{};
 	cfg.server = {.address = net::loopback, .port = server->port()};
-	cfg.api = api; cfg.workload = workload; cfg.mode = h::Mode::RepeatCheck; cfg.prompt_tokens = {24}; cfg.repeats = service.scripts.size();
+	cfg.api = api; cfg.workload = workload; cfg.mode = h::Mode::RepeatCheck; cfg.prompt_tokens = {512}; cfg.repeats = service.scripts.size();
 	cfg.max_tokens = 8; cfg.timeout = 2s; cfg.model = h::model_id; cfg.status_probe = h::StatusProbe::Enabled;
 	auto result = h::BenchResult<h::Ledger>{};
 	engine::thread_pool::Pool{1}.share(2, [&](std::size_t lane) {
@@ -76,7 +76,7 @@ auto chat_replay(t::Context& c) -> void {
 	auto const text = chunk(j::ChatContentDelta{.text = "one two"}), done = std::string{j::chat_stream_done};
 	auto const stop = chunk(j::ChatFinishDelta{.finish_reason = j::FinishReason::Stop});
 	auto const limit = chunk(j::ChatFinishDelta{.finish_reason = j::FinishReason::Length});
-	auto const usage = chunk(j::ChatUsageDelta{.usage = {.input_tokens = 24, .cached_tokens = 0, .output_tokens = 2, .reasoning_tokens = 0}});
+	auto const usage = chunk(j::ChatUsageDelta{.usage = {.input_tokens = 512, .cached_tokens = 0, .output_tokens = 2, .reasoning_tokens = 0}});
 	auto const good = Script{text, stop, usage, done};
 	auto const run = [&](Script const& other) { return replay(h::ApiEndpoint::ChatCompletions, h::WorkloadKind::Plain, good, other); };
 	auto const ok = run({chunk(j::ChatContentDelta{.text = "one"}), chunk(j::ChatContentDelta{.text = " two"}), stop, usage, done});
@@ -101,7 +101,7 @@ auto chat_replay(t::Context& c) -> void {
 
 auto responses_replay(t::Context& c) -> void {
 	auto const text = std::string{R"({"type":"response.output_text.delta","delta":"OK"})"};
-	auto const end = std::string{R"({"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":24,"output_tokens":1,"total_tokens":25,"input_tokens_details":{"cached_tokens":0},"output_tokens_details":{"reasoning_tokens":0}}}})"};
+	auto const end = std::string{R"({"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":512,"output_tokens":1,"total_tokens":513,"input_tokens_details":{"cached_tokens":0},"output_tokens_details":{"reasoning_tokens":0}}}})"};
 	auto const run = [&](Script const& other) { return replay(h::ApiEndpoint::Responses, h::WorkloadKind::Plain, {text, end}, other); };
 	auto const ok = run({text, end});
 	c.expect(ok && ok->outcome == h::Outcome::Passed && ok->records.front().tpot_ms.count == 0, "one token has no decode interval");

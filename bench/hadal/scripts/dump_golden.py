@@ -9,7 +9,7 @@ import hashlib
 import pathlib
 from typing import Any
 
-from _common import DEFAULT_TEACHER_MODEL, MODEL_MAX_POSITIONS, fail_closed, utc_stamp, write_json
+from _common import DEFAULT_TEACHER_MODEL, MODEL_MAX_POSITIONS, fail_closed, fresh, utc_stamp, write_json
 
 DEFAULT_PROMPT = "Explain Gated DeltaNet's recurrence in one concise sentence."
 # Matches device/model.h df2_tap_layers.
@@ -72,6 +72,9 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    meta = args.out.with_suffix(args.out.suffix + ".meta.json")
+    fresh(args.out)
+    fresh(meta)
     if args.out.suffix not in (".safetensors", ".npz"):
         fail_closed(f"--out must end with .safetensors or .npz (got {args.out})")
     if not (2 <= args.max_tokens <= MODEL_MAX_POSITIONS):
@@ -142,7 +145,6 @@ def main() -> int:
         np.savez(args.out, **{k: v.numpy() for k, v in captured.items()})
 
     stats = {k: {"shape": list(t.shape), "dtype": str(t.dtype), "l2_norm": float(t.float().norm().item()), "abs_max": float(t.float().abs().max().item()), "sha256": hashlib.sha256(t.numpy().tobytes()).hexdigest()} for k, t in sorted(captured.items())}
-    meta = args.out.with_suffix(args.out.suffix + ".meta.json")
     write_json(meta, {"schema_version": 1, "timestamp_utc": utc_stamp(), "model": args.model, "dtype": args.dtype, "prompt": args.prompt, "token_ids": token_ids, "tensors": stats})
     print(f"Dumped {len(captured)} golden tensors -> {args.out} (meta: {meta})")
     return 0

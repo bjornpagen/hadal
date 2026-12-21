@@ -23,9 +23,16 @@ def utc_stamp() -> str:
     return dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
 
+def fresh(path: pathlib.Path) -> None:
+    if path.exists() or path.is_symlink():
+        fail_closed(f"refusing to replace an existing artifact: {path}")
+
+
 def write_json(path: pathlib.Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    with path.open("x", encoding="utf-8") as stream:
+        json.dump(data, stream, indent=2, allow_nan=False)
+        stream.write("\n")
 
 
 def unique_keys(pairs: list[tuple[str, Any]]) -> dict:

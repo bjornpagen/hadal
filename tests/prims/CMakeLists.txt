@@ -36,6 +36,8 @@ endforeach()
 set_tests_properties(prims.ptx_gate.rejects_unbounded PROPERTIES PASS_REGULAR_EXPRESSION "states no occupancy")
 set_tests_properties(prims.ptx_gate.rejects_undeclared PROPERTIES PASS_REGULAR_EXPRESSION "emits no budget record")
 set_tests_properties(prims.ptx_gate.rejects_mismatched PROPERTIES PASS_REGULAR_EXPRESSION "launches with 32 threads and 1 block\\(s\\) per SM, but its budget says 64 and 1")
+add_test(NAME prims.ptx_gate.assembler_reports
+	COMMAND "${CMAKE_COMMAND}" "-DOUT=${CMAKE_CURRENT_BINARY_DIR}/reports" -P "${CMAKE_CURRENT_SOURCE_DIR}/gate/reports.cmake")
 
 # Aggregate target building every prims device PTX image and every prims host test executable.
 add_custom_target(prims DEPENDS

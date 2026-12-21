@@ -10,6 +10,8 @@ target_link_libraries(engine_hadal PUBLIC
 	engine_core
 	engine_model
 	engine_json
+	engine_chat
+	engine_tokenizer
 	engine_http
 	engine_net
 	engine_handle
@@ -19,6 +21,7 @@ add_executable(hadal-bench main.cc)
 target_link_libraries(hadal-bench PRIVATE
 	engine_hadal
 	engine_cli
+	engine_file_write
 	engine_language_profile
 	engine_core
 	engine_model

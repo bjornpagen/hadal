@@ -50,7 +50,7 @@ constexpr auto thermal_names = core::EnumMap<ThermalState, 3>{{{
 }}};
 static_assert(status_names.valid_unique() && presence_names.valid_unique() && peer_names.valid_unique() && thermal_names.valid_unique());
 
-[[nodiscard]] auto describe_device_error(driver::DeviceError const& error) -> std::string {
+export [[nodiscard]] auto describe_device_error(driver::DeviceError const& error) -> std::string {
 	return core::match(
 	    error.reason,
 	    [](driver::DriverUnavailable const& u) {
@@ -59,11 +59,16 @@ static_assert(status_names.valid_unique() && presence_names.valid_unique() && pe
 	    },
 	    [](driver::Failure const& f) { return std::format("CUDA call '{}' returned status {}", f.symbol, std::to_underlying(f.status)); },
 	    [](driver::ManagementFailure const& m) { return std::format("NVML call '{}' returned status {}", m.symbol, std::to_underlying(m.status)); },
+	    [](driver::ModuleRejected const& m) { return std::format("CUDA JIT status {}: {}", std::to_underlying(m.status), m.log); },
+	    [](hugepage::HugepageError const& e) {
+		    return std::string{e.failure == hugepage::Failure::Exhausted ? "node 0 needs free 2 MiB hugepages" :
+		                                                                 "node 0 hugepage mapping, binding or locking refused"};
+	    },
 	    [](auto const&) { return std::string{"device driver query failed"}; });
 }
 
 /** Inspects a loaded (or failed) `driver::Driver` for 2x RTX 3090 (`sm_86`, 82 SMs, >= 24 GiB, NVLink4 P2P). */
-export [[nodiscard]] auto inspect_driver(core::Result<driver::Driver, driver::DeviceError> loaded) -> DriverCheck {
+export [[nodiscard]] auto inspect_driver(core::Result<driver::Driver, driver::DeviceError> const& loaded) -> DriverCheck {
 	auto const fail_driver = [](DriverPresence p, std::string msg) -> DriverCheck {
 		return {.status = CheckStatus::Fail, .presence = p, .peer_topology = PeerTopology::Unavailable,
 		        .driver_version = std::nullopt, .cards = {}, .summary = std::move(msg)};
@@ -142,6 +147,82 @@ export [[nodiscard]] auto inspect_driver(core::Result<driver::Driver, driver::De
 	}
 	return {.status = problems.empty() ? CheckStatus::Pass : CheckStatus::Fail, .presence = DriverPresence::Available,
 	        .peer_topology = peer_state, .driver_version = cen->driver_version, .cards = std::move(summaries), .summary = std::move(summary)};
+}
+
+// DMA must finish before either allocation can be released. A watchdog can stop the standalone probe process.
+template<class D, class S>
+[[nodiscard]] auto drain_probe(driver::Transfer<D, S> transfer) -> core::Result<driver::Delivered<D, S>, driver::DeviceError> {
+	std::ignore = transfer.wait_until(std::chrono::steady_clock::time_point::max());
+	if (auto result = transfer.try_finish()) {
+		if (!result->copied) { return std::unexpected(result->copied.error()); }
+		return std::move(*result);
+	}
+	// The probe owns a fresh transfer and never abandons an outstanding copy.
+	core::invariant(false);
+	std::unreachable();
+}
+
+constexpr auto probe_words = hugepage::page_bytes / sizeof(std::uint32_t);
+
+/** Poison the receiver and readback separately so stale allocations and skipped copies cannot pass. */
+[[nodiscard]] auto verify_direction(driver::Context const& from, driver::Context const& to, hugepage::AllocationPolicy policy)
+    -> core::Result<std::optional<std::size_t>, driver::DeviceError> {
+	auto tx = from.create_stream();
+	if (!tx) { return std::unexpected(tx.error()); }
+	auto rx = to.create_stream();
+	if (!rx) { return std::unexpected(rx.error()); }
+	auto source = from.allocate<std::uint32_t, probe_words>();
+	if (!source) { return std::unexpected(source.error()); }
+	auto target = to.allocate<std::uint32_t, probe_words>();
+	if (!target) { return std::unexpected(target.error()); }
+	auto host = from.allocate_mapped<std::uint32_t, probe_words>(policy);
+	if (!host) { return std::unexpected(host.error()); }
+	// The two directions use disjoint position tags, including the high bits of the offset.
+	auto const word = [base = core::narrow<std::uint32_t>(from.ordinal()) * core::narrow<std::uint32_t>(probe_words)](std::size_t i) {
+		return (base + core::narrow<std::uint32_t>(i) + 1U) * 0x9e3779b9U;
+	};
+	for (auto i = 0UZ; i < probe_words; ++i) { host->host()[i] = word(i); }
+	auto sent = drain_probe(from.upload(*tx, std::move(*source), std::move(*host), 0));
+	if (!sent) { return std::unexpected(sent.error()); }
+	std::ranges::fill(sent->source.host(), 0U);
+	auto cleared = drain_probe(to.upload(*rx, std::move(*target), std::move(sent->source), 0));
+	if (!cleared) { return std::unexpected(cleared.error()); }
+	auto copied = drain_probe(to.copy_from_peer(*rx, std::move(cleared->destination), from, std::move(sent->destination)));
+	if (!copied) { return std::unexpected(copied.error()); }
+	std::ranges::fill(cleared->source.host(), 0xffffffffU);
+	auto back = drain_probe(to.download(*rx, std::move(cleared->source), std::move(copied->destination)));
+	if (!back) { return std::unexpected(back.error()); }
+	auto const values = back->destination.host();
+	for (auto i = 0UZ; i < probe_words; ++i) {
+		if (values[i] != word(i)) { return i; }
+	}
+	return std::nullopt;
+}
+
+export struct PeerReport { CheckStatus status; std::string summary; };
+
+export template<class Verify>
+    requires std::invocable<Verify&, driver::Context const&, driver::Context const&, hugepage::AllocationPolicy>
+[[nodiscard]] auto probe_peer_with(core::Result<driver::Driver, driver::DeviceError> const& loaded,
+                                  hugepage::AllocationPolicy policy, Verify verify) -> PeerReport {
+	auto const topology = inspect_driver(loaded);
+	auto const failed = [](std::string detail) { return PeerReport{.status = CheckStatus::Fail, .summary = std::move(detail)}; };
+	if (!loaded || topology.status != CheckStatus::Pass) { return failed(topology.summary); }
+	auto a = driver::Context::retain(loaded->cuda, topology.cards[0].ordinal);
+	if (!a) { return failed(describe_device_error(a.error())); }
+	auto b = driver::Context::retain(loaded->cuda, topology.cards[1].ordinal);
+	if (!b) { return failed(describe_device_error(b.error())); }
+	if (auto r = a->enable_peer_access(*b); !r) { return failed(describe_device_error(r.error())); }
+	if (auto r = b->enable_peer_access(*a); !r) { return failed(describe_device_error(r.error())); }
+	for (auto const [src, dst] : {std::pair{0, 1}, std::pair{1, 0}}) {
+		auto const result = src == 0 ? verify_direction(*a, *b, policy) : verify_direction(*b, *a, policy);
+		if (!result) { return failed(std::format("GPU {} -> {} failed: {}", src, dst, describe_device_error(result.error()))); }
+		if (*result) { return failed(std::format("GPU {} -> {} mismatch at word {}", src, dst, **result)); }
+	}
+	auto result = verify(*a, *b, policy);
+	result.summary = std::format("{}\nVerified {} bytes per direction via CUDA peer copies\n{}", topology.summary, hugepage::page_bytes,
+	                             result.summary);
+	return result;
 }
 
 [[nodiscard]] auto free_pages(std::filesystem::path const& root, std::size_t page_bytes) -> std::optional<std::size_t> {

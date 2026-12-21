@@ -13,7 +13,7 @@ import pathlib
 import random
 import urllib.request
 
-from _common import DEFAULT_MODEL_ID, MODEL_MAX_POSITIONS, fail_closed, utc_stamp, write_json
+from _common import DEFAULT_MODEL_ID, MODEL_MAX_POSITIONS, fail_closed, fresh, utc_stamp, write_json
 
 REPLY = 64
 
@@ -86,6 +86,7 @@ def main() -> int:
     p.add_argument("--seed", type=int, default=20261209)
     p.add_argument("--timeout-sec", type=float, default=600)
     args = p.parse_args()
+    fresh(args.out)
     if not all(128 <= n <= MODEL_MAX_POSITIONS for n in args.lengths) or not all(0 < d < 1 for d in args.depths):
         p.error(f"lengths must be in [128, {MODEL_MAX_POSITIONS}] and depths in (0, 1)")
     if not 0 < args.timeout_sec < math.inf:

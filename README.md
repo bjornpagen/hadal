@@ -20,20 +20,35 @@ Planning needs neither weights nor a GPU. Clang emits PTX 9.3 for Ampere `sm_86`
 
 For development, use the `dev` [preset](CMakePresets.json) for device checks and trap-mode host UBSan, `asan-ubsan` for host sanitizers, `lint` for clang-tidy or `profile` for phase timing. [AGENTS.md](AGENTS.md) defines the C++26 dialect.
 
+### Check every PTX image before reserving GPUs
+
+On Linux x86-64, use an NVIDIA assembler that accepts the emitted ISA. Assembly needs no CUDA device or weights. In a clean build directory for each preset, run the following from the repository root.
+
+```sh
+set -e
+ptxas --version
+for preset in dev release profile; do
+  cmake --preset "$preset"
+  cmake --build --preset "$preset" --target engine_ptx_all
+done
+```
+
+Keep the revision, tool versions and each `build/<preset>/ptx/` directory together. The [gate](cmake/ptx_gate.cmake) checks launch bounds against the embedded budget, then requires an ELF image and a register, shared-memory and zero-spill report for each kernel. Layout-only images have no kernel entries. A Linux success publishes `.ptxas.cubin`, `.ptxas.cubin.log` and `.gate.stamp` together. Inspect failed diagnostics before rerunning. A macOS stamp covers static checks only. The CUDA driver still JIT-compiles the embedded PTX at runtime.
+
 ## Bake the weights
 
 The [server](src/engine/image.cc) requires **Tier A** with NVFP4 routed experts (W4A16, groups of 16), per-channel INT8 dense projections, BF16 keys and values, an FP8 E4M3 host embedding table (PLE) and DFlash2. MTP weights stay on disk. The baker and inspector also support offline profiles with Tier B FP8 experts, BF16 dense projections or BF16 PLE.
 
-Weights are separate. Point `--input` and `--dflash2-dir` at the safetensors checkpoints and choose a fresh output stem. Use a fresh stem for every bake. Older images must be rebuilt from the original checkpoints.
+If you already have the four v3 files, verify their transfer checksums, then run just the inspection command below. Allow at least 42 GiB for a full copy, plus space for the build and logs. To rebake, point `--input` and `--dflash2-dir` at the original safetensors checkpoints and use an unused output stem. Changing an old image header alone cannot produce a verified bundle.
 
 ```sh
-mkdir -p "$HOME/models/hadal-baked"
+mkdir -p "$HOME/Models/hadal-baked"
 ./build/release/apps/hadal-bake/hadal-bake bake \
-  --input "$HOME/models/Qwen4-35B-A3B-NVFP4" \
-  --dflash2-dir "$HOME/models/Qwen4-35B-A3B-Dflash2" \
+  --input "$HOME/Models/Qwen4-35B-A3B-NVFP4" \
+  --dflash2-dir "$HOME/Models/Qwen4-35B-A3B-Dflash2" \
   --tier a --dense int8 --kv bf16 --ple fp8 \
-  --card both --output "$HOME/models/hadal-baked/qwen4-tier-a"
-./build/release/apps/hadal/hadal inspect "$HOME/models/hadal-baked/qwen4-tier-a"
+  --card both --output "$HOME/Models/hadal-baked/qwen4-tier-a-v3"
+./build/release/apps/hadal/hadal inspect "$HOME/Models/hadal-baked/qwen4-tier-a-v3"
 ```
 
 **QW4I v3 is a four-file unit.** A complete bake installs `.card0.qw4i`, `.card1.qw4i` and `.host.qw4i`, then publishes `.bundle.qw4i` last. The [manifest](src/bake/image_format.cc) binds the ordered domain digests, source checkpoint digest, tokenizer and chat protocol revision. Each domain digest covers its precision, tensor layout and payloads. The baker refuses to replace existing files. If interrupted, choose a new destination and retain the previous complete bundle for rollback.
@@ -50,9 +65,12 @@ Run `hadal-tune budget --pages` to see the two counts in boot order. The setup s
 
 ```sh
 bash linux/tune/setup_host.sh --check &&
+  timeout --kill-after=5s 45s ./build/release/apps/hadal-tune/hadal-tune peer &&
   numactl --cpunodebind=0 --membind=0 ./build/release/apps/hadal-server/hadal-server \
-    --image "$HOME/models/hadal-baked/qwen4-tier-a"
+    --image "$HOME/Models/hadal-baked/qwen4-tier-a-v3"
 ```
+
+Run the host and peer checks with both GPUs idle, before the offline student scorer as well as before serving. The [peer probe](apps/hadal-tune/check.cc) checks every active link against the opposite PCI address, then copies and verifies a distinct 2 MiB pattern in each direction. It needs two simultaneous free 2 MiB pages on node 0. The [ordering test](apps/hadal-tune/ordering.cc) launches the production prefill injection kernel on both ranks with known BF16 inputs. It checks all four output lanes and the publication flags for two successive generations. Run under the watchdog because either rank can wait indefinitely if its peer stalls. Keep `nvidia-smi topo -m`, `nvidia-smi nvlink --status` and the probe output. To attribute traffic to NVLink, record supported per-link byte counters before and after an isolated run. A successful peer copy alone establishes data integrity. The injection test covers that kernel’s ordering protocol. Sustained bandwidth and progress under load still need measurements.
 
 From another terminal, check readiness and ask for a structured answer. By default the CLI streams replies from `POST /v1/chat/completions` on `127.0.0.1:8080`. Other [routes](src/http/parse.cc) include `POST /v1/responses`, `GET /v1/models` and `GET /status`.
 
@@ -120,26 +138,15 @@ Run these on the target machine. The [ledger](bench/hadal/scripts/run_world_reco
 
 [Golden activations](bench/hadal/scripts/dump_golden.py) require PyTorch and Transformers. Use `.safetensors` with the `safetensors` package or `.npz` with NumPy. [Teacher scoring](bench/hadal/scripts/verify_teacher.py) compares the same next token after the same prefix. The offline [student scorer](bench/score/main.cc) uses both ranks to normalize over the full vocabulary and reports the actual target plus the teacher support. Run it with the server stopped so the two processes never compete for GPU memory. The HTTP sampling scores have different normalization.
 
-Freeze `MAX_KL` from the baseline and its numerical tolerance before testing. Set `SOURCES_SHA256` to the digest printed by `hadal inspect`. The ledger reads that identity from the running server's `/status` when comparing scores.
+Follow the [scoring and measurement procedure](bench/score/README.md) for a smoke corpus, the BF16 teacher cache, student scores, acceptance thresholds and the full ledger. Run the release and profile builds separately. Record warm-up policy, prompt and generated token counts, repetitions, errors and throughput spread. Check cache pressure with the [host cache counters](#follow-a-request) and verify that restored continuations match the greedy baseline. A run with no transfers leaves restore behavior unverified.
 
-```sh
-teacher="$HOME/models/Qwen4-35B-A3B"
-python3 bench/hadal/scripts/dump_golden.py --model "$teacher" --out golden.safetensors
-python3 bench/hadal/scripts/verify_teacher.py --teacher-model "$teacher" --prompts-file corpus.jsonl --dump-teacher-only --out teacher.json
-python3 bench/hadal/scripts/score_student.py --scorer ./build/release/bench/score/hadal-score \
-  --image "$HOME/models/hadal-baked/qwen4-tier-a" --prompts-file corpus.jsonl --teacher-model "$teacher" \
-  --teacher-cache teacher.json --out student.json
-python3 bench/hadal/scripts/verify_teacher.py --teacher-model "$teacher" --prompts-file corpus.jsonl --teacher-cache teacher.json \
-  --student-logprobs student.json --tier A --sources-sha256 "$SOURCES_SHA256" --max-kl "$MAX_KL" --out scores.json
-```
-
-Each `corpus.jsonl` line needs a unique string `id` and a `token_ids` array of 2–2,048 IDs by default. Both score files carry `schema_version` 2, `corpus_sha256` (hash of the exact file bytes), `model`, `tier` (`BF16` for the teacher, `A` or `B` for the student) and `sequences`. For N tokens, each ID maps to N−1 lists of `[token_id, natural_log_probability]` pairs normalized over the full vocabulary. Include the actual next token at each position. Top-k KL requires the student to cover every teacher candidate at every position.
+Each corpus line needs a unique string `id` and a `token_ids` array of 2–2,048 IDs by default. Both score files carry `schema_version` 2, `corpus_sha256` (hash of the exact file bytes), `model`, `tier` (`BF16` for the teacher, `A` or `B` for the student) and `sequences`. The teacher must declare `top_k` and the student must identify `sources_sha256`. For N tokens, each ID maps to N−1 lists of `[token_id, natural_log_probability]` pairs normalized over the full vocabulary. Include the actual next token at each position. Top-k KL requires the student to cover every teacher candidate at every position.
 
 Comparison requires full coverage for renormalized teacher top-k KL and limits mean ΔNLL to 0.008 nats/token for Tier A or 0.004 for Tier B. The native server and scorer run the Tier A profile. The ledger marks skipped checks as partial. The profile preset adds per-rank stream times and host work counters to `/status`. Stream intervals can overlap each other and host work, so summing them overstates wall time.
 
 ### Evaluate another model
 
-The [Glimmer benchmark](bench/glimmer/) compares external endpoints on a common task corpus. Its memory estimates and replay tests can run without loading weights. Use `glimmer-bench --help` for live evaluation. A live result requires the exact runtime, model identity, hardware and measured allocations. Glimmer has no production inference path in Hadal.
+The [Glimmer benchmark](bench/glimmer/) compares external endpoints on a common task corpus. Its memory estimates and replay tests can run without loading weights. Follow the [sequential measurement procedure](bench/glimmer/README.md#sequential-live-measurement) to record both runtimes on the same machine and compare matched requests. Fixture replays cannot enter the live comparison. A live result requires the exact runtime, model identity, hardware and measured allocations. Glimmer has no production inference path in Hadal.
 
 ## License
 

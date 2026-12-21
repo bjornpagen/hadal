@@ -5,3 +5,4 @@ export import :cli;
 export import :bar0;
 export import :budget;
 export import :check;
+export import :ordering;

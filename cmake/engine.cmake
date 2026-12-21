@@ -77,17 +77,19 @@ function(engine_device_ptx name)
 	# The static gate: every kernel declares its occupancy and budget record matching its launch bounds; on linux the
 	# same ptx also passes ptxas -v, spill-free, with registers and static shared memory within its budget.
 	set(gate "${ENGINE_PTX_DIR}/${name}.gate.stamp")
-	set(gate_arguments -DPTX=${ptx} -DSTAMP=${gate})
+	set(gate_arguments -DPTX=${ptx} -DSTAMP=${gate} -DSM=${ENGINE_SM} -DISA=${ENGINE_PTX_ISA})
 	set(gate_outputs "${gate}")
+	set(gate_inputs "${ptx}" "${PROJECT_SOURCE_DIR}/cmake/ptx_gate.cmake")
 	if(ENGINE_PLATFORM STREQUAL "linux")
 		set(cubin "${ENGINE_PTX_DIR}/${name}.ptxas.cubin")
-		list(APPEND gate_arguments -DPTXAS=${ENGINE_PTXAS} -DSM=${ENGINE_SM} -DCUBIN=${cubin})
-		list(APPEND gate_outputs "${cubin}")
+		list(APPEND gate_arguments -DPTXAS=${ENGINE_PTXAS} -DCUBIN=${cubin})
+		list(APPEND gate_inputs "${ENGINE_PTXAS}")
+		list(APPEND gate_outputs "${cubin}" "${cubin}.log")
 	endif()
 	add_custom_command(
 		OUTPUT ${gate_outputs}
 		COMMAND "${CMAKE_COMMAND}" ${gate_arguments} -P "${PROJECT_SOURCE_DIR}/cmake/ptx_gate.cmake"
-		DEPENDS "${ptx}" "${PROJECT_SOURCE_DIR}/cmake/ptx_gate.cmake"
+		DEPENDS ${gate_inputs}
 		COMMENT "ptx gate ${name}"
 		VERBATIM
 	)
@@ -107,6 +109,7 @@ function(engine_device_ptx name)
 		list(APPEND outputs "${stamp}")
 	endif()
 	add_custom_target(engine_ptx_${name} ALL DEPENDS ${outputs})
+	add_dependencies(engine_ptx_all engine_ptx_${name})
 	set_target_properties(engine_ptx_${name} PROPERTIES ENGINE_PTX_FILE "${ptx}")
 endfunction()
 
@@ -179,7 +182,7 @@ endfunction()
 # A test that reads the real checkpoint, registered with ctest as `<name>` under the `checkpoint` label and given the
 # checkpoint directory as its one argument. The default test presets exclude the label, because the checkpoint is 29 GB
 # that a build machine need not hold; `ctest --preset checkpoint` runs exactly these.
-set(ENGINE_CHECKPOINT_DIR "$ENV{HOME}/models/Qwen4-35B-A3B" CACHE PATH
+set(ENGINE_CHECKPOINT_DIR "$ENV{HOME}/Models/Qwen4-35B-A3B" CACHE PATH
 	"the Qwen4-35B-A3B checkpoint directory the checkpoint-labelled tests read")
 function(engine_checkpoint_test name)
 	cmake_parse_arguments(PARSE_ARGV 1 arg "" "" "SOURCES;LINK")

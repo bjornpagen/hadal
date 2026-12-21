@@ -6,6 +6,7 @@ import engine.glimmer;
 import engine.http;
 import engine.json;
 import engine.net;
+import engine.sha256;
 import engine.testing;
 import engine.thread_pool;
 
@@ -41,8 +42,8 @@ struct ScriptedReply {
 }
 [[nodiscard]] auto make_spec(g::BackendKind backend, std::string runtime, std::string model, std::string effort, std::chrono::milliseconds timeout) -> g::RunSpec {
 	return {.backend = backend, .runtime_id = std::move(runtime), .model_id = std::move(model), .reasoning_effort = std::move(effort),
-	        .temperature = 0.0, .seed = 0, .trials_per_task = 1, .timeout = timeout,
-	        .model_probe = g::ModelProbe::Verify, .long_context_blocks_override = std::nullopt, .measured_memory = std::nullopt};
+	        .machine_id = "loopback-double", .trials_per_task = 1, .timeout = timeout,
+	        .max_tokens_override = std::nullopt, .long_context_blocks_override = std::nullopt, .measured_memory = std::nullopt};
 }
 
 struct PostItem {
@@ -224,6 +225,10 @@ auto live_exact_success_and_chunks(t::Context& c) -> void {
 	auto const bad = run_against_double(m, {sse_reply({sse_chunk(m, R"({"content":"```cpp\nstruct SlidingWindow { static constexpr int capacity = 128;\n```"})", "null"),
 	                                                   sse_chunk(m, "{}", R"("stop")"), sse_usage(m, 20, 10), "[DONE]"})}, spec, bad_code);
 	c.expect(bad && bad->trials[0].status == g::TrialStatus::FailedVerification, "unbalanced C++ rejected statically");
+	auto const decoy = R"({"content":"```cpp\n// struct SlidingWindow capacity = 128 [[nodiscard]] static_assert SlidingWindow::capacity == 128\n```"})";
+	auto const comments = run_against_double(m, {sse_reply({sse_chunk(m, decoy, "null"), sse_chunk(m, "{}", R"("stop")"),
+	                                                       sse_usage(m, 20, 10), "[DONE]"})}, spec, bad_code);
+	c.expect(comments && comments->trials.front().status == g::TrialStatus::FailedVerification, "comments cannot satisfy refactoring checks");
 }
 
 auto live_failures_incomplete_unsupported_timeout_telemetry(t::Context& c) -> void {
@@ -289,6 +294,115 @@ auto live_failures_incomplete_unsupported_timeout_telemetry(t::Context& c) -> vo
 	c.expect(!mismatch && mismatch.error().fault == g::EvalFault::MixedMetadata, "live model_id mismatch rejected");
 }
 
+auto request_budgets_and_dialects(t::Context& c) -> void {
+	auto const corpus = load_frozen_corpus();
+	auto hadal = make_spec(g::BackendKind::HadalQwen4, "hadal-double", "Qwen4-35B-A3B", "low", 2s);
+	hadal.long_context_blocks_override = 1;
+	hadal.max_tokens_override = 1024;
+	auto muse = hadal;
+	muse.backend = g::BackendKind::MuseGlimmer;
+	muse.model_id = "glimmer_1_5";
+	auto decoder = j::ChatRequestDecoder::make();
+	core::invariant(decoder.has_value());
+	for (auto const& task : corpus.tasks) {
+		auto const first = g::build_request(hadal, task);
+		auto const second = g::build_request(muse, task);
+		if (!c.expect(first && second, "paired requests materialized")) { return; }
+		auto const decoded = decoder->decode_copy(first->body);
+		c.expect(decoded && decoded->max_completion_tokens == 1024 && decoded->effort == j::Effort::Low &&
+		             decoded->include_usage == j::IncludeUsage::Yes && decoded->delivery == j::Delivery::Stream,
+		         "Hadal accepts the exact emitted request with usage and matched output limit");
+		c.expect(second->body.contains(R"("max_tokens":1024)") && !second->body.contains(R"("seed":)"), "Muse dialect and budget");
+		if (task.kind == g::TaskKind::LongContextRetrieval) {
+			c.expect(first->body.contains(task.needle) && second->body.contains(task.needle), "one-block retrieval includes the needle");
+		}
+	}
+	hadal.long_context_blocks_override = 0;
+	c.expect(!g::build_request(hadal, corpus.tasks.back()), "empty haystack rejected");
+	hadal.long_context_blocks_override = std::numeric_limits<std::size_t>::max();
+	c.expect(!g::build_request(hadal, corpus.tasks.back()), "haystack overflow rejected before allocation");
+	hadal.max_tokens_override = 0;
+	hadal.long_context_blocks_override.reset();
+	c.expect(!g::build_request(hadal, corpus.tasks.front()), "zero output budget rejected");
+	auto const duplicate = R"({"schema_version":1,"corpus_id":"double","tasks":[)"
+	                       R"({"id":"x","kind":"plain_text","max_tokens":8,"messages":[{"role":"user","content":"x"}],"expected_exact":"x"},)"
+	                       R"({"id":"x","kind":"plain_text","max_tokens":8,"messages":[{"role":"user","content":"y"}],"expected_exact":"y"}]})";
+	c.expect(!g::parse_corpus(duplicate), "trial identity requires unique task ids");
+}
+
+[[nodiscard]] auto answer_double(std::string_view model, std::string_view finish) -> ScriptedReply {
+	return sse_reply({sse_chunk(model, R"({"content":"ANSWER: 1270"})", "null"), sse_chunk(model, "{}", finish),
+	                  sse_usage(model, 20, 2), "[DONE]"});
+}
+
+auto paired_live_recordings(t::Context& c) -> void {
+	auto const full = load_frozen_corpus();
+	auto const corpus = g::Corpus{.corpus_id = full.corpus_id, .sha256_hex = full.sha256_hex, .tasks = {full.tasks[0], full.tasks[2]}};
+	auto const hadal = make_spec(g::BackendKind::HadalQwen4, "hadal-double", "Qwen4-35B-A3B", "low", 2s);
+	auto const muse = make_spec(g::BackendKind::MuseGlimmer, "muse-double", "glimmer_1_5", "low", 2s);
+	auto const refusal = err_reply(http::StatusCode::BadRequest, R"({"error":{"code":"unsupported_parameter","message":"response_format"}})");
+	auto const h = run_against_double(hadal.model_id, {answer_double(hadal.model_id, R"("stop")"), refusal}, hadal, corpus);
+	auto const m = run_against_double(muse.model_id, {answer_double(muse.model_id, R"("stop")"), refusal}, muse, corpus);
+	if (!c.expect(h && m, "isolated loopback runs succeeded")) { return; }
+	auto qfiles = g::RunFiles{.recording = g::encode_report_json(*h), .memory = std::nullopt};
+	auto mfiles = g::RunFiles{.recording = g::encode_report_json(*m), .memory = std::nullopt};
+	auto const replay = g::run_offline_replay(qfiles.recording, corpus, g::ReplayPolicy::RequireRealRun);
+	c.expect(replay && replay->trials_passed == 1 && replay->trials_unsupported == 1 && replay->trials[0].usage == h->trials[0].usage,
+	         "live report can be rescored from exact SSE events and HTTP failures");
+	auto const paired = g::compare_recordings(corpus, qfiles, mfiles);
+	if (!c.expect(paired.has_value(), "paired recording comparison succeeded")) { return; }
+	auto reader = g::EvalReader::make();
+	core::invariant(reader.has_value());
+	auto const all = j::read_at<double>(*reader, *paired, {"muse-glimmer", "all", "success_rate"}, [](auto& v) { return v.as_real(); });
+	auto const common = j::read_at<double>(*reader, *paired, {"muse-glimmer", "shared_prompt", "success_rate"}, [](auto& v) { return v.as_real(); });
+	c.expect(all && common && *all == 0.5 && *common == 1.0, "unsupported native capability stays in overall denominator");
+	auto const rate = j::read_at<double>(*reader, *paired, {"hadal-qwen4", "all", "passed_per_second"}, [](auto& v) { return v.as_real(); });
+	c.expect(rate && std::abs(rate->value_or(-1.0) - h->successful_tasks_per_second) < 1e-6, "all wall time counts toward useful throughput");
+	auto const mismatch = [&](g::EvalReport const& different) {
+		return !g::compare_recordings(corpus, qfiles, {.recording = g::encode_report_json(different), .memory = std::nullopt});
+	};
+	auto changed = *m;
+	changed.spec.timeout = 3s;
+	c.expect(mismatch(changed), "unmatched timeout refused");
+	changed = *m; changed.spec.machine_id = "different-machine";
+	c.expect(mismatch(changed), "unmatched machine refused");
+	changed = *m; changed.trials.pop_back();
+	c.expect(mismatch(changed), "omitted failure refused");
+	changed = *m; changed.trials[1] = changed.trials[0];
+	c.expect(mismatch(changed), "duplicated success refused");
+	changed = *m; changed.measurement_class = g::MeasurementClass::TestFixture;
+	c.expect(mismatch(changed), "offline fixture refused by comparison");
+	changed = *m; changed.spec.max_tokens_override = 4096;
+	c.expect(mismatch(changed), "request digest binds the budget");
+	changed = *m; changed.trials[1].status = g::TrialStatus::Passed; changed.trials_passed = 2;
+	auto const rescored = g::run_offline_replay(g::encode_report_json(changed), corpus, g::ReplayPolicy::RequireRealRun);
+	c.expect(rescored && rescored->trials_passed == 1, "stored aggregate and per-trial score are never trusted");
+
+	auto const memory = [](std::string const& raw, std::string_view second_rank) {
+		return std::format(R"({{"recording_sha256":"{}","source":"test-double","peak_vram_mib_rank0":12{}}})",
+		                   engine::sha256::digest(raw), second_rank);
+	};
+	qfiles.memory = memory(qfiles.recording, R"(,"peak_vram_mib_rank1":12)");
+	mfiles.memory = memory(mfiles.recording, "");
+	c.expect(g::compare_recordings(corpus, qfiles, mfiles).has_value(), "two Hadal ranks and one Muse rank measured separately");
+	mfiles.memory = memory(qfiles.recording, "");
+	c.expect(!g::compare_recordings(corpus, qfiles, mfiles), "stale memory file must not certify another recording");
+}
+
+auto stream_identity_and_completion(t::Context& c) -> void {
+	auto const corpus = single_task_corpus(load_frozen_corpus(), "plain_arith");
+	auto const spec = make_spec(g::BackendKind::MuseGlimmer, "muse-double", "glimmer_1_5", "low", 2s);
+	auto const wrong = run_against_double(spec.model_id, {answer_double("different-model", R"("stop")")}, spec, corpus);
+	c.expect(!wrong && wrong.error().fault == g::EvalFault::MixedMetadata, "wrong model in stream fails despite correct probe");
+	auto const filtered = run_against_double(spec.model_id, {answer_double(spec.model_id, R"("content_filter")")}, spec, corpus);
+	c.expect(filtered && filtered->trials[0].status == g::TrialStatus::Incomplete, "non-stop completion cannot pass exact text");
+	auto const& model = spec.model_id;
+	auto const duplicate_usage = run_against_double(model, {sse_reply({sse_chunk(model, R"({"content":"ANSWER: 1270"})", "null"),
+	                                                sse_chunk(model, "{}", R"("stop")"), sse_usage(model, 20, 2), sse_usage(model, 20, 2), "[DONE]"})},
+	                                              spec, corpus);
+	c.expect(duplicate_usage && duplicate_usage->trials[0].status == g::TrialStatus::MissingTelemetry, "duplicate usage is inconsistent");
+}
+
 auto offline_replay_and_metadata_guards(t::Context& c) -> void {
 	auto const corpus = load_frozen_corpus();
 	auto const raw = cli::read_text_file("tests/glimmer/fixtures/glimmer_replay_fixture.json");
@@ -307,7 +421,7 @@ auto offline_replay_and_metadata_guards(t::Context& c) -> void {
 	c.expect_eq(rep->trials_timeout, std::size_t{1});
 	c.expect_eq(rep->trials_missing_telemetry, std::size_t{1});
 	c.expect_near(rep->success_rate, 0.5, 1e-12);
-	c.expect(rep->measured_memory && rep->measured_memory->peak_vram_mib_rank0 == 18432.0, "optional measured memory preserved");
+	c.expect(rep->spec.measured_memory && rep->spec.measured_memory->peak_vram_mib_rank0 == 18432.0, "optional measured memory preserved");
 	c.expect_eq(rep->trials[0].chunk_count, std::uint64_t{5});
 	auto const& ru0 = rep->trials[0].usage;
 	c.expect(ru0 && ru0->completion_tokens == 2, "replay never infers tokens from chunks");
@@ -339,6 +453,9 @@ auto offline_replay_and_metadata_guards(t::Context& c) -> void {
 auto main(int argc, char** argv) -> int {
 	return t::run(argc, argv, "glimmer", {
 	    t::test("memory_arithmetic", memory_arithmetic),
+	    t::test("request_budgets_and_dialects", request_budgets_and_dialects),
+	    t::test("paired_live_recordings", paired_live_recordings),
+	    t::test("stream_identity_and_completion", stream_identity_and_completion),
 	    t::test("live_exact_success_and_chunks", live_exact_success_and_chunks),
 	    t::test("live_failures_incomplete_unsupported_timeout_telemetry", live_failures_incomplete_unsupported_timeout_telemetry),
 	    t::test("offline_replay_and_metadata_guards", offline_replay_and_metadata_guards),

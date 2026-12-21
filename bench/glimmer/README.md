@@ -1,18 +1,15 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
-# Muse Glimmer 1.5 30B — Independent Text-Only Port Evaluation (`2× RTX 3090`, TP2)
+# Compare Qwen4 and Muse Glimmer on one host
 
-> **Scope & Status.** Production Hadal remains **Qwen4-35B-A3B only**. Nothing in `bench/glimmer/` or `tests/glimmer/` alters the production engine, claims production support for Glimmer, downloads weights, installs external inference stacks, or fabricates model evaluations. This directory provides:
-> 1. A compile-time-verified TP2 memory and bandwidth accounting worksheet (`glimmer-bench worksheet`).
-> 2. A matched, text-only evaluation runner (`glimmer-bench eval`) targeting two already-running local OpenAI-compatible servers (Hadal Qwen4 and `muse-inference` Glimmer 1.5) or offline recorded SSE transcripts.
-> 3. Isolated offline unit tests with honest loopback test doubles (`tests/glimmer/`).
+Run **Hadal Qwen4-35B-A3B on both 3090s**, stop it, then run **Muse Glimmer 1.5 30B INT4 on one 3090**. The two runs measure the deployed software stacks on the same machine. The TP2 Glimmer worksheet below estimates a potential port. No Glimmer kernel runs inside Hadal, and no live GPU results are included here.
 
----
+The seven synthetic tasks test plumbing and a small set of verifiable behaviors. They cannot establish model quality on a real workload. Use held-out, representative tasks and enough independent samples to estimate tail latency before making a port decision.
 
-## 1. Primary Sources Verified
+## 1. Model and runtime assumptions
 
-All architecture dimensions, tensor byte counts, quantization metadata formats, and runtime capability differences were verified directly against the official public metadata and source repositories (no weights downloaded):
+Check these against the exact checkpoint and runtime revisions selected for the experiment.
 
-| Artifact | Source | Verified facts |
+| Artifact | Source | Inputs to this evaluation |
 |---|---|---|
 | Base model card & config | [`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) (`README.md`, `GETTING_STARTED.md`, `config.json`) | 52 dense layers (`39` local SWA-2048 RoPE $\theta=500{,}000$ + `13` global NoPE at layers `3,7,...,51`), `hidden=6656`, `inter=19968` SwiGLU, `Q=32`, `KV=2` (GQA 16:1), `head_dim=128`, gated attention `self_attn.gate_proj [4096, 6656]`, `vocab=202,048` (`tie_word_embeddings=false`), `max_position_embeddings=1,048,576`, `final_logit_softcapping=20.0`, `output_multiplier=0.19611613513818404`, `qk_scale_factor=3.87`, optional 50L ViT-G/14 vision tower. |
 | Official INT4 checkpoint metadata | [`meta-models/Muse-Glimmer-1.5-30B-INT4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) (`packed_quant_config.json`, `qat_quantization_spec.json`, `model.safetensors.index.json`) | Asymmetric INT4 `fractional_q4` group-256 along `K` (`uint8` packed `[N, K/2]` + `float16` scale `[N, K/256]` + `float16` fractional offset `[N, K/256]`, **+3.125%** metadata). Exact tensor totals: LM `14,364,686,336 B` (shards 1–3) + Vision `1,655,198,720 B` (shard 4) = `16,019,885,056 B`. Global KV Q4 asymmetric group-32 along `head_dim`; local SWA-2048 KV BF16. |
@@ -21,83 +18,114 @@ All architecture dimensions, tensor byte counts, quantization metadata formats, 
 
 ---
 
-## 2. Reproducible Build & Invocation
+## 2. Reproducible runs
 
-Every lane uses its own CMake binary directory (never mutating shared `build/<preset>`):
-
-```sh
-# Configure & build (dev, asan-ubsan, lint, release)
-cmake --preset dev -B build/lanes/neon/dev
-cmake --build build/lanes/neon/dev --target glimmer-bench engine_test_glimmer
-
-# Run deterministic offline test suite
-ctest --test-dir build/lanes/neon/dev -R '^glimmer' --output-on-failure -V
-```
-
-### Memory Worksheet CLI
+From the repository root, build the benchmark and run the offline checks.
 
 ```sh
-# Default text-only TP2 layout (embed=device-tp2, drafter=tp2, vision=excluded)
-build/lanes/neon/dev/bench/glimmer/glimmer-bench worksheet \
-  --out /tmp/glimmer_worksheet_tp2.json
-
-# Placement & sensitivity variants
-build/lanes/neon/dev/bench/glimmer/glimmer-bench worksheet --embed host-pinned
-build/lanes/neon/dev/bench/glimmer/glimmer-bench worksheet --drafter replicated
-build/lanes/neon/dev/bench/glimmer/glimmer-bench worksheet --drafter excluded
-build/lanes/neon/dev/bench/glimmer/glimmer-bench worksheet --vision included
-build/lanes/neon/dev/bench/glimmer/glimmer-bench worksheet \
-  --driver-reserve-mib 512 --extra-scratch-mib 512
+cmake --preset dev -B build/lanes/glimmerprep/dev
+cmake --build build/lanes/glimmerprep/dev --target glimmer-bench engine_test_glimmer
+ctest --test-dir build/lanes/glimmerprep/dev -R '^glimmer' --output-on-failure
+bench=build/lanes/glimmerprep/dev/bench/glimmer/glimmer-bench
+"$bench" worksheet
+"$bench" worksheet --embed host-pinned --drafter replicated --vision included
+"$bench" worksheet --driver-reserve-mib 512 --extra-scratch-mib 512
+"$bench" eval --corpus bench/glimmer/corpus.json \
+  --replay tests/glimmer/fixtures/glimmer_replay_fixture.json --allow-fixtures
 ```
 
-### Matched Text-Only Evaluation Runner CLI
+### Sequential live measurement
 
-Use against two **already-running local** servers (never external endpoints):
+Prepare a release build and the [QW4I bundle](../../README.md#bake-the-weights). Prepare the separate Muse runtime with its INT4 text checkpoint. Record the exact model digests, runtime revisions, driver, clocks, GPU UUIDs, template revisions, context sizes, prefix caching and drafter settings. Keep those machine conditions stable. Use one isolated client and no competing GPU jobs. Restart each backend for the first pass of a new comparison. The first pass includes initial prompt processing. Later passes can benefit from warm caches. Keep the two groups separate.
+
+Set `HADAL_RUNTIME` and `MUSE_RUNTIME` to identify the versions and checkpoint digests used. Set `MUSE_MODEL` to the ID advertised for the loaded Glimmer checkpoint by Muse. The runner probes `/v1/models` on loopback and checks streamed model IDs. It cannot independently attest the loaded weights or host hardware.
 
 ```sh
-# 1. Hadal (Qwen4-35B-A3B, native ChatML template, strict JSON schema + strict tools)
-build/lanes/neon/dev/bench/glimmer/glimmer-bench eval \
-  --corpus bench/glimmer/corpus.json \
-  --live --server 127.0.0.1:8080 \
-  --backend hadal-qwen4 --model Qwen4-35B-A3B \
-  --runtime hadal-dev-rtx3090x2 --effort low --trials 3 \
-  --memory-file /path/to/measured_hadal_mem.json \
-  --out /path/to/hadal_eval.json
-
-# 2. muse-inference (Muse Glimmer 1.5 30B INT4, native ATEM Jinja template)
-#    Start muse-inference with --prefix-cache-entries 0 for deterministic greedy ties.
-build/lanes/neon/dev/bench/glimmer/glimmer-bench eval \
-  --corpus bench/glimmer/corpus.json \
-  --live --server 127.0.0.1:8081 \
-  --backend muse-glimmer --model glimmer_1_5 \
-  --runtime muse-inference-cuda-int4-text --effort low --trials 3 \
-  --memory-file /path/to/measured_glimmer_mem.json \
-  --out /path/to/glimmer_eval.json
-
-# 3. Offline replay of recorded real runs (refuses test_fixture by default)
-build/lanes/neon/dev/bench/glimmer/glimmer-bench eval \
-  --corpus bench/glimmer/corpus.json \
-  --replay /path/to/recorded_real_run.json \
-  --out /path/to/replay_report.json
-
-# 4. Isolated offline fixture verification (requires explicit --allow-fixtures)
-build/lanes/neon/dev/bench/glimmer/glimmer-bench eval \
-  --corpus bench/glimmer/corpus.json \
-  --replay tests/glimmer/fixtures/glimmer_replay_fixture.json \
-  --allow-fixtures
+cmake --preset release
+cmake --build --preset release --target glimmer-bench hadal-server
+bench=build/release/bench/glimmer/glimmer-bench
+corpus=bench/glimmer/corpus.json
+run=$(mktemp -d)
+machine="$(hostname)-$(nvidia-smi --query-gpu=uuid --format=csv,noheader | paste -sd, -)"
+printf 'Recordings in %s\n' "$run"
 ```
 
-Optional `--memory-file` JSON schema (from external NVML / `nvidia-smi` / BAR0 sampling during a real GPU run):
-```json
-{
-  "peak_vram_mib_rank0": 14820.0,
-  "peak_vram_mib_rank1": 14812.0,
-  "host_rss_mib": 6144.0,
-  "source": "nvidia-smi-pmon-50ms"
-}
+Use this Bash wrapper for each live command. It records the raw per-process rows, Unix millisecond poll times, and the SHA-256 of the completed live recording. Each invocation requires a fresh destination. Keep the server running until sampling ends.
+
+```bash
+record_run() (
+  set -euo pipefail
+  set -C
+  label=$1
+  shift
+  recording="$run/$label.json"
+  test ! -e "$recording"
+  exec 3>"$run/$label.csv"
+  sample_gpu() {
+    printf 'poll,%s\n' "$(date +%s%3N)" >&3
+    nvidia-smi --query-compute-apps=gpu_uuid,pid,used_gpu_memory \
+      --format=csv,noheader,nounits >&3
+  }
+  sample_gpu
+  (while [[ ! -e "$recording" ]]; do sleep 0.1; sample_gpu; done) &
+  sampler=$!
+  trap 'kill "$sampler" 2>/dev/null || true' EXIT
+  "$@" --out "$recording"
+  wait "$sampler"
+  trap - EXIT
+  sample_gpu
+  sha256sum "$recording" | awk '{print "recording_sha256," $1}' >&3
+)
 ```
 
----
+1. [Start Hadal](../../README.md#serve-on-linux) on both cards. Leave Muse stopped. Use the host PID of the serving process and full GPU UUIDs in Hadal rank order. Check the rank mapping against the server device assignment. `nvidia-smi` display order can differ.
+
+```bash
+nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name --format=csv
+read -r -p 'Hadal PID, rank 0 UUID, rank 1 UUID (space separated)> ' hadal_pid rank0 rank1
+record_run hadal "$bench" eval --corpus "$corpus" --live --server 127.0.0.1:8080 \
+  --backend hadal-qwen4 --model Qwen4-35B-A3B --machine "$machine" \
+  --runtime "${HADAL_RUNTIME:?provide the Hadal revision and bundle identity}" \
+  --effort low --max-tokens 1024 --trials 3 --timeout-ms 120000
+python3 bench/glimmer/memory.py "$run" hadal --pid "$hadal_pid" --gpu "$rank0" "$rank1"
+```
+
+2. Stop Hadal and verify both GPUs have released its allocations. Start the independent Muse `cuda-int4-text` server on the card identified by `$rank0` and loopback port 8081. Keep the second card idle. Record the actual prefix-cache policy. Use the same client shell and the PID that owns the GPU allocation.
+
+```bash
+nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name --format=csv
+read -r -p 'Muse GPU worker PID> ' muse_pid
+record_run muse "$bench" eval --corpus "$corpus" --live --server 127.0.0.1:8081 \
+  --backend muse-glimmer --model "${MUSE_MODEL:?provide the serving model ID}" --machine "$machine" \
+  --runtime "${MUSE_RUNTIME:?provide the Muse revision and checkpoint identity}" \
+  --effort low --max-tokens 1024 --trials 3 --timeout-ms 120000
+python3 bench/glimmer/memory.py "$run" muse --pid "$muse_pid" --gpu "$rank0"
+```
+
+3. Both recordings now stand alone. Each contains raw event payloads, including reasoning and generated text, so handle them like model outputs. To verify an individual run, use `eval --replay`. To recompute both scores and inspect the matched subset, use the following commands.
+
+```sh
+"$bench" eval --corpus "$corpus" --replay "$run/hadal.json"
+"$bench" eval --corpus "$corpus" --replay "$run/muse.json"
+"$bench" compare --corpus "$corpus" --hadal "$run/hadal.json" --muse "$run/muse.json" \
+  --out "$run/comparison.json"
+```
+
+The comparison checks corpus bytes, every request digest, task order, trial count, machine label, reasoning setting, output cap, block count and timeout. It replays the streams and HTTP outcomes instead of trusting stored scores. Fixture reports and re-exported replay summaries cannot enter a comparison. Separate recordings must each fit the 64 MiB replay document limit. Output installation refuses existing paths.
+
+### Peak memory
+
+The [offline converter](memory.py) uses only the Python 3 standard library. It requires one isolated compute PID, exactly one positive integer MiB reading per participating GPU in every poll and a matching live recording. Other compute processes, missing ranks, ambiguous values and reused outputs are refused. Preserve the raw files. The report binds the recording and identifies the CSV by SHA-256.
+
+Each poll sleeps 100 ms between queries plus process and driver overhead. The report includes the largest observed interval. Sampling can perturb timing and miss short peaks. Peaks cover only the selected process. Host RSS is unmeasured. For multiple workers use a separately validated sampler.
+
+```sh
+"$bench" compare --corpus "$corpus" --hadal "$run/hadal.json" --muse "$run/muse.json" \
+  --hadal-memory "$run/hadal-memory.json" --muse-memory "$run/muse-memory.json" \
+  --out "$run/comparison-with-memory.json"
+```
+
+Without the two peak files, memory is reported as `null` and hardware qualification remains incomplete. The worksheet never supplies measured peaks.
 
 ## 3. Memory Accounting Worksheet (Exact Proofs & Tables)
 
@@ -144,7 +172,7 @@ Variant fixed per-rank totals (same `0.182 GiB` lower bound and `0.352 GiB` rese
 
 ### 3.3 Context & Concurrency Fit Grid (Default Text-Only TP2, 2 MiB VMM-Aligned)
 
-Measured directly from `glimmer-bench worksheet` (24.000 GiB = `25,769,803,776 B` per RTX 3090):
+Calculated by `glimmer-bench worksheet` (24.000 GiB = `25,769,803,776 B` per RTX 3090):
 
 | Seqs | Context | Global KV Packed | Global KV g32 Meta | Local SWA-2048 | Drafter SWA-2048 | Aligned Rank Total | Headroom | Fits 24 GiB? |
 |---:|---:|---:|---:|---:|---:|---:|---:|:---:|
@@ -176,9 +204,7 @@ Measured directly from `glimmer-bench worksheet` (24.000 GiB = `25,769,803,776 B
 | Full 1M-context KV / rank / seq | `10.625 GiB` (`11,408,506,880 B`, lossless BF16) | **`2.089 GiB`** (`2.031 GiB` global Q4+g32 + `59 MiB` local+drafter SWA) |
 | Max concurrent 1M seqs in 2× 24 GiB | **1** (`12.576 GiB` free for KV) | **~6–7** (`15.856 GiB` free before extra measured scratch) |
 
-**Economic implication:** A dense 30B port cannot beat sparse 3B-active Qwen4 on raw single-stream token/s at short context unless DFlash2 acceptance rate × token brevity (Meta's model card reports ~3× shorter reasoning traces on AA benchmarks) compensates for the `7.30 ms/step` dense weight floor. Where Glimmer 1.5 structurally wins on 2× 3090s is **multi-sequence 128K–1M KV capacity (~5× smaller KV per sequence)** — making empirical GPU task-throughput and quality measurements mandatory before funding a custom CUDA/PTX port.
-
----
+The dense weight bandwidth bound is per verification step. Accepted draft lengths, attention, interconnect traffic and answer lengths all affect delivered throughput. The smaller modeled KV cache suggests a possible benefit at long context. Both hypotheses require measurements.
 
 ## 4. Matched Text-Only Evaluation Corpus & Capability Matrix
 
@@ -192,38 +218,22 @@ Frozen corpus: `bench/glimmer/corpus.json` (`corpus_id: "glimmer-eval-v1"`, SHA-
 | `structured_prompt_only` | `structured_prompt_only` | Order-independent strict JSON DOM equality (schema in prompt only) | `prompt_only` | `prompt_only` |
 | `multiturn_state` | `multi_turn` | 5-message state update; exact `STATE: alpha=17 beta=43 gamma=60 mode=strict` | `prompt_only` | `prompt_only` |
 | `repeated_tools` | `repeated_tool_calls` | `finish_reason=tool_calls`, 2 calls to `lookup_metric`, distinct non-empty `call_id`s, valid strict JSON args | `native_constraint` | `prompt_only` (ATEM regex parser) |
-| `long_context_needle` | `long_context_retrieval` | Deterministic SplitMix64 haystack (64 blocks default; override with `--long-context-blocks` up to 1M tokens) -> exact needle `GLIMMER-NEEDLE-7C4E91A2` | `prompt_only` | `prompt_only` |
+| `long_context_needle` | `long_context_retrieval` | Deterministic SplitMix64 haystack (64 blocks default; use identical `--long-context-blocks` values on both servers and inspect their reported prompt lengths) -> exact needle `GLIMMER-NEEDLE-7C4E91A2` | `prompt_only` | `prompt_only` |
 
-### Scoring & Anti-Inflation Rules
-- **Failures remain in the denominator:** `success_rate = trials_passed / trials_total`, where `trials_total` includes `failed_verification`, `incomplete`, `unsupported`, `timeout`, `missing_telemetry`, and `error`.
-- **Never infer tokens from chunks:** SSE `chunk_count` is logged separately from server-reported `usage`. Missing or inconsistent (`prompt + completion != total`) `usage` fails closed as `missing_telemetry`.
-- **Native templates & honest reasoning-effort validation:** Hadal uses `qwen4-chatml` (`off|low|high|xhigh`, `max_completion_tokens`, `seed`, `strict: true` tools); Glimmer uses `glimmer-1.5-atem-jinja` (`low|medium|high|xhigh`, `max_tokens`). Unsupported `reasoning_effort` fails closed before sending network traffic.
-- **Fixture isolation:** `tests/glimmer/fixtures/glimmer_replay_fixture.json` carries `"measurement_class": "test_fixture"` and is refused by `glimmer-bench eval --replay` unless `--allow-fixtures` is explicitly supplied.
+### Scoring
 
----
+- `all` counts every trial, including native schema refusals, malformed tools, missing telemetry, truncations, timeouts and transport errors. `shared_prompt` counts the five tasks using prompt-only behavior on both backends. It excludes native schema and repeated tool calls. `by_task` exposes each capability separately.
+- `passed_per_second` divides verified successes by the sum of client trial wall times including failures. Timing starts before HTTP request construction and ends after output verification. It excludes the model probe, corpus expansion and reporting. No retries occur. The HTTP client enforces an idle timeout. The benchmark also checks the total deadline on events and completion, charging actual elapsed time even if an idle wait overshoots.
+- The comparison reports p95 wall time and time to first visible payload for **successful** trials only. The first payload can be reasoning, content, a tool name or arguments. Empty role deltas do not count. No success yields null p95. Individual reports retain the server's prompt, completion, cache and reasoning usage when available. Chunks are never treated as tokens.
+- Both runtimes use their native templates with temperature zero. Hadal sends `seed: 0` and `max_completion_tokens`. Muse sends `max_tokens`, with no seed. Default effort is `low` on both. Repeat at `high` as a separate pair. Equal output caps apply to each backend's own tokenization and can constrain reasoning differently. Compare useful work per second alongside quality and p95 latency.
+- The frozen corpus uses short smoke-test limits. Use an explicit common `--max-tokens` for reasoning runs. To scale retrieval, apply the same block override on both runs and report the actual prompt lengths. A block is a deterministic line of text. Token counts vary with model and template.
 
-## 5. Actual Verification Results (macOS arm64 — CPU Only)
+## 5. Offline coverage
 
-Executed on **macOS arm64** (LLVM Clang 23.1.6, libc++, CMake 4.5.1, Ninja 1.13.2; **no NVIDIA GPU or CUDA toolkit on this host**):
+The local suite checks worksheet arithmetic, generated Hadal request decoding, simulated streaming and transport errors, replay integrity, deterministic prompt construction, matched scoring and memory binding. The loopback servers are test doubles. Their timings and scores carry no information about either GPU runtime.
 
-- **Presets built & checked:** `build/lanes/neon/dev`, `build/lanes/neon/asan-ubsan`, `build/lanes/neon/lint`, `build/lanes/neon/release` — zero warnings, zero clang-tidy findings, all 4 `glimmer.*` test suites passing:
-  - `glimmer.memory_arithmetic`: exact `1.625 GiB` / `416 MiB` / `39 MiB` / `20 MiB` proofs, drafter TP2 weight conservation, vision/host-embed deltas, 24 GiB fit boundaries (`1×1M` fits, `8×1M` overflows), monotonicity across 32 randomized reserves, JSON serialization check.
-  - `glimmer.live_exact_success_and_chunks`: loopback `http::Server` honest double executing all 7 corpus tasks (`7/7` pass), proving `chunk_count=7` vs `completion_tokens=2` (no chunk-to-token inference), order-independent JSON validation, and static rejection of unbalanced C++ without code execution.
-  - `glimmer.live_failures_incomplete_unsupported_timeout_telemetry`: loopback double verifying `UnsupportedConfig` (`reasoning_effort=off` on Glimmer), HTTP 400 `unsupported_parameter` vs prompt-only pass (`50%` success rate), truncated tool JSON, duplicate `call_id`, `finish_reason=length`, missing `[DONE]`, missing/inconsistent `usage`, stalled-stream timeout (`150 ms`), and `/v1/models` `MixedMetadata` mismatch.
-  - `glimmer.offline_replay_and_metadata_guards`: verifies `RequireRealRun` refuses `test_fixture`, `AllowFixtures` replays `3/6` (`50.0%`) with optional `measured_memory` preserved, and rejects malformed JSON, wrong `corpus_sha256`, mixed per-trial `model_id`, and mismatched `request_digest`.
-- **CLI checks executed:** `glimmer-bench worksheet` (default, `--embed host-pinned`, `--drafter replicated`, `--drafter excluded`, `--vision included`) and `glimmer-bench eval --replay tests/glimmer/fixtures/glimmer_replay_fixture.json` (confirmed exit `1` without `--allow-fixtures`, exit `0` with `--allow-fixtures`).
+## 6. Before proposing a port
 
----
+Measure both runtimes on the target Linux machine. Attach the exact hardware and software metadata, raw recordings and measured memory. Repeat at increasing retrieval depths within the smaller effective context limit, reserving output and any draft slots. Report the actual token counts for each model. Include a held-out workload with real coding tasks, multi-turn state, repeated tools and schema constraints.
 
-## 6. Unverified GPU Work & Inputs Required Before Funding a Port
-
-**No real model inference has been run on GPUs in this evaluation.** Before deciding whether to fund a native Hadal TP2 CUDA/PTX port of Muse Glimmer 1.5 30B, the following real measurements must be collected on the target **dual NVLinked RTX 3090 (`sm_86`) Linux host**:
-
-1. **Measured CUDA context reserve & allocator overhead (`--driver-reserve-mib`, `--extra-scratch-mib`):** Measure true post-init `cuMemGetInfo` / NVML VRAM on the target Linux driver with `muse-inference` (`cuda-int4-text`, 1× 3090) and Hadal (`2× 3090`), replacing the `360 MiB` reserve baseline and `0 B` extra scratch assumption.
-2. **Real live `glimmer-bench eval --live` runs (minimum 3–5 trials per task, matched `reasoning_effort=low` and `high`, `temperature=0.0`):**
-   - Hadal Qwen4-35B-A3B (`2× 3090` TP2) vs `muse-inference` Glimmer 1.5 30B (`1× 3090`, `--prefix-cache-entries 0`), plus scaled long-context sweeps via `--long-context-blocks` at `8K`, `32K`, `128K`, `256K`, `512K`, and `1M` tokens.
-   - Record real `success_rate`, `successful_tasks_per_second`, TTFT p50/p95, wall latency p50/p95, actual server-reported `completion_tokens` / `reasoning_tokens` (testing whether Glimmer's token-brevity advantage offsets dense 30B weight reads), and peak VRAM via `--memory-file`.
-3. **Empirical DFlash2 acceptance rate & draft-block overhead on `sm_86`:** Measure accepted tokens per verify step (`alpha`) on coding, multi-turn, and 128K+ retrieval tasks — a dense 30B TP2 port with `7.30 ms/step` floor needs sustained `alpha` well above 2–3× (or multi-stream 1M concurrency demand) to justify engineering cost over Qwen4-35B-A3B.
-4. **Structured-output & tool-call failure rate under prompt-only vs native constraints:** Measure whether Glimmer's lack of native `response_format` and ATEM regex tool parsing causes unacceptable JSON/tool failures in real workloads, or whether a Hadal port's native grammar matcher (`engine.grammar`) would materially raise task completion rates.
-5. **Global Q4 KV accuracy at 128K–1M tokens:** Verify needle retrieval and multi-turn degradation under group-32 asymmetric INT4 KV vs Qwen4's lossless BF16 KV at real 128K–1M contexts.
-6. **Gated-attention & `fractional_q4` g256 kernel feasibility on `sm_86`:** Confirm W4A16 g256 dequant + `self_attn.gate_proj` + `qk_scale_factor` + `final_logit_softcapping` kernel throughput and NVLink4 all-reduce overhead across 52 dense layers (104 all-reduces per step vs Qwen4's layer count).
+Compare task success, completed work per second and p95 latency against the target workload's budgets. Investigate draft acceptance and verification overhead, weight bandwidth, KV quantization accuracy, driver and allocator reserve, and how capacity changes with concurrency. A single-GPU Muse result cannot establish TP2 kernel feasibility, collective overhead or accuracy under a custom implementation. A native port needs a separate decision.

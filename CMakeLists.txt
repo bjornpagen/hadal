@@ -199,6 +199,7 @@ add_library(engine_language_profile INTERFACE)
 target_compile_options(engine_language_profile INTERFACE ${ENGINE_HOST_TARGET_WARNINGS})
 
 include(cmake/engine.cmake)
+add_custom_target(engine_ptx_all)
 
 include(FetchContent)
 # The latest stdexec release, pinned by commit; it backs std::execution until libc++ ships it.
@@ -248,12 +249,12 @@ endforeach()
 # Hard physical LOC cap enforced on every ctest run (preventing bloat creep across zones).
 engine_loc_gate(BUDGETS
 	apps:2600
-	bench:4200
+	bench:4700
 	cmake:750
 	device:14050
 	foreign:5250
 	linux:860
-	src:29200
+	src:28700
 	tests:24000
 	unsafe:3250
 	TOTAL:83500
